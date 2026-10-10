@@ -26,6 +26,39 @@ heuristic PUCT · `PRD-AI-STRENGTH.md` (active) · `004` maps (deferred).
 
 Ladder yardstick: Random → Negamax d1 → d2 → d4 → previous agent.
 
+### Bug campaign 2026-10-10 — the register is closed, the game changed
+
+[`BUGS.md`](BUGS.md) is fully worked: **B1–B13 and A1–A3 all closed**, 93 tests
+passing. Thirteen of those were defects that silently changed final scores or
+game length, so **every number recorded before this campaign was measured
+against a different game** and the ladders below are stale by construction.
+
+The ones that moved scores:
+
+- The unification tile awarded a victory point the rulebook forbids, once per
+  conflict colour rather than once per tile.
+- A tile joining two kingdoms scored even with no same-colour conflict. A
+  passing test asserted the buggy value.
+- The green trader took one treasure where the rule says "all but one", and
+  `Kingdom.treasures` could not represent a third treasure at all.
+- 163 tiles were in play instead of 153, so the bag-empty end condition fired
+  about ten placements late.
+- The active player did not choose the order of conflicting colours — the
+  attacker did. Invisible in 2p, wrong in 3–4p.
+- In a priest war the losing leader shielded its own temples from
+  disintegration, costing the winner their points.
+- Only the defender was refilled mid-war, and the game could end mid-action.
+
+Also fixed: the rules' "corner temples" first (L40) was a hardcoded two-cell
+list and is now proximity to a board edge with ties free; move generation no
+longer truncates leader or catastrophe placement to the first five squares in
+row-major order (a positional bias that shipped in the playable agent); and
+game-end now fires at the end of a turn rather than after every action.
+
+Every fix has a regression test. B1, B3, B5, B6, B7 and B10 were additionally
+confirmed to **fail with the fix reverted** — a regression test that cannot fail
+is decoration, and this suite already had a 5% flake rate before that was fixed.
+
 ### Review 2026-10-10 — what the numbers below actually mean
 
 The samples recorded here (16–28 games, e.g. "57% vs Negamax d1") are **not
@@ -121,6 +154,11 @@ this took PUCT vs Negamax d1 from **0–12 → ~57%** (see ladder below).
 - [ ] M5 push Elo to plateau; agent becomes reference for map work.
 
 ### Measured ladder — 2p, seed 202, 400 games, engine d3 vs Negamax d2
+> ⚠️ **Superseded.** Recorded 2026-10-10 *before* the bug campaign. The rules
+> fixes changed scoring and game length, so these figures describe a game that
+> no longer exists. Retained only to show what the corrected harness measured
+> at the time; re-measure before quoting any of them.
+
 | evaluator | result | 95% CI |
 |---|---|---|
 | incumbent `get_eval` | 190–203 (7 draws) = **48.4%** | 43.5–53.3% |
@@ -132,6 +170,9 @@ this took PUCT vs Negamax d1 from **0–12 → ~57%** (see ladder below).
 No blend beats the incumbent; all intervals overlap it.
 
 ### Measured ladder — 4p (`arena4`, seed 7, 48 games)
+> ⚠️ **Superseded** — same reason. Note that even here only *within-run* relative
+> metrics mean anything; absolute scores are not comparable across a rules change.
+
 | agent | mean score | win% | mean rank |
 |---|---|---|---|
 | PUCT 100 sims | 5.60 | 31.2% | 1.15 |

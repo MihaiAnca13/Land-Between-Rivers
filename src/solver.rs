@@ -415,14 +415,23 @@ impl PlayerAction {
                 let mut sorted_leaders: Vec<_> = scores.iter().collect();
                 sorted_leaders.sort_by_key(|(_, score)| *score);
                 
-                let leader_spaces_bitboard = state.board.find_empty_leader_space_next_to_red();
-                let leader_spaces: Vec<Pos> = leader_spaces_bitboard.iter().collect();
-                
-                // PRUNING: Limit leader placement options aggressively
-                // - Only place leaders we don't already have on board
-                // - Limit to 5 positions for faster search
-                let max_leader_positions = 5.min(leader_spaces.len());
-                
+                // Leader placement: every legal space, not a truncated prefix.
+                //
+                // This used to keep only the first 5 spaces in bitboard
+                // (row-major) order. That is not a neutral narrowing: early
+                // game the agent only ever saw leader placements in one region
+                // of the board, a systematic positional bias shipped in the
+                // agent the user plays against. Leader placement is one of the
+                // highest-leverage decisions in the game, so the search is
+                // allowed to see them all; breadth is then bounded downstream
+                // by `PuctConfig::max_children`, which prunes by prior rather
+                // than by an arbitrary ordering.
+                let leader_spaces: Vec<Pos> = state
+                    .board
+                    .find_empty_leader_space_next_to_red()
+                    .iter()
+                    .collect();
+
                 for (leader, _) in sorted_leaders {
                     // Skip if we already have this leader placed
                     if player_state.get_leader(*leader).is_some() {
@@ -432,33 +441,30 @@ impl PlayerAction {
                         }
                         continue;
                     }
-                    
-                    // Only consider limited positions for new leader placement
-                    for pos in leader_spaces.iter().take(max_leader_positions) {
-                        moves.push(Action::PlaceLeader { pos: *pos, leader: *leader });
+
+                    for &pos in &leader_spaces {
+                        moves.push(Action::PlaceLeader { pos, leader: *leader });
                     }
                 }
 
-                // Catastrophe placements - these are rare but strategic
+                // Catastrophe placements: likewise all of them, for the same
+                // reason. The old `.take(5)` was the same arbitrary-prefix bug.
                 if state.players.get(current_player).num_catastrophes > 0 {
-                    let catastrophe_positions = state.board.find_catastrophe_positions();
-                    // PRUNING: Limit catastrophe options to 5 most strategic
-                    for pos in catastrophe_positions.iter().take(5) {
+                    for pos in state.board.find_catastrophe_positions().iter() {
                         moves.push(Action::PlaceCatastrophe(*pos));
                     }
                 }
 
-                // Swap tiles (R12): one swap per held colour plus "all of a
-                // colour". Kept small so deep searches stay tractable.
+                // Swap tiles (R12): "Discard facedown any number of tiles ...
+                // and refresh that many from the bag" (rulebook L89-90), so
+                // every count up to the number held is a distinct legal move.
+                // Previously only 1-of-a-colour and all-of-a-colour were
+                // offered, so e.g. swapping two of three was unreachable.
                 {
                     let ps = state.players.get(current_player);
                     for t in [TileType::Red, TileType::Black, TileType::Green, TileType::Blue] {
-                        let have = ps.get_hand(t);
-                        if have > 0 {
-                            moves.push(Action::ReplaceTile(crate::eval::tiles_of(t, 1)));
-                            if have > 1 {
-                                moves.push(Action::ReplaceTile(crate::eval::tiles_of(t, have)));
-                            }
+                        for n in 1..=ps.get_hand(t) {
+                            moves.push(Action::ReplaceTile(crate::eval::tiles_of(t, n)));
                         }
                     }
                 }
@@ -727,6 +733,7 @@ impl minimax::Evaluator for EngineEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::Tiles;
     use minimax::{Negamax, Random, Strategy, Game};
 
     /// Regression: T&E must report "no null move".
@@ -939,6 +946,246 @@ mod tests {
             "Deeper search should beat shallower search at least as often, but won {} vs {} games",
             deep_wins,
             shallow_wins
+        );
+    }
+
+    /// Regression (BUGS.md A1): move generation must not truncate its lists.
+    ///
+    /// It used to keep only the first 5 leader spaces and the first 5
+    /// catastrophe spaces in bitboard (row-major) order. That is a positional
+    /// bias rather than a neutral narrowing — early game the agent could only
+    /// consider leader placements in one region of the board — and it shipped
+    /// in the agent the user plays against, because PUCT and the alpha-beta
+    /// engine share this generator.
+    #[test]
+    fn move_generation_offers_every_legal_leader_space() {
+        let state = crate::maps::MapSpec::default_map().start_game(2, 0xA11CE);
+        let all: Vec<(Pos, Leader)> = crate::puct::legal_actions(&state)
+            .into_iter()
+            .filter_map(|m| match m {
+                Action::PlaceLeader { pos, leader } => Some((pos, leader)),
+                _ => None,
+            })
+            .collect();
+        let spaces: Vec<Pos> = state
+            .board
+            .find_empty_leader_space_next_to_red()
+            .iter()
+            .collect();
+        let unplaced: Vec<Leader> = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black]
+            .into_iter()
+            .filter(|l| state.players.get(state.next_player()).get_leader(*l).is_none())
+            .collect();
+        assert!(
+            !spaces.is_empty() && !unplaced.is_empty(),
+            "fixture must offer at least one legal leader placement"
+        );
+        assert_eq!(
+            all.len(),
+            spaces.len() * unplaced.len(),
+            "every legal leader space must be offered for every unplaced leader \
+             (was capped at 5 per leader)"
+        );
+        assert!(
+            all.len() > 5 * unplaced.len(),
+            "sanity: the old cap of 5 per leader would have produced fewer"
+        );
+    }
+
+    /// The swap rule is "any number of tiles", so every count up to the number
+    /// held must be reachable — not just one-of-a-colour and all-of-a-colour.
+    #[test]
+    fn move_generation_offers_every_swap_count() {
+        let state = crate::maps::MapSpec::default_map().start_game(2, 0xB0B);
+        let swaps: Vec<Tiles> = crate::puct::legal_actions(&state)
+            .into_iter()
+            .filter_map(|m| match m {
+                Action::ReplaceTile(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let ps = state.players.get(state.next_player());
+        for t in [TileType::Red, TileType::Black, TileType::Green, TileType::Blue] {
+            let have = ps.get_hand(t);
+            for n in 1..=have {
+                assert!(
+                    swaps.contains(&crate::eval::tiles_of(t, n)),
+                    "swapping {n} of {have} {t:?} tiles must be legal"
+                );
+            }
+        }
+    }
+
+    /// Regression (BUGS.md B10): the unification-tile marker is cleared when
+    /// the war finishes.
+    ///
+    /// Rulebook L78: "Remove the unification tile." The marker was set when the
+    /// war opened and never cleared, so `is_connectable` reported that cell
+    /// occupied for the rest of the game. A catastrophe landing there would
+    /// leave the two tile groups on either side falsely fused across an empty
+    /// space, feeding `neighboring_kingdoms` and therefore war detection.
+    #[test]
+    fn unification_marker_is_cleared_when_the_war_ends() {
+        let mut game = TnEGame::new();
+        game.process(Action::PlaceLeader {
+            pos: pos!(1, 0),
+            leader: Leader::Black,
+        })
+        .unwrap();
+        // Hands refresh at the end of every turn, so top them up at the point
+        // of use rather than once at the top.
+        game.players.get_mut(Player::Player1).hand_red = 5;
+        game.process(Action::PlaceTile {
+            pos: pos!(1, 3),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+        game.process(Action::PlaceLeader {
+            pos: pos!(0, 3),
+            leader: Leader::Black,
+        })
+        .unwrap();
+        game.players.get_mut(Player::Player2).hand_black = 5;
+        game.process(Action::PlaceTile {
+            pos: pos!(0, 2),
+            tile_type: TileType::Black,
+        })
+        .unwrap();
+
+        game.players.get_mut(Player::Player1).hand_black = 5;
+        game.process(Action::PlaceTile {
+            pos: pos!(1, 2),
+            tile_type: TileType::Black,
+        })
+        .unwrap();
+        assert_eq!(
+            game.board.unification_tile,
+            Some(pos!(1, 2)),
+            "the marker is set while the war is open"
+        );
+
+        game.process(Action::WarSelectLeader(Leader::Black))
+            .unwrap();
+        game.players.get_mut(Player::Player1).hand_black = 5;
+        game.process(Action::AddSupport(2)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+
+        assert!(game.external_conflict.is_none(), "the war is over");
+        assert_eq!(
+            game.board.unification_tile, None,
+            "the unification tile is removed when the war ends (L78)"
+        );
+    }
+
+    /// Regression (BUGS.md B6): the treasure rule applies to a leader move.
+    ///
+    /// Rulebook L38-39 keys it to "the end of an action", and moving a leader
+    /// is an action. Two defects: the check ran *before* the leader was placed
+    /// on the board, so a green trader just dropped onto treasures collected
+    /// nothing; and it was gated on the move not starting a revolt, so a leader
+    /// move that triggered one skipped the grab while the same move without a
+    /// revolt offered it.
+    #[test]
+    fn placing_a_green_trader_onto_treasures_collects_them() {
+        let mut game = TnEGame::new();
+        // Two tiles each holding a treasure, with an empty cell between them.
+        // Dropping the trader on that cell is what joins them into one
+        // kingdom — and is exactly the case the old ordering missed, because
+        // the treasure check ran before the leader reached the board.
+        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_tile_type(pos!(3, 7), TileType::Black);
+        game.board.set_treasure(pos!(3, 5), true);
+        game.board.set_treasure(pos!(3, 7), true);
+
+        let target = pos!(3, 6);
+        assert_eq!(game.board.get_leader(target), Leader::None);
+        assert_eq!(game.board.get_tile_type(target), TileType::Empty);
+
+        let before = 2; // the two placed above
+        game.process(Action::PlaceLeader {
+            pos: target,
+            leader: Leader::Green,
+        })
+        .unwrap();
+
+        assert_eq!(
+            game.board.get_leader(target),
+            Leader::Green,
+            "the trader must actually be on the board"
+        );
+        let offered = game
+            .play_action_stack
+            .iter()
+            .any(|(_, a)| matches!(a, PlayerAction::TakeTreasure(_)));
+        assert!(
+            offered,
+            "a green trader landing in a kingdom with two treasures must be \
+             offered the grab (treasures were {before})"
+        );
+    }
+
+    /// Regression (BUGS.md B7): in a priest war the losing leader's own
+    /// temples are NOT protected from disintegration.
+    ///
+    /// Rulebook L72 moves the losing leader off the board and L73 then
+    /// discards tiles; L74 protects red temples that "have another leader next
+    /// to them". The code computed the discard set while the loser was still
+    /// standing, so every temple touching it shielded itself and the winner
+    /// silently lost those points.
+    ///
+    /// P1 (the placer, and therefore the attacker) loses on a tie, so P1's
+    /// red leader is the one removed — and its temple at (3,10) touches no
+    /// other leader, so it must disintegrate.
+    #[test]
+    fn losing_leader_does_not_protect_its_own_temple() {
+        let mut game = TnEGame::new();
+
+        // P2's kingdom on the left.
+        game.board.set_tile_type(pos!(3, 6), TileType::Red);
+        game.board.set_leader(pos!(3, 7), Leader::Red);
+        game.board.set_player(pos!(3, 7), Player::Player2);
+        game.players.0[1].placed_red_leader = Some(pos!(3, 7));
+
+        // P1's kingdom on the right: red leader plus a lone red temple that
+        // touches only that leader.
+        game.board.set_leader(pos!(3, 9), Leader::Red);
+        game.board.set_player(pos!(3, 9), Player::Player1);
+        game.players.0[0].placed_red_leader = Some(pos!(3, 9));
+        game.board.set_tile_type(pos!(3, 10), TileType::Red);
+
+        assert_eq!(
+            game.board.get_tile_type(pos!(3, 10)),
+            TileType::Red,
+            "the temple must exist before the war"
+        );
+
+        // Both sides hold exactly one red tile, so the attacker (P1) loses the
+        // tie and its leader is taken off the board.
+        game.players.0[0].hand_red = 5;
+        game.process(Action::PlaceTile {
+            pos: pos!(3, 8),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.players.0[1].hand_red = 5;
+        game.process(Action::AddSupport(0)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+
+        assert_eq!(
+            game.board.get_leader(pos!(3, 9)),
+            Leader::None,
+            "the losing red leader is off the board (L72)"
+        );
+        assert_eq!(
+            game.board.get_tile_type(pos!(3, 10)),
+            TileType::Empty,
+            "its temple touches no other leader, so it disintegrates (L73/L74)"
+        );
+        assert_eq!(
+            game.players.get(Player::Player2).score_red,
+            2,
+            "P2 takes the war point plus the point for the disintegrated temple"
         );
     }
 

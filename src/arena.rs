@@ -1284,10 +1284,10 @@ mod tests {
         assert!(agent.report().cap_hits > 0 || agent.report().sims > 0);
     }
 
+    /// The 95% interval is what makes a ladder rung mean anything: a raw win
+    /// rate over a few dozen games cannot distinguish a real improvement from
+    /// noise.
     #[test]
-    /// The 95% interval is what makes a ladder rung mean anything: a raw win rate
-/// over a few dozen games cannot distinguish a real improvement from noise.
-#[test]
 fn head_to_head_reports_a_confidence_interval() {
     let mk = |games: u32, a: u32, b: u32, d: u32| MatchResult {
         games,

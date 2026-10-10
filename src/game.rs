@@ -133,12 +133,6 @@ pub struct TnEGame {
     /// War
     pub external_conflict: Option<ExternalConflict>,
     
-    /// Action parity counter for minimax: counts total actions modulo 2.
-    /// Used to compensate for negamax's alternating-player assumption.
-    /// When true, we need to pre-negate to counteract minimax's negation.
-    #[serde(default)]
-    pub action_parity: bool,
-
     /// Number of active players (2, 3 or 4).
     #[serde(default = "default_num_players")]
     pub num_players: u8,
@@ -326,6 +320,7 @@ impl TnEGame {
     fn assemble(board: Board, num_players: u8, seed: u64, start_player: Player) -> Self {
         assert!((2..=4).contains(&num_players), "num_players must be 2..=4");
         let rng = Rng::new(seed);
+        let starting_temples = board.temple_count();
 
         let mut game = TnEGame {
             board,
@@ -341,8 +336,20 @@ impl TnEGame {
                 MonumentType::BlackBlue,
             ],
             monuments: vec![],
+            // Rulebook L13-14: 153 civilization tiles total (57 red, 36 blue,
+            // 30 green, 30 black). L22-23: "Put a red temple and one treasure
+            // onto each of the ten board spaces marked by a winged beast. Put
+            // all REMAINING civilization tiles into the bag."
+            //
+            // The board placement above has already consumed temples, so the
+            // bag is decremented by however many the board actually took rather
+            // than seeded with the full 153. Seeding 57 red while also placing
+            // 10 on the board shipped 163 tiles and pushed the "bag is empty"
+            // end condition roughly ten placements late. Computing the
+            // subtraction (instead of hardcoding 47) keeps it correct for
+            // procedural maps with a different number of starting temples.
             bag: Tiles {
-                red: 57,
+                red: 57u8.saturating_sub(starting_temples),
                 black: 30,
                 green: 30,
                 blue: 36,
@@ -357,7 +364,6 @@ impl TnEGame {
             last_player: Player::None,
             last_action_player: Player::None,
             last_player_normal_action: Player::None,
-            action_parity: false,
             num_players,
             start_player,
             rng,
@@ -743,10 +749,43 @@ impl TnEGame {
                             .add_score(TileType::Red);
 
                         self.evict_leader(loser_pos);
+
+                        // The leader move that started this revolt is still one
+                        // action (rulebook L38-39), and its sub-steps are not
+                        // separate actions, so the treasure rule is owed once
+                        // the revolt resolves. `loser_pos` sits in the same
+                        // kingdom the leader was dropped into.
+                        self.check_treasure_at(loser_pos, &mut extra_actions);
                     } else {
-                        // external conflict
-                        let attacker_points = c.attacker_base_strength + c.attacker_support;
-                        let defender_points = c.defender_base_strength + c.defender_support;
+                        // External conflict.
+                        //
+                        // Base strengths are recomputed from the board here
+                        // rather than read off the Conflict record. They were
+                        // snapshotted when the war opened, before any tiles were
+                        // discarded, and L76 warns that discarding "may split
+                        // the kingdom". If an earlier colour's discard detaches
+                        // tiles while this conflict's leaders stay connected,
+                        // the snapshot still counts the detached tiles — so a
+                        // defender could lose a war it should have tied.
+                        // L71-72 measure "the number of tiles of that color in
+                        // their kingdom" at the moment the war is fought, which
+                        // is now.
+                        let colour = c.conflict_leader.as_tile_type();
+                        let count_in_kingdom = |board: &Board, at: Pos, t: TileType| -> u8 {
+                            let k = board.find_kingdom(at, &mut Bitboard::new());
+                            let bb = match t {
+                                TileType::Red => k.map & board.red_tiles,
+                                TileType::Blue => k.map & board.blue_tiles,
+                                TileType::Green => k.map & board.green_tiles,
+                                TileType::Black => k.map & board.black_tiles,
+                                TileType::Empty => Bitboard::new(),
+                            };
+                            bb.count_ones()
+                        };
+                        let attacker_points =
+                            count_in_kingdom(&self.board, c.attacker_pos, colour) + c.attacker_support;
+                        let defender_points =
+                            count_in_kingdom(&self.board, c.defender_pos, colour) + c.defender_support;
 
                         let (winner, loser, loser_pos) = if attacker_points > defender_points {
                             (attacker, defender, c.defender_pos)
@@ -755,14 +794,22 @@ impl TnEGame {
                         };
 
                         let conflict_leader = c.conflict_leader;
-                        let tiles_to_remove = self
-                            .board
-                            .find_disintegrable_tiles(loser_pos, conflict_leader.as_tile_type());
 
-                        // remove loser
+                        // Rulebook L72 orders this: "Move the losing leader off
+                        // the board ... Discard each tile of the conflict color
+                        // from the losing kingdom". Snapshot the kingdom while
+                        // the leader is still there (the traversal needs it),
+                        // remove the leader, then decide what disintegrates —
+                        // so L74's "another leader next to them" cannot be
+                        // satisfied by the leader that is being removed.
+                        let loser_kingdom = self.board.find_kingdom(loser_pos, &mut Bitboard::new()).map;
+
                         self.players.get_mut(loser).set_leader(conflict_leader, None);
                         self.board.set_leader(loser_pos, Leader::None);
                         self.board.set_player(loser_pos, Player::None);
+
+                        let tiles_to_remove =
+                            self.board.disintegrable_in(loser_kingdom, conflict_leader.as_tile_type());
                         // give winner 1 point
                         self.players
                             .get_mut(winner)
@@ -812,14 +859,17 @@ impl TnEGame {
                         self.board.set_tile_type(uni_pos, uni_tile_type);
                     }
 
-                    // defender draws back to 6
-                    let defender = self.players.get_mut(defender);
-                    match self.bag.draw_to_6(defender, &mut self.rng) {
-                        Some(_) => {
-                            self.internal_conflict = None;
-                        }
-                        None => return (None, vec![]),
-                    };
+                    // No mid-war refill. Rulebook L44: "At the end of any player's turn, each
+                    // player refreshes their hand to six tiles by drawing from
+                    // the bag." Nothing in the war sequence (L50-78) authorises
+                    // a refill, yet both combatants spend tiles from their
+                    // hands here and only the defender was drawn back up. That
+                    // handed the defender tiles the rules do not grant, and
+                    // consumed the shared bag out of turn order — so the next
+                    // player to draw could be offered tiles a mid-war draw had
+                    // already taken. The `None` arm also ended the game in the
+                    // middle of an action, which L93 does not allow.
+                    self.internal_conflict = None;
 
                     // if external conflict, check if there's another leader we can select
                     if let Some(ex) = &mut self.external_conflict {
@@ -833,10 +883,31 @@ impl TnEGame {
 
                             self.external_conflict = None;
 
+                            // Rulebook L78: "Remove the unification tile."
+                            // The marker was set when the war opened and was
+                            // never cleared, so `is_connectable` reported that
+                            // cell occupied forever. A catastrophe landing there
+                            // later would then leave two tile groups falsely
+                            // fused across an empty space, corrupting
+                            // `neighboring_kingdoms` — the sole driver of war
+                            // detection.
+                            self.board.unification_tile = None;
+
                             Some(GameState::Normal)
                         } else {
+                            // Rulebook L66: "If there are multiple colors for
+                            // which both kingdoms have a leader, the ACTIVE
+                            // PLAYER chooses the order." This used to push
+                            // `attacker` — the attacker of the conflict just
+                            // resolved — which is invisible in 2p (there the
+                            // attacker is always the active player) and wrong
+                            // in 3-4p, handing the ordering decision to
+                            // another seat. `player_turn` is still the player
+                            // who placed the tile: it only advances when the
+                            // action stack empties, and the war keeps it
+                            // non-empty.
                             self.play_action_stack.push((
-                                attacker,
+                                self.player_turn,
                                 PlayerAction::SelectLeader {
                                     red: ex.conflicts.iter().any(|i| i.conflict_leader == Leader::Red),
                                     black: ex.conflicts.iter().any(|i| i.conflict_leader == Leader::Black),
@@ -1017,15 +1088,29 @@ impl TnEGame {
 
                 let next_state = self.check_internal_conflict(pos, leader, current_player);
 
-                if next_state == GameState::Normal {
-                    self.check_treasure_at(pos, &mut extra_actions);
-                }
-
                 self.board.set_leader(pos, leader);
                 self.board.set_player(pos, current_player);
                 self.players
                     .get_mut(current_player)
                     .set_leader(leader, Some(pos));
+
+                // Rulebook L38-39: "If any kingdom contains more than one
+                // treasure AT THE END OF AN ACTION and has a green trader", its
+                // possessor takes all but one. Moving a leader is an action, so
+                // the rule applies to it.
+                //
+                // Two defects fixed here:
+                //  * The check ran BEFORE `set_leader`, so a green trader just
+                //    dropped onto a kingdom holding two or more treasures was
+                //    invisible to `find_kingdom` and collected nothing.
+                //  * It was gated on `next_state == Normal`, so a leader move
+                //    that triggered a revolt skipped it entirely — the same
+                //    placement without a revolt did offer the grab. When a
+                //    revolt interrupts, the grab is now offered at the end of
+                //    the revolt instead.
+                if next_state == GameState::Normal {
+                    self.check_treasure_at(pos, &mut extra_actions);
+                }
                 Some(next_state)
             }
             Action::WithdrawLeader(pos) => {
@@ -1051,16 +1136,12 @@ impl TnEGame {
             Action::Pass => Some(GameState::Normal),
         };
 
-        // check if game is over
-        // Rulebook: ends when "only one or two treasures on the board". Must be
-        // `<= 2`, not `== 2`: a green trader takes all but one of a kingdom's
-        // treasures in a single action, so the count can jump 4 -> 1 and skip 2
-        // entirely, leaving the game running past its real end.
-        if self.board.available_treasures_count() <= 2 || self.bag.is_empty() {
-            (None, extra_actions)
-        } else {
-            (next_state, extra_actions)
-        }
+        // Game-end is decided at the end of a turn, in
+        // `set_next_player_if_player_turn_over` (BUGS.md B9). The empty-bag
+        // condition belongs there too: L95 ends the game when a player *would
+        // draw* but the bag is empty, which is precisely the `draw_to_6` failure
+        // at that point. Testing it here truncated the acting player's turn.
+        (next_state, extra_actions)
     }
 
     pub(crate) fn check_internal_conflict(
@@ -1175,6 +1256,17 @@ impl TnEGame {
                 }
                 self.players.0[i] = p;
             }
+
+            // Rulebook L93-94: the game also ends at the end of a turn when one
+            // or two treasures remain on the board. Decided HERE rather than
+            // after each action: the per-action check truncated the finishing
+            // player's turn, and because the monument scoring above only runs
+            // once the action stack empties, it also denied them their monument
+            // points. Cleared the same way as the empty bag, so the action
+            // stack still holds a next player and `next()` stays safe.
+            if self.board.available_treasures_count() <= 2 {
+                self.state.clear();
+            }
         }
     }
 
@@ -1206,9 +1298,6 @@ impl TnEGame {
         self.set_next_player_if_player_turn_over();
 
         self.last_player = current_player;
-        
-        // Toggle action parity for minimax compensation
-        self.action_parity = !self.action_parity;
         
         Ok(self.next())
     }
@@ -2640,53 +2729,44 @@ impl Board {
         ret
     }
 
-    fn find_disintegrable_tiles(&self, loser_pos: Pos, tile_type: TileType) -> Bitboard {
-        // find all the tiles that are connected to the loser of TileType
+    /// Tiles of `tile_type` inside `kingdom` that the war winner may take.
+    ///
+    /// Takes the kingdom as a *pre-removed* snapshot rather than a live search:
+    /// rulebook L72 moves the losing leader off the board before L73 discards
+    /// tiles, and L74 protects red temples that "have another leader next to
+    /// them". The two requirements pull in opposite directions — the flood
+    /// fill needs the loser still present to traverse through, while the
+    /// protection test must NOT see it — so the caller captures the kingdom
+    /// first, removes the leader, and passes the snapshot here. Evaluating
+    /// protection against the post-removal board is what stops the loser's own
+    /// temples from shielding themselves.
+    fn disintegrable_in(&self, kingdom: Bitboard, tile_type: TileType) -> Bitboard {
         let mut ret = Bitboard::new();
-        let mut visited = Bitboard::new();
-        let mut stack = loser_pos.mask();
-        
-        // In a priest war (red leader conflict), temples adjacent to leaders
-        // or bearing treasures are protected and cannot be removed
+        // In a priest war (red leader conflict), temples adjacent to leaders or
+        // bearing treasures are protected and cannot be removed (L74).
         let is_priest_war = tile_type == TileType::Red;
-        
-        while let Some(pos) = stack.pop() {
-            if visited.get(pos) {
+
+        for pos in kingdom.iter() {
+            if self.unification_tile == Some(pos) {
                 continue;
             }
-            visited.set(pos);
-
-            if let Some(unification_tile) = self.unification_tile {
-                if pos == unification_tile {
-                    continue;
-                }
-            }
-
-            // Check if this tile should be protected (only in priest wars)
-            let is_protected = if is_priest_war && self.get_tile_type(pos) == TileType::Red {
-                // Temple is protected if it has a treasure or is adjacent to any leader
+            let is_protected = is_priest_war && self.get_tile_type(pos) == TileType::Red && {
                 let has_treasure = self.treasures.get(pos);
-                let nearby_leader = pos.neighbors().iter().any(|neighbor_pos| {
-                    self.get_leader(neighbor_pos) != Leader::None
-                });
+                let nearby_leader = pos
+                    .neighbors()
+                    .iter()
+                    .any(|n| self.get_leader(n) != Leader::None);
                 has_treasure || nearby_leader
-            } else {
-                false
             };
-            
-            // can't destroy monument tiles or protected temples
-            if self.get_tile_type(pos) == tile_type
-                && !is_protected
-                && !self.get_monument(pos)
-            {
+
+            // Ruled 2026-10-10: a monument's four facedown tiles are excluded
+            // from war outright — they do not count toward strength and they
+            // cannot be destroyed. The original code was already right on both
+            // counts, so this is recorded rather than changed.
+            if self.get_tile_type(pos) == tile_type && !is_protected && !self.get_monument(pos) {
                 ret.set(pos);
             }
-
-            if self.is_connectable(pos) {
-                stack |= pos.neighbors()
-            }
         }
-
         ret
     }
 
@@ -2706,7 +2786,13 @@ impl Board {
 
 
     #[inline(always)]
-    pub fn get_treasure(&self, pos: Pos) -> bool {
+    /// Starting temples placed on the board (the `t` cells), each of which holds a
+/// treasure and consumes one red tile from the bag.
+pub fn temple_count(&self) -> u8 {
+    self.treasures.count_ones()
+}
+
+pub fn get_treasure(&self, pos: Pos) -> bool {
         self.treasures.get(pos)
     }
 
@@ -3293,7 +3379,11 @@ mod tests {
         assert_eq!(game.play_action_stack, vec![p2!()]);
         assert_eq!(ret.unwrap(), (Player::Player2, PlayerAction::Normal));
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 5);
-        assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 6); // defender draws
+        // No refill. Rulebook L44 refills hands "at the end of any player's
+        // turn"; the war sequence (L50-78) does not authorise one, so the
+        // defender keeps the tiles it spent on support. This assertion used to
+        // read 6, with the comment "defender draws" — pinning the bug.
+        assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 5);
 
         let ret = game.process(Action::Pass);
         assert_eq!(ret.unwrap(), (Player::Player1, PlayerAction::Normal));
@@ -4724,6 +4814,132 @@ mod tests {
         assert!(game.process(Action::TakeTreasure(near)).is_ok());
     }
 
+    /// Regression (BUGS.md B5): the ACTIVE player chooses the order in which
+    /// conflicting colours are fought.
+    ///
+    /// Rulebook L66: "If there are multiple colors for which both kingdoms
+    /// have a leader, the active player chooses the order."
+    ///
+    /// The old code offered every choice after the first to `attacker` — the
+    /// attacker of the conflict just resolved. In 2p that is always the active
+    /// player, so the bug was invisible; it only misbehaves at three or more
+    /// seats, which is the game the rulebook actually describes.
+    #[test]
+    fn active_player_chooses_the_order_of_conflicting_colours() {
+        let mut game = TnEGame::with_start(3, 4242, Player::Player1);
+        // P2's kingdom A on the left, P3's kingdom B on the right, joined only
+        // by U=(3,8). The BLACK kings sit next to U while the RED leaders sit
+        // further out, so losing the red war does not break the black path —
+        // otherwise L76 discards the red tiles, the kingdom splits, and the
+        // black conflict is eliminated before anyone gets a second choice.
+        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_leader(pos!(3, 6), Leader::Red);
+        game.board.set_player(pos!(3, 6), Player::Player2);
+        game.board.set_leader(pos!(3, 7), Leader::Black);
+        game.board.set_player(pos!(3, 7), Player::Player2);
+        game.players.0[1].placed_red_leader = Some(pos!(3, 6));
+        game.players.0[1].placed_black_leader = Some(pos!(3, 7));
+
+        game.board.set_leader(pos!(3, 9), Leader::Black);
+        game.board.set_player(pos!(3, 9), Player::Player3);
+        game.board.set_leader(pos!(3, 10), Leader::Red);
+        game.board.set_player(pos!(3, 10), Player::Player3);
+        game.board.set_tile_type(pos!(3, 11), TileType::Red);
+        game.players.0[2].placed_black_leader = Some(pos!(3, 9));
+        game.players.0[2].placed_red_leader = Some(pos!(3, 10));
+
+        game.players.0[0].hand_red = 1;
+        game.players.0[1].hand_red = 5;
+        game.players.0[2].hand_red = 5;
+
+        game.process(Action::PlaceTile {
+            pos: pos!(3, 8),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+
+        let colours: Vec<Leader> = game
+            .external_conflict
+            .as_ref()
+            .unwrap()
+            .conflicts
+            .iter()
+            .map(|c| c.conflict_leader)
+            .collect();
+        assert_eq!(colours.len(), 2, "both red and black are in conflict");
+        let attacker = game
+            .external_conflict
+            .as_ref()
+            .unwrap()
+            .conflicts[0]
+            .attacker;
+        assert_eq!(attacker, Player::Player2, "P1 owns no leader here");
+        assert_ne!(attacker, Player::Player1, "so attacker != active player");
+
+        // The first choice belongs to the active player.
+        assert_eq!(game.next_player(), Player::Player1);
+
+        // Fight red: P2 (attacker) adds three, P3 (defender) adds none.
+        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.process(Action::AddSupport(3)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+
+        // The remaining black conflict must come back to P1, the active player,
+        // not to P2 the attacker.
+        let (who, PlayerAction::SelectLeader { black, .. }) = game.next() else {
+            panic!("expected another leader selection, got {:?}", game.next());
+        };
+        assert!(black, "the black conflict survives and must still be fought");
+        assert_eq!(
+            who,
+            Player::Player1,
+            "the ACTIVE player chooses the order, not the attacker"
+        );
+    }
+
+    /// Regression (BUGS.md B4): exactly 153 civilization tiles are in play, not
+    /// 163.
+    ///
+    /// Rulebook L13-14 gives 153 tiles (57 red, 36 blue, 30 green, 30 black);
+    /// L22-23 puts a red temple *and a treasure* on each of the ten winged-beast
+    /// cells and puts all **remaining** tiles in the bag. The bag was seeded
+    /// with the full 57 red while the board also received 10 temples, so ten
+    /// phantom tiles shipped and the "bag is empty" end condition fired about
+    /// ten placements late.
+    #[test]
+    fn tile_count_matches_the_rulebook() {
+        for players in 2..=4u8 {
+            let game = TnEGame::with_start(players, 7, Player::Player1);
+            let bag = game.bag();
+            let on_board: u32 = game.board.red_tiles.count_ones() as u32
+                + game.board.blue_tiles.count_ones() as u32
+                + game.board.green_tiles.count_ones() as u32
+                + game.board.black_tiles.count_ones() as u32;
+            // Opening hands are dealt out of the bag, so they are part of the
+            // 153 too.
+            let in_hands: u32 = (0..players as usize)
+                .map(|i| game.players.get(Player::from_index(i)).hand_sum() as u32)
+                .sum();
+            let total: u32 = bag.red as u32
+                + bag.blue as u32
+                + bag.green as u32
+                + bag.black as u32
+                + on_board
+                + in_hands;
+            assert_eq!(
+                total, 153,
+                "{players}p: bag + board + hands must be the rulebook's 153 tiles \
+                 (bag={}, on_board={on_board}, hands={in_hands})",
+                bag.sum()
+            );
+            assert_eq!(
+                game.board.temple_count(),
+                10,
+                "the default board has ten winged-beast temples"
+            );
+        }
+    }
+
     /// Regression (BUGS.md B3): the green trader takes **all but one** of the
     /// kingdom's treasures.
     ///
@@ -4770,11 +4986,8 @@ mod tests {
             let PlayerAction::TakeTreasure(avail) = game.next_action() else {
                 break;
             };
-            let Some(&pick) = avail.first() else { break };
-            // Respect the edge-priority rule when choosing.
             let nearest = avail.iter().map(|t| edge_distance(*t)).min().unwrap();
             let pick = *avail.iter().find(|t| edge_distance(**t) == nearest).unwrap();
-            let _ = pick;
             game.process(Action::TakeTreasure(pick)).unwrap();
             takes += 1;
             if takes > 8 {
@@ -4871,14 +5084,57 @@ mod multiplayer_tests {
         assert_eq!(Player::Player1.clockwise_distance(Player::Player4, 4), 3);
     }
 
-    /// MT5: drawing from an empty bag ends the game.
+    /// MT5: drawing from an empty bag ends the game — at the END of the turn.
+    ///
+    /// Rulebook L93-95: "The game ends at the end of a player's turn when …
+    /// A player would draw a tile, but the bag is empty." Two details matter:
+    ///
+    ///  * A single `Pass` is only one of the turn's two actions, so the game
+    ///    must still be running afterwards. This test used to assert it ended
+    ///    after one action, which was the per-action end check (BUGS.md B9).
+    ///  * "would draw" is doing work. `draw_to_6` returns immediately when the
+    ///    hand is already full, so an empty bag with everyone's hand at six is
+    ///    *not* a finished game — nobody needs to draw. A hand has to be below
+    ///    six for the end-of-turn refresh to fail.
     #[test]
     fn mt5_empty_bag_ends_game() {
         let mut game = TnEGame::with_start(2, 1, Player::Player1);
-        // Drain the bag; the very next action ends the game.
         game.bag = Tiles { red: 0, black: 0, green: 0, blue: 0 };
+        // Hand below six, so the end-of-turn refresh has to draw and fails.
+        game.players.0[0].hand_red = 3;
+        game.players.0[0].hand_black = 0;
+        game.players.0[0].hand_green = 0;
+        game.players.0[0].hand_blue = 0;
+
         game.process(Action::Pass).unwrap();
-        assert!(game.state.is_empty(), "game should end when the bag is empty");
+        assert!(
+            !game.state.is_empty(),
+            "the turn is not over after one of two actions"
+        );
+
+        game.process(Action::Pass).unwrap();
+        assert!(
+            game.state.is_empty(),
+            "game ends when the end-of-turn refresh finds the bag empty"
+        );
+        assert!(matches!(game.process(Action::Pass), Err(Error::GameOver)));
+    }
+
+    /// The complement: an empty bag is harmless while no player needs to draw.
+    #[test]
+    fn mt5_empty_bag_with_full_hands_does_not_end_the_game() {
+        let mut game = TnEGame::with_start(2, 1, Player::Player1);
+        game.bag = Tiles { red: 0, black: 0, green: 0, blue: 0 };
+        // Both hands are already six, so "a player would draw" is false.
+        assert_eq!(game.players.0[0].hand_sum(), 6);
+        assert_eq!(game.players.0[1].hand_sum(), 6);
+
+        game.process(Action::Pass).unwrap();
+        game.process(Action::Pass).unwrap();
+        assert!(
+            !game.state.is_empty(),
+            "no player would draw, so the empty bag does not end the game"
+        );
     }
 
     /// Two same-colour leaders of different owners trigger a revolt with the
