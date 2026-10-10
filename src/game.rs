@@ -16,20 +16,6 @@ macro_rules! pos {
     };
 }
 
-/// Special border positions where treasures must be taken first
-/// According to the rules: "If there are treasures on a special border space,
-/// the player must take treasures from those spaces first"
-/// These are the corner treasure positions marked with special borders on the board
-pub static SPECIAL_BORDER_POSITIONS: Lazy<Bitboard> = Lazy::new(|| {
-    let mut bb = Bitboard::new();
-    // Based on the standard T&E board, the special border positions are:
-    // (1, 15) - top right corner temple
-    // (8, 14) - bottom right area temple
-    bb.set(pos!(1, 15));
-    bb.set(pos!(8, 14));
-    bb
-});
-
 static NEIGHBORS_MASK: Lazy<[[Bitboard; W]; H]> = Lazy::new(|| {
     let mut mask = [[Bitboard::new(); W]; H];
     for r in 0..H {
@@ -249,7 +235,10 @@ pub struct Kingdom {
     black_tiles: u8,
     green_tiles: u8,
     blue_tiles: u8,
-    treasures: [Option<Pos>; 2],
+    /// Treasures in this kingdom. A `Vec`, not a fixed pair: rulebook L38-40
+    /// takes "all but one", so a kingdom holding three or more must be able to
+    /// represent every one of them.
+    treasures: Vec<Pos>,
 }
 
 impl Kingdom {
@@ -278,14 +267,36 @@ impl Default for TnEGame {
 }
 
 impl TnEGame {
+    /// Seed used by the test-build constructor of [`TnEGame::new`].
+    #[cfg(test)]
+    pub const TEST_SEED: u64 = 0x5EED_C0DE;
+
+    /// Legacy constructor: non-deterministic (matches historical behaviour).
+    /// Use `with_config`/`with_start` for reproducible games.
+    #[cfg(not(test))]
     pub fn new() -> Self {
-        // Legacy constructor: non-deterministic (matches historical behaviour).
-        // Use `with_config`/`with_start` for reproducible games.
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x5EED);
         Self::with_start(2, seed, Player::Player1)
+    }
+
+    /// Test-build constructor: same game, fixed seed.
+    ///
+    /// The runtime constructor is time-seeded, so every test written against it
+    /// got a *random* starting hand and could fail intermittently — `TnEGame::new`
+    /// is called 47 times in this module's tests alone, and
+    /// `tests::test_generate_move` (which places a red tile straight from the
+    /// opening hand) failed 3 times in 60 runs on unmodified code. A test that
+    /// fails 5% of the time is worse than no test: it trains everyone to
+    /// re-run red builds.
+    ///
+    /// The project's contract is "fixed seeds ⇒ identical play", and that has
+    /// to hold for the tests too.
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::with_start(2, Self::TEST_SEED, Player::Player1)
     }
 
     /// Create a game for `num_players` (2, 3 or 4) using `seed` for all
@@ -405,13 +416,24 @@ impl TnEGame {
                 if !self.board.get_treasure(pos) {
                     return Err(Error::NoTreasure);
                 }
-                // Check if player is trying to take a non-border treasure when a border one is available
-                let PlayerAction::TakeTreasure(available_treasures) = self.next_action() else {
+                // Treasures nearer a board edge must be taken first (rulebook L40,
+                // "must take the treasures on the corner temples first").
+                //
+                // Ruled 2026-10-10: "closer to an edge should be taken first;
+                // if equal, the player chooses." So this is a total order on
+                // edge proximity, not a fixed set of special squares — the
+                // previous `SPECIAL_BORDER_POSITIONS` hardcoded two cells and
+                // let the other eight winged-beast temples be taken out of
+                // order.
+                let PlayerAction::TakeTreasure(available) = self.next_action() else {
                     unreachable!()
                 };
-                let is_taking_border = SPECIAL_BORDER_POSITIONS.get(pos);
-                let has_border_treasure = available_treasures.iter().any(|t| SPECIAL_BORDER_POSITIONS.get(*t));
-                if has_border_treasure && !is_taking_border {
+                let nearest = available
+                    .iter()
+                    .map(|t| edge_distance(*t))
+                    .min()
+                    .unwrap_or(u8::MAX);
+                if edge_distance(pos) > nearest {
                     return Err(Error::MustTakeBorderTreasureFirst);
                 }
             }
@@ -633,6 +655,23 @@ impl TnEGame {
                 self.board.set_treasure(pos, false);
 
                 curr_player.score_treasure += 1;
+
+                // Rulebook L38-40: the possessor of a green trader takes *all
+                // but one* of the kingdom's treasures. Previously a single take
+                // was ever queued, so a kingdom holding three or more yielded
+                // exactly one treasure and left the rest stranded under the
+                // player's own green trader. Re-check after every take and queue
+                // the next one while more than one remains.
+                let kingdom = self.board.find_kingdom(pos, &mut Bitboard::new());
+                let mut remaining = kingdom.treasures.clone();
+                remaining.retain(|p| *p != pos);
+                if kingdom.green_leader.is_some() && remaining.len() > 1 {
+                    extra_actions.push((
+                        current_player,
+                        PlayerAction::TakeTreasure(remaining),
+                        GameState::TakeTreasure,
+                    ));
+                }
                 None
             }
             Action::WarSelectLeader(leader) => {
@@ -758,23 +797,19 @@ impl TnEGame {
                             .conflicts
                             .retain(|con| con.conflict_leader != conflict_leader);
 
-                        // credit unification cell
+                        // Revert the unification cell to the real tile. Rulebook L78: "Remove the
+                        // unification tile. (Do not distribute a victory point as for normal
+                        // placement of a tile.)" So the tile lands but scores nothing — the
+                        // previous code called add_score here, awarding a point the rules
+                        // forbid, and because this block sits inside the per-conflict loop
+                        // it ran once per conflict colour, paying the same tile N times.
                         let ExternalConflict {
                             unification_tile_pos: uni_pos,
                             unification_tile_type,
                             ..
                         } = self.external_conflict.as_ref().unwrap();
-                        // revert to original
-                        self.board.set_tile_type(*uni_pos, *unification_tile_type);
-                        let mut visited = Bitboard::new();
-                        let kingdom = self.board.find_kingdom(*uni_pos, &mut visited);
-                        if let Some((p, _, _)) =
-                            kingdom.get_leader_info(self.board.get_tile_type(*uni_pos).as_leader())
-                        {
-                            self.players
-                                .get_mut(p)
-                                .add_score(self.board.get_tile_type(*uni_pos));
-                        }
+                        let (uni_pos, uni_tile_type) = (*uni_pos, *unification_tile_type);
+                        self.board.set_tile_type(uni_pos, uni_tile_type);
                     }
 
                     // defender draws back to 6
@@ -945,21 +980,29 @@ impl TnEGame {
                         }
                         TileType::Empty => unreachable!(),
                     }
-                    let matching_leader = kingdoms
-                        .iter()
-                        .find_map(|k| k.get_leader_info(tile_type.as_leader()).map(|(p, _, _)| p));
+                    // Rulebook L61: a victory point is distributed only "if the
+                    // tile does not join two kingdoms". Reaching this branch
+                    // means there was no same-colour conflict, which is NOT the
+                    // same as joining fewer than two kingdoms — this tile may
+                    // still be uniting two kingdoms that happen to hold
+                    // different colours, and then it scores nothing (L78).
+                    if kingdoms.len() < 2 {
+                        let matching_leader = kingdoms
+                            .iter()
+                            .find_map(|k| k.get_leader_info(tile_type.as_leader()).map(|(p, _, _)| p));
 
-                    // if the matching leader is not in the kingdom, check if black leader is in the kingdom
-                    // and if so, score for black leader
-                    let black_leader = kingdoms
-                        .iter()
-                        .find_map(|k| k.get_leader_info(Leader::Black).map(|(p, _, _)| p));
+                        // if the matching leader is not in the kingdom, check if black leader is in the kingdom
+                        // and if so, score for black leader
+                        let black_leader = kingdoms
+                            .iter()
+                            .find_map(|k| k.get_leader_info(Leader::Black).map(|(p, _, _)| p));
 
-                    match (matching_leader, black_leader) {
-                        (Some(p), _) | (None, Some(p)) => {
-                            self.players.get_mut(p).add_score(tile_type)
+                        match (matching_leader, black_leader) {
+                            (Some(p), _) | (None, Some(p)) => {
+                                self.players.get_mut(p).add_score(tile_type)
+                            }
+                            (None, None) => (),
                         }
-                        (None, None) => (),
                     }
                     self.check_treasure_at(to, &mut extra_actions);
                     self.check_monument(to, tile_type, &mut extra_actions);
@@ -1009,7 +1052,11 @@ impl TnEGame {
         };
 
         // check if game is over
-        if self.board.available_treasures_count() == 2 || self.bag.is_empty() {
+        // Rulebook: ends when "only one or two treasures on the board". Must be
+        // `<= 2`, not `== 2`: a green trader takes all but one of a kingdom's
+        // treasures in a single action, so the count can jump 4 -> 1 and skip 2
+        // entirely, leaving the game running past its real end.
+        if self.board.available_treasures_count() <= 2 || self.bag.is_empty() {
             (None, extra_actions)
         } else {
             (next_state, extra_actions)
@@ -1170,12 +1217,14 @@ impl TnEGame {
         // check if treasure is available for taking
         // Border treasure priority is enforced in validate_action
         let kingdom = self.board.find_kingdom(pos, &mut Bitboard::new());
-        if kingdom.treasures.iter().filter(|i| i.is_some()).count() > 1
-            && kingdom.green_leader.is_some()
-        {
+        if kingdom.treasures.len() > 1 && kingdom.green_leader.is_some() {
             let green_player = kingdom.green_leader.unwrap().0;
-            let treasures = kingdom.treasures.map(Option::unwrap);
-            extra_actions.push((green_player, PlayerAction::TakeTreasure(treasures), GameState::TakeTreasure))
+            let treasures = kingdom.treasures.clone();
+            extra_actions.push((
+                green_player,
+                PlayerAction::TakeTreasure(treasures),
+                GameState::TakeTreasure,
+            ))
         }
     }
 
@@ -1393,7 +1442,7 @@ pub enum PlayerAction {
         black: bool,
     },
     Normal,
-    TakeTreasure([Pos; 2]),
+    TakeTreasure(Vec<Pos>),
     BuildMonument(Pos, Vec<MonumentType>),
 }
 
@@ -1959,188 +2008,25 @@ impl PlayerState {
     }
 
     pub fn get_eval(&self, state: &TnEGame) -> i16 {
-        let mut s: i16 = 0;
+        // Single source of truth: the formula lives in `eval::tuned_value` with
+        // its coefficients extracted, so the tuner can fit them instead of
+        // editing numbers buried in here.
+        let seat = self.seat_of(state);
+        crate::eval::tuned_value(state, seat, &crate::eval::LeafWeights::default()).round() as i16
+    }
 
-        // === MINIMUM SCORE (Game-winning metric) ===
-        // The game is won by the player with the highest minimum color score.
-        // This is THE most important factor - weight it very heavily.
-        let min_score = self.calculate_score() as i16;
-        s += min_score * 150;  // Increased from 100
-
-        // === SCORE BALANCE ===
-        // Having one weak color is a huge liability. Penalize imbalanced scores.
-        let scores = [self.score_red, self.score_blue, self.score_green, self.score_black];
-        let max_color = *scores.iter().max().unwrap() as i16;
-        let min_color = *scores.iter().min().unwrap() as i16;
-        // Penalize imbalance - the bigger the gap, the worse
-        s -= (max_color - min_color) * 5;  // Reduced penalty
-
-        // === TREASURE VALUE ===
-        // Treasures are wildcards - very valuable for filling gaps
-        s += self.score_treasure as i16 * 30;
-
-        // === LEADER PRESENCE ===
-        // Leaders on the board are ESSENTIAL for scoring. 
-        // Without leaders, you can't score points. Strongly reward having leaders placed.
-        let mut leaders_placed = 0;
-        let mut leader_position_bonus = 0;
-        for (leader, score) in [
-            (Leader::Red, self.score_red),
-            (Leader::Blue, self.score_blue),
-            (Leader::Green, self.score_green),
-            (Leader::Black, self.score_black),
-        ] {
-            if self.get_leader(leader).is_some() {
-                leaders_placed += 1;
-                // Extra bonus for leaders in colors where we're weak
-                if score == min_color as u8 {
-                    leader_position_bonus += 40;  // Strong bonus for weak color leaders
-                }
-                // Significant bonus just for having the leader on board
-                // This should make withdrawing very costly
-                leader_position_bonus += 35;
-            } else {
-                // Penalty for NOT having a leader on the board
-                // Especially bad if we're weak in that color
-                if score == min_color as u8 {
-                    s -= 25;
-                }
-            }
-        }
-        s += leaders_placed * 30;  // Strong bonus per leader
-        s += leader_position_bonus;
-
-        // === CONFLICT SUPPORT (Revolt/War Readiness) ===
-        // Having tiles in hand that match our leaders is valuable for conflicts
-        // Red tiles are especially important for revolt defense
-        s += (self.hand_red as i16).min(4) * 10;  // Increased red value
-
-        // Tiles for war support in colors where we have leaders
-        if self.placed_red_leader.is_some() {
-            s += (self.hand_red as i16).min(3) * 5;
-        }
-        if self.placed_blue_leader.is_some() {
-            s += (self.hand_blue as i16).min(3) * 5;
-        }
-        if self.placed_green_leader.is_some() {
-            s += (self.hand_green as i16).min(3) * 5;
-        }
-        if self.placed_black_leader.is_some() {
-            s += (self.hand_black as i16).min(3) * 5;
-        }
-
-        // === KINGDOM STRENGTH ===
-        // Precompute connectable positions once
-        let connectable = state.board.connectable_bitboard();
-        let mut visited = Bitboard::new();
-
-        for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-            if let Some(pos) = self.get_leader(leader) {
-                // Nearby red tiles = revolt defense strength
-                let neighbors = pos.neighbors();
-                let nearby_red_count = (neighbors & state.board.red_tiles).count_ones();
-                s += nearby_red_count as i16 * 10;  // Increased - revolt defense is crucial
-
-                // Tiles in kingdom = potential scoring and war strength
-                if !visited.get(pos) {
-                    let kingdom_map = state.board.find_kingdom_map_fast(pos, connectable);
-                    visited |= kingdom_map;
-                    
-                    // Kingdom size bonus - larger kingdoms are more powerful
-                    let kingdom_size = kingdom_map.count_ones();
-                    s += (kingdom_size as i16).min(15) * 2;
-                    
-                    // Count matching tiles in kingdom (war support + future scoring)
-                    let tile_count = match leader {
-                        Leader::Red => (kingdom_map & state.board.red_tiles).count_ones(),
-                        Leader::Blue => (kingdom_map & state.board.blue_tiles).count_ones(),
-                        Leader::Green => (kingdom_map & state.board.green_tiles).count_ones(),
-                        Leader::Black => (kingdom_map & state.board.black_tiles).count_ones(),
-                        Leader::None => 0,
-                    };
-                    s += tile_count as i16 * 4;  // Increased from 3
-
-                    // Check for treasures in kingdom (valuable for green leader)
-                    if leader == Leader::Green {
-                        let treasure_count = (kingdom_map & state.board.treasures).count_ones();
-                        s += treasure_count as i16 * 20;  // Increased
-                    }
-                }
-            }
-        }
-
-        // === CATASTROPHE AVAILABILITY ===
-        // Having catastrophes available is strategically valuable
-        s += self.num_catastrophes as i16 * 5;
-
-        // === TOTAL SCORE SUM (Secondary metric) ===
-        // Raw point accumulation is still somewhat useful
-        s += self.score_sum() as i16 * 2;
-
-        // === TILE SCARCITY AWARENESS ===
-        // Consider what tiles remain in the bag and adjust strategy accordingly
-        // If a color is scarce in the bag, having tiles of that color is more valuable
-        let bag = state.bag();
-        let bag_total = bag.sum() as i16;
-        
-        if bag_total > 0 {
-            // Calculate scarcity bonus for each color we have in hand
-            // Fewer tiles in bag = higher scarcity = more valuable to have
-            let red_scarcity = if bag.red < 10 { (10 - bag.red) as i16 } else { 0 };
-            let blue_scarcity = if bag.blue < 10 { (10 - bag.blue) as i16 } else { 0 };
-            let green_scarcity = if bag.green < 10 { (10 - bag.green) as i16 } else { 0 };
-            let black_scarcity = if bag.black < 10 { (10 - bag.black) as i16 } else { 0 };
-            
-            // Bonus for holding scarce tiles
-            s += (self.hand_red as i16) * red_scarcity;
-            s += (self.hand_blue as i16) * blue_scarcity;
-            s += (self.hand_green as i16) * green_scarcity;
-            s += (self.hand_black as i16) * black_scarcity;
-            
-            // Penalty for needing weak color tiles when they're scarce in bag
-            // If we're weak in a color AND that color is scarce, it's harder to improve
-            let weak_colors = [
-                (self.score_red, bag.red),
-                (self.score_blue, bag.blue),
-                (self.score_green, bag.green),
-                (self.score_black, bag.black),
-            ];
-            for (score, bag_count) in weak_colors {
-                if score == min_color as u8 && bag_count < 5 {
-                    // Weak in this color and it's scarce - bad situation
-                    s -= (5 - bag_count) as i16 * 3;
-                }
-            }
-        }
-        
-        // === ENDGAME AWARENESS ===
-        // When bag is nearly empty, focus more on immediate scoring
-        if bag_total < 20 {
-            // Late game - current scores matter more
-            s += min_score * 20; // Extra weight on minimum score in endgame
-        }
-
-        // === MONUMENT CONTROL ===
-        // Monuments generate ongoing points - valuable to control
-        for monument in &state.monuments {
-            let leaders = monument.monument_type.unpack();
-            let monument_pos = monument.pos_top_left;
-            
-            // Find the kingdom this monument is in
-            let monument_kingdom = state.board.find_kingdom_map_fast(monument_pos, connectable);
-            
-            // Check if we have matching leaders in this kingdom
-            for &leader in &leaders {
-                if let Some(leader_pos) = self.get_leader(leader) {
-                    if monument_kingdom.get(leader_pos) {
-                        // We have a matching leader in the monument's kingdom
-                        s += 40;
-                    }
-                }
-            }
-        }
-
-        s
+    /// Which seat this `PlayerState` belongs to. Derived by identity, since a
+    /// game holds exactly one `PlayerState` per seat.
+    fn seat_of(&self, state: &TnEGame) -> Player {
+        (0..state.num_players as usize)
+            .map(|i| Player::from_index(i))
+            .find(|p| {
+                std::ptr::eq(
+                    state.players.get(*p) as *const _,
+                    self as *const PlayerState,
+                )
+            })
+            .unwrap_or(Player::None)
     }
 
     pub(crate) fn hand_to_vec(&self) -> Vec<TileType> {
@@ -2384,6 +2270,17 @@ pub static RIVER: Lazy<Bitboard> = Lazy::new(|| {
     ret
 });
 
+/// Distance from `pos` to the nearest edge of the board.
+///
+/// Rulebook L40 requires the treasures "on the corner temples" to be taken
+/// first. Ruled 2026-10-10 to mean: nearer an edge wins, ties are free. So
+/// priority is simply this distance, and no list of special squares is needed.
+pub fn edge_distance(pos: Pos) -> u8 {
+    pos.x.min(H as u8 - 1 - pos.x)
+        .min(pos.y.min(W as u8 - 1 - pos.y))
+}
+
+/// Default starting board layout: `x` river, `t` winged-beast temple+treasure.
 const BOARD: [&str; 11] = [
     "....xxxxx.t.x...",
     ".t..x.......x..t",
@@ -2681,14 +2578,7 @@ impl Board {
         kingdom.map = map;
 
         // Find treasures using bitboard intersection
-        let treasure_positions = map & self.treasures;
-        let mut treasure_iter = treasure_positions.iter();
-        if let Some(t1) = treasure_iter.next() {
-            kingdom.treasures[0] = Some(t1);
-            if let Some(t2) = treasure_iter.next() {
-                kingdom.treasures[1] = Some(t2);
-            }
-        }
+        kingdom.treasures = (map & self.treasures).iter().collect();
 
         kingdom.red_tiles = (map & self.red_tiles).count_ones();
         kingdom.blue_tiles = (map & self.blue_tiles).count_ones();
@@ -3662,8 +3552,15 @@ mod tests {
         assert_eq!(game.players.get(Player::Player2).hand_sum(), hand_before - 1);
     }
 
+    /// Regression (BUGS.md B2): a tile that joins **two** kingdoms scores
+    /// nothing, even when no same-colour conflict arises.
+    ///
+    /// Rulebook L61 awards the point only "if the tile does not join two
+    /// kingdoms", and L78 repeats it. This test previously asserted
+    /// `score_red == 1` — it was pinning the bug, crediting a black leader for
+    /// a tile that united two separate kingdoms.
     #[test]
-    fn place_tile_does_not_trigger_external_conflict() {
+    fn place_tile_joining_two_kingdoms_scores_nothing() {
         let mut game = TnEGame::new();
         ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
         game.process(Action::PlaceLeader {
@@ -3691,8 +3588,37 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ret, (Player::Player1, PlayerAction::Normal));
-        assert_eq!(game.players.get_mut(Player::Player1).score_red, 1);
+        // (0,1) touches two kingdoms that were not previously connected:
+        // {(0,2), (0,3 black leader)} and {(1,1 temple), (1,0 red leader)}.
+        // The black-leader rule (L62) must not apply, because the point is only
+        // distributed when the tile joins fewer than two kingdoms.
+        assert_eq!(game.players.get_mut(Player::Player1).score_red, 0);
         assert_eq!(game.players.get_mut(Player::Player2).score_red, 0);
+    }
+
+    /// The complement of the above: a tile joining a **single** kingdom still
+    /// scores for a matching leader, and for a black leader otherwise.
+    #[test]
+    fn place_tile_joining_one_kingdom_still_scores() {
+        let mut game = TnEGame::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
+        game.process(Action::PlaceLeader {
+            pos: pos!(1, 0),
+            leader: Leader::Red,
+        })
+        .unwrap();
+        // (0,1) is orthogonally adjacent to the red leader at (1,0) and joins
+        // only that kingdom.
+        game.process(Action::PlaceTile {
+            pos: pos!(0, 1),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+        assert_eq!(
+            game.players.get(Player::Player1).score_red,
+            1,
+            "a single-kingdom placement must still score"
+        );
     }
 
     #[test]
@@ -3780,6 +3706,82 @@ mod tests {
         .unwrap();
         assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileType::Empty);
         assert_eq!(game.next_state(), GameState::Normal);
+    }
+
+    /// Regression (BUGS.md B1): resolving a war places the unification tile but
+    /// must not award a victory point for it.
+    ///
+    /// Rulebook L78: "Remove the unification tile. (Do not distribute a victory
+    /// point as for normal placement of a tile.)" The old code called
+    /// `add_score` for the unification cell, and because the block sat inside
+    /// the per-conflict loop it paid the same tile once per conflict colour.
+    ///
+    /// Point accounting for this position (P1 black leader, P2 black leader,
+    /// unification cell (1,2)); black cubes only:
+    ///
+    ///   P2 places their own black tile at (0,2) beside their own black
+    ///   leader            -> P2 +1   (L61-62)
+    ///   P1 wins the war    -> P1 +1   (L72)
+    ///   (0,2) discarded    -> P1 +1   (L73)
+    ///   the unification cell at (1,2) -> +0   (L78)
+    ///
+    /// So black totals are P1 = 2, P2 = 1. The old code produced P1 = 3, because
+    /// it also credited the unification cell.
+    #[test]
+    fn unification_tile_awards_no_victory_point() {
+        let mut game = TnEGame::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
+        game.process(Action::PlaceLeader {
+            pos: pos!(1, 0),
+            leader: Leader::Black,
+        })
+        .unwrap();
+        game.process(Action::PlaceTile {
+            pos: pos!(1, 3),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Black);
+        game.process(Action::PlaceLeader {
+            pos: pos!(0, 3),
+            leader: Leader::Black,
+        })
+        .unwrap();
+        game.process(Action::PlaceTile {
+            pos: pos!(0, 2),
+            tile_type: TileType::Black,
+        })
+        .unwrap();
+
+        game.players.get_mut(Player::Player1).hand_black = 2;
+        game.process(Action::PlaceTile {
+            pos: pos!(1, 2),
+            tile_type: TileType::Black,
+        })
+        .unwrap();
+        game.process(Action::WarSelectLeader(Leader::Black))
+        .unwrap();
+        game.players.get_mut(Player::Player1).hand_black = 2;
+        game.process(Action::AddSupport(2))
+        .unwrap();
+        game.process(Action::AddSupport(0))
+        .unwrap();
+
+        // The real tile does land on the unification cell.
+        assert_eq!(
+            game.board.get_tile_type(pos!(1, 2)),
+            TileType::Black,
+            "the unification cell must become the played tile"
+        );
+
+        let p1 = game.players.get(Player::Player1).score_black;
+        let p2 = game.players.get(Player::Player2).score_black;
+        assert_eq!(
+            (p1, p2),
+            (2, 1),
+            "the unification cell must not add a point (got p1={p1}, p2={p2})"
+        );
     }
 
     #[test]
@@ -4475,6 +4477,65 @@ mod tests {
         assert_eq!(ret.0, Player::Player2);
     }
 
+    /// Clear every treasure off the board so a test can set an exact count.
+    fn clear_treasures(game: &mut TnEGame) {
+        for x in 0..H {
+            for y in 0..W {
+                game.board.set_treasure(pos!(x as u8, y as u8), false);
+            }
+        }
+    }
+
+    /// Regression (rulebook: "The game ends ... when there are only one or two
+    /// treasures on the board"). A green trader takes *all but one* of a
+    /// kingdom's treasures in a single action, so the remaining count can jump
+    /// straight from 3 to 1 without ever equalling 2. The old `== 2` check
+    /// missed that case and let the game run past its real end.
+    #[test]
+    fn test_game_ends_when_one_treasure_remains() {
+        let mut game = TnEGame::new();
+        clear_treasures(&mut game);
+
+        // Three on the board: still playing.
+        for p in [pos!(0, 0), pos!(0, 1), pos!(0, 2)] {
+            game.board.set_treasure(p, true);
+        }
+        game.process(Action::Pass).unwrap();
+        assert!(
+            !game.state.is_empty(),
+            "game must continue while three treasures remain"
+        );
+
+        // The trader takes two at once, leaving one: game over.
+        game.board.set_treasure(pos!(0, 1), false);
+        game.board.set_treasure(pos!(0, 2), false);
+        assert_eq!(game.board.available_treasures_count(), 1);
+        // Once the turn ends, `process` rejects further actions with
+        // `Error::GameOver`; drive the turn to completion and check the state
+        // stack drained rather than unwrapping a move that can no longer exist.
+        let _ = game.process(Action::Pass);
+        let _ = game.process(Action::Pass);
+        assert!(
+            game.state.is_empty(),
+            "game must end when only one treasure remains (count skipped 2)"
+        );
+        assert!(matches!(game.process(Action::Pass), Err(Error::GameOver)));
+    }
+
+    /// The plain boundary case: exactly two treasures remaining ends the game.
+    #[test]
+    fn test_game_ends_at_exactly_two_treasures() {
+        let mut game = TnEGame::new();
+        clear_treasures(&mut game);
+        for p in [pos!(0, 0), pos!(0, 1)] {
+            game.board.set_treasure(p, true);
+        }
+        assert_eq!(game.board.available_treasures_count(), 2);
+        let _ = game.process(Action::Pass);
+        let _ = game.process(Action::Pass);
+        assert!(game.state.is_empty(), "game must end at exactly two treasures");
+    }
+
     // ==================== TEMPLE TESTS ====================
 
     #[test]
@@ -4604,50 +4665,154 @@ mod tests {
     }
 
     // ==================== BORDER TREASURE PRIORITY TESTS ====================
+    // `SPECIAL_BORDER_POSITIONS` was removed: it hardcoded two squares and
+    // encoded the pre-ruling interpretation of L40. Priority is now
+    // `edge_distance`, which `test_edge_distance_is_min_distance_to_any_edge`
+    // and `test_must_take_border_treasure_first` cover.
 
-    #[test]
-    fn test_special_border_positions_defined() {
-        // Verify that special border positions are defined correctly
-        assert!(SPECIAL_BORDER_POSITIONS.get(pos!(1, 15)));
-        assert!(SPECIAL_BORDER_POSITIONS.get(pos!(8, 14)));
-        
-        // Other positions should not be special
-        assert!(!SPECIAL_BORDER_POSITIONS.get(pos!(0, 0)));
-        assert!(!SPECIAL_BORDER_POSITIONS.get(pos!(1, 1)));
-    }
-
+    /// Rulebook L40 / ruling 2026-10-10: "must take the treasures on the corner
+    /// temples first" means *nearer a board edge wins; ties are the player's
+    /// choice*. The old implementation hardcoded two special squares, which is
+    /// why (1,15) and (0,10) had different priorities despite both sitting on
+    /// an edge — they are in fact tied, and either may be taken.
     #[test]
     fn test_must_take_border_treasure_first() {
         let mut game = TnEGame::new();
-        
-        // Directly set up the scenario:
-        // Put a green leader adjacent to the border treasure at (1,15)
         game.board.set_leader(pos!(1, 14), Leader::Green);
         game.board.set_player(pos!(1, 14), Player::Player1);
         game.players.0[0].placed_green_leader = Some(pos!(1, 14));
-        
-        // Put an additional treasure somewhere in the connected kingdom
-        // The kingdom already has treasure at (1,15) from initial setup
-        // Add a second treasure at (0, 10) which is also an initial treasure position
-        // We need to connect these two
-        
-        // Instead, let's manually create the TakeTreasure action state
-        // Simulate that the player needs to take a treasure with options:
-        // - (1, 15) is a border treasure
-        // - (0, 10) is a non-border treasure
-        
-        // Set up player action to be TakeTreasure with these two positions
+
         game.state.push(GameState::TakeTreasure);
         game.play_action_stack.clear();
-        game.play_action_stack.push((Player::Player1, PlayerAction::TakeTreasure([pos!(1, 15), pos!(0, 10)])));
-        
-        // Trying to take non-border treasure (0, 10) when border (1, 15) is available should fail
-        let ret = game.process(Action::TakeTreasure(pos!(0, 10)));
-        assert_eq!(ret.unwrap_err(), Error::MustTakeBorderTreasureFirst);
-        
-        // Taking border treasure (1, 15) should succeed
-        let ret = game.process(Action::TakeTreasure(pos!(1, 15)));
-        assert!(ret.is_ok());
+        // Both (1,15) and (0,10) are on a board edge: edge distance 0.
+        assert_eq!(edge_distance(pos!(1, 15)), 0);
+        assert_eq!(edge_distance(pos!(0, 10)), 0);
+        game.play_action_stack.push((
+            Player::Player1,
+            PlayerAction::TakeTreasure(vec![pos!(1, 15), pos!(0, 10)]),
+        ));
+
+        // Tied, so the player chooses — taking (0,10) must now be allowed.
+        assert!(
+            game.process(Action::TakeTreasure(pos!(0, 10))).is_ok(),
+            "ties at equal edge distance are the player's choice"
+        );
+    }
+
+    /// The actual priority: a treasure further from every edge must wait while
+    /// a nearer one is still available.
+    #[test]
+    fn test_treasure_farther_from_edge_must_wait() {
+        let mut game = TnEGame::new();
+        game.state.push(GameState::TakeTreasure);
+        game.play_action_stack.clear();
+        let near = pos!(1, 15); // right edge, distance 0
+        let far = pos!(5, 5); // interior, distance 5
+        assert_eq!(edge_distance(near), 0);
+        assert!(edge_distance(far) > edge_distance(near));
+        game.board.set_treasure(near, true);
+        game.board.set_treasure(far, true);
+        game.play_action_stack.push((
+            Player::Player1,
+            PlayerAction::TakeTreasure(vec![near, far]),
+        ));
+
+        assert_eq!(
+            game.process(Action::TakeTreasure(far)).unwrap_err(),
+            Error::MustTakeBorderTreasureFirst
+        );
+        assert!(game.process(Action::TakeTreasure(near)).is_ok());
+    }
+
+    /// Regression (BUGS.md B3): the green trader takes **all but one** of the
+    /// kingdom's treasures.
+    ///
+    /// Rulebook L38-40. The old code queued exactly one `TakeTreasure` per
+    /// trigger and could not even record a third treasure (`Kingdom.treasures`
+    /// was `[Option<Pos>; 2]`), so a kingdom holding three or more yielded one
+    /// treasure and stranded the rest under the player's own green trader.
+    #[test]
+    fn green_trader_takes_all_but_one_treasure() {
+        let mut game = TnEGame::new();
+
+        // A single connected stretch with a green leader and three treasures.
+        // Column 7 rows 0..4 are land on the default board.
+        for y in 0u8..5 {
+            game.board.set_tile_type(pos!(y, 7), TileType::Black);
+        }
+        game.board.set_leader(pos!(2, 7), Leader::Green);
+        game.board.set_player(pos!(2, 7), Player::Player1);
+        game.players.0[0].placed_green_leader = Some(pos!(2, 7));
+
+        for p in [pos!(0, 7), pos!(1, 7), pos!(3, 7), pos!(4, 7)] {
+            game.board.set_treasure(p, true);
+        }
+
+        // Four treasures, a green leader present -> the trigger fires.
+        let kingdom = game.board.find_kingdom(pos!(2, 7), &mut Bitboard::new());
+        assert_eq!(
+            kingdom.treasures.len(),
+            4,
+            "the kingdom must record every treasure, not just two"
+        );
+        assert!(kingdom.green_leader.is_some());
+
+        // Simulate the queued take directly: each take re-checks, so three of
+        // the four are collected (all but one).
+        game.state.push(GameState::TakeTreasure);
+        game.play_action_stack.clear();
+        let available = kingdom.treasures.clone();
+        game.play_action_stack
+            .push((Player::Player1, PlayerAction::TakeTreasure(available)));
+
+        let mut takes = 0;
+        loop {
+            let PlayerAction::TakeTreasure(avail) = game.next_action() else {
+                break;
+            };
+            let Some(&pick) = avail.first() else { break };
+            // Respect the edge-priority rule when choosing.
+            let nearest = avail.iter().map(|t| edge_distance(*t)).min().unwrap();
+            let pick = *avail.iter().find(|t| edge_distance(**t) == nearest).unwrap();
+            let _ = pick;
+            game.process(Action::TakeTreasure(pick)).unwrap();
+            takes += 1;
+            if takes > 8 {
+                break;
+            }
+        }
+
+        assert_eq!(
+            takes, 3,
+            "four treasures means the trader takes three (all but one)"
+        );
+        // Assert on this kingdom, not the board total — the default board ships
+        // with ten starting treasures on the winged-beast cells.
+        let after = game.board.find_kingdom(pos!(2, 7), &mut Bitboard::new());
+        assert_eq!(
+            after.treasures.len(),
+            1,
+            "exactly one treasure is left behind in the kingdom"
+        );
+        assert_eq!(
+            game.players.get(Player::Player1).score_treasure,
+            3,
+            "the player collected three treasures"
+        );
+    }
+
+    /// `edge_distance` is a total order on proximity, so the generator's
+    /// filtering and the validator's check must agree; otherwise the search
+    /// emits moves the rules reject.
+    #[test]
+    fn test_edge_distance_is_min_distance_to_any_edge() {
+        assert_eq!(edge_distance(pos!(0, 0)), 0);
+        assert_eq!(edge_distance(pos!(10, 15)), 0);
+        assert_eq!(edge_distance(pos!(5, 0)), 0);
+        assert_eq!(edge_distance(pos!(0, 7)), 0);
+        assert_eq!(edge_distance(pos!(5, 5)), 5);
+        // Ties are common and must compare equal.
+        assert_eq!(edge_distance(pos!(0, 10)), edge_distance(pos!(1, 15)));
     }
 }
 #[cfg(test)]

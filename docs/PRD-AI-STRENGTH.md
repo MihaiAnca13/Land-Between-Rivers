@@ -4,6 +4,14 @@ Status: `ACTIVE`. Supersedes the strength ambitions in `003-ai-search.md`
 (kept as the *v0 heuristic-PUCT* design). Map evaluation (`004`) is **deferred**
 until this is done.
 
+> **Read [`BUGS.md`](BUGS.md) first.** It holds rules-engine defects that
+> silently change final scores and game length — including a unification tile
+> awarding a victory point the rulebook explicitly forbids, the green trader
+> taking one treasure where the rule says "all but one", and 163 tiles in play
+> instead of 153. An agent tuned against an incorrect rules engine learns the
+> wrong game, and no amount of search or evaluation work makes up for it. That
+> register is worked before this one.
+
 ## 1. Objective
 
 Build the **strongest practical Tigris & Euphrates agent** we can, measured on a
@@ -15,19 +23,48 @@ push as high as compute allows.
 - Determinism: fixed seeds + fixed budget ⇒ identical play.
 - Legality: never plays an illegal move; never degenerates (no infinite loops).
 
-## 2. Current status (baseline v0)
+## 2. Current status
 
-Heuristic PUCT (`src/puct.rs` + `src/eval.rs`), after recent fixes:
+Heuristic PUCT (`src/puct.rs` + `src/eval.rs`), after the 2026-10 value-signal
+and turn-horizon fixes:
 
 | Matchup | Result |
 |---|---|
-| PUCT(sims 200, depth 6) vs Random | ~15–5 (wins) |
-| PUCT(sims 200, depth 6) vs Negamax depth 1 | **loses ~0–12** |
-| Rulebook map, 4p self-play seat fairness | uniform (χ²≈1.1) |
+| PUCT(sims 400, depth 6, 100 children) vs Random | 12–0 (wins) |
+| PUCT(sims 400, depth 6, 100 children) vs Negamax depth 1 | ~~16–11–1 over 28 games (57%)~~ — **retracted**, see below |
+| Rulebook map, 4p self-play seat fairness | uniform (χ²≈1.1); all games terminate |
 
-Root causes already fixed: binary/zero value signal (now graded), lossy Zobrist
-hash, top-K pruning that excluded whole action kinds. **Remaining: it is simply
-weak** — it loses to a 1-ply baseline.
+**The 57% figure above is retracted** (review 2026-10-10, see `PLAN.md`). It
+rests on 28 games, where the 95% interval is roughly ±17 points — the result is
+not distinguishable from a coin flip, and every ladder claim in this document
+inherited that weakness. `head-to-head` now reports a Wilson interval and a
+significance flag, and the 2p ladder has since been re-measured at 400 games:
+the alpha-beta engine at depth 3 sits at **48.4% [43.5–53.3]** against Negamax
+depth 2 — a wash, so the 2p ladder has not actually advanced.
+
+**Player count is 3–4, not 2** (rulebook: "A game for 3 to 4 players"). Two
+points follow, and both were missed until this review:
+- Alpha-beta cannot be the 4p agent. It negates on every seat change, which
+  assumes zero-sum; with 3–4 players each seat maximises its own score, so the
+  negation inverts the wrong objective. `EngineEvaluator` was likewise a
+  hardcoded `P1 − P2`. **The 4p agent is PUCT**; alpha-beta is retained only as
+  a 2p yardstick.
+- There was **no 4p measurement tooling** — `head_to_head_agent` hardcoded
+  `start_game(2, …)`. Added `arena4`, scoring mean final score / win rate / mean
+  rank, which is the only well-defined notion of "winning" in a 4p race.
+
+**Root cause found and fixed (the real reason it lost to a 1-ply baseline):**
+the two-player utility was still *binary*. The squash divided the centred value
+by the mean absolute deviation, and for two players `(raw_i − mean)/mad ≡ ±0.5`,
+so every non-tied leaf collapsed to the same two values (≈0.12/0.88). The
+search had no gradient and picked moves essentially at random. Replaced with a
+**fixed-scale squash** (`DomainEvaluator::utility_vector`, scale = 100). This
+alone moved PUCT vs Negamax d1 from **0–12 → ~57%**.
+
+Earlier fixes (kept): lossy Zobrist hash, top-K pruning that excluded whole
+action kinds. **Remaining: a 200–400-sim PUCT is still only about as strong as
+1-ply negamax** — it needs effective priors (C1) and a calibrated value (B) to
+beat the deeper baselines.
 
 ## 3. Baseline ladder (the yardstick)
 
@@ -47,8 +84,8 @@ Later rungs (self-play / human-proxy):
 ## 4. Workstreams (priority order)
 
 ### A. Search correctness & representation  → M1
-- A1 **Turn/round-aware horizon**: search whole turns/rounds; never cut mid-turn
-  (honor `same_player_continues`). Primary suspect for the Negamax-d1 losses.
+- A1 ✅ **Turn/round-aware horizon**: search whole turns/rounds; never cut mid-turn
+  (honor `same_player_continues`). Done in `puct.rs` (tree search + rollouts).
 - A2 **Chance handling for tile draws**: replace single cloned-RNG sampling with
   determinization (sample K worlds, average) or explicit chance nodes.
 - A3 **Tactical unit tests**: forced conflicts/wins, no-blunder positions, illegal
@@ -66,8 +103,11 @@ Later rungs (self-play / human-proxy):
   turn-order context.
 
 ### C. Priors  → M2
-- C1 Replace hand weights with **shallow-lookahead priors** (1–2-ply negamax-style
-  score over children), which strictly dominates the current guesses.
+- C1 **Shallow-lookahead priors** (1–2-ply negamax-style score over children),
+  which strictly dominates the hand weights. Implemented
+  (`DomainEvaluator::shallow_prior_weights`, `PuctConfig.shallow_depth`) but
+  full-board lookahead is too slow at every node — must be depth-limited
+  (root-first) and re-tuned.
 - C2 Keep the ε-floor; keep per-kind diversity in pruning.
 
 ### D. Learning (NN)  → M3
@@ -88,7 +128,8 @@ Later rungs (self-play / human-proxy):
 
 ## 5. Milestones (waypoints; the bar is "as high as we can")
 
-- **M1**: beats Random and **Negamax d1** ≥ 75%; no degenerate games.
+- **M1**: beats Random ✅ (12–0) and **Negamax d1** — currently **57%** (16–11–1,
+  28 games), not yet ≥ 75%; no degenerate games ✅.
 - **M2**: beats **Negamax d2** ≥ 75% and **d4** ≥ 55% (heuristic-only).
 - **M3**: NN-augmented agent beats the M2 agent ≥ 60% head-to-head.
 - **M4**: NN agent beats **Negamax d4** ≥ 80%; stable across 2/3/4p.

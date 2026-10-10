@@ -13,6 +13,19 @@ use crate::game::{Action, Player, PlayerAction, Rng, TnEGame};
 use crate::solver::TigrisAndEuphrates;
 use minimax::{Game, Strategy};
 
+/// Extra plies the search may run past a depth cap to finish an in-progress
+/// turn (PRD-AI-STRENGTH A1). Real turns are a couple of plies plus any
+/// conflict/treasure/monument resolution; this is only a pathological-loop
+/// safety valve, not a normal horizon.
+const TURN_EXTENSION_SLACK: u32 = 32;
+
+/// True while the player who just acted still has moves left this turn (their
+/// second action, or pending conflict/treasure/monument resolution). Shared
+/// with legacy Negamax so both searches agree on what a turn is.
+fn turn_continues(state: &TnEGame) -> bool {
+    <TigrisAndEuphrates as Game>::same_player_continues(state)
+}
+
 /// Search configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct PuctConfig {
@@ -35,6 +48,18 @@ pub struct PuctConfig {
     pub max_depth: u32,
     /// Keep only the top-K children by prior at each node (large action space).
     pub max_children: usize,
+    /// Use one-ply lookahead (raw evaluator) priors instead of the hand-tuned
+    /// weights (PRD-AI-STRENGTH C1). `Some(k)` applies them for nodes at depth
+    /// `<= k` (root is depth 0); `None` disables. Depth-limiting is essential:
+    /// a full-board lookahead at every node is too slow to search with.
+    pub shallow_depth: Option<u32>,
+    /// Utility squash scale passed to the default domain evaluator (PRD E2).
+    pub value_scale: f32,
+    /// Leaf-evaluation coefficients. `None` keeps the incumbent
+    /// `PlayerState::get_eval` path exactly as it was; `Some(w)` evaluates
+    /// leaves with `eval::tuned_value` under `w`, which is what the tuner
+    /// searches over.
+    pub leaf_weights: Option<crate::eval::LeafWeights>,
 }
 
 impl Default for PuctConfig {
@@ -49,6 +74,9 @@ impl Default for PuctConfig {
             repetition_penalty: 0.5,
             max_depth: 6,
             max_children: 150,
+            shallow_depth: None,
+            value_scale: 100.0,
+            leaf_weights: None,
         }
     }
 }
@@ -150,9 +178,16 @@ pub struct Puct {
 
 impl Puct {
     pub fn new(config: PuctConfig, seed: u64) -> Self {
+        let mut evaluator = DomainEvaluator::new();
+        evaluator.weights.scale = config.value_scale.max(1.0);
+        // Without this the tuner's weights are silently dropped and every
+        // candidate scores identically to the incumbent.
+        if config.leaf_weights.is_some() {
+            evaluator.leaf_weights = config.leaf_weights;
+        }
         Puct {
             config,
-            evaluator: DomainEvaluator::new(),
+            evaluator,
             rng: Rng::new(seed),
             report: SearchReport::default(),
             seed,
@@ -167,6 +202,16 @@ impl Puct {
 
     pub fn config(&self) -> PuctConfig {
         self.config
+    }
+
+    /// Absolute ply ceiling while a turn is still in progress (A1). Normal play
+    /// finishes a turn within a couple of plies; this only bounds pathological
+    /// lines so a never-ending turn cannot grow the tree without limit.
+    fn horizon_ceiling(&self) -> u32 {
+        self.config
+            .max_depth
+            .max(self.config.depth_cap)
+            .saturating_add(TURN_EXTENSION_SLACK)
     }
 
     pub fn report(&self) -> SearchReport {
@@ -220,7 +265,16 @@ impl Puct {
             arena[node_idx].value = DomainEvaluator::terminal_vector(&arena[node_idx].state);
             return;
         }
-        let weights = eval::prior_weights(&arena[node_idx].state, &actions);
+        let use_shallow = matches!(
+            self.config.shallow_depth,
+            Some(k) if arena[node_idx].depth <= k
+        );
+        let weights = if use_shallow {
+            self.evaluator
+                .shallow_prior_weights(&arena[node_idx].state, &actions)
+        } else {
+            eval::prior_weights(&arena[node_idx].state, &actions)
+        };
         let mut priors = eval::normalize_priors(&weights, self.config.epsilon);
 
         // Large action space: prune to top-K, but guarantee the best move of
@@ -364,13 +418,26 @@ impl Puct {
                 // Treat a repeated state as a dead-end leaf: do not descend.
                 break;
             }
-            // Hard tree-depth cap: bounds the search tree (and memory) even when
-            // a line never reaches a terminal position.
-            if arena[node_idx].depth >= self.config.max_depth {
-                break;
-            }
-            if self.config.depth_cap > 0 && arena[node_idx].depth >= self.config.depth_cap {
-                *cap_hits += 1;
+            // A1 (PRD-AI-STRENGTH): never cut the horizon mid-turn. A turn is
+            // the atomic unit the horizon is measured in: if the player who
+            // just acted gets to move again (their second action, or pending
+            // conflict/treasure/monument resolution) the depth caps do not
+            // apply until the turn ends. `same_player_continues` is the same
+            // predicate legacy Negamax uses, so both searches share one
+            // definition of a turn.
+            if !turn_continues(&arena[node_idx].state) {
+                // Hard tree-depth cap: bounds the search tree (and memory) even
+                // when a line never reaches a terminal position.
+                if arena[node_idx].depth >= self.config.max_depth {
+                    break;
+                }
+                if self.config.depth_cap > 0 && arena[node_idx].depth >= self.config.depth_cap {
+                    *cap_hits += 1;
+                    break;
+                }
+            } else if arena[node_idx].depth >= self.horizon_ceiling() {
+                // Safety valve: a pathological never-ending turn cannot extend
+                // the search without bound.
                 break;
             }
         }
@@ -408,11 +475,16 @@ impl Puct {
     }
 
     fn rollout(&mut self, mut state: TnEGame) -> [f32; 4] {
-        let np = state.num_players.max(1) as u32;
-        let mut plies = self.config.depth_cap.max(1);
-        plies = plies.div_ceil(np) * np; // completed rounds
-        for _ in 0..plies {
+        let target = self.config.depth_cap.max(1);
+        let ceiling = target.saturating_add(TURN_EXTENSION_SLACK);
+        let mut plies = 0u32;
+        while plies < ceiling {
             if state.state.is_empty() {
+                break;
+            }
+            // A1: only stop at a turn boundary once the target length is met,
+            // so the rollout value is never taken mid-turn.
+            if plies >= target && !turn_continues(&state) {
                 break;
             }
             let actions = legal_actions(&state);
@@ -434,6 +506,7 @@ impl Puct {
             if state.process(actions[pick]).is_err() {
                 break;
             }
+            plies += 1;
         }
         self.leaf_value(&state)
     }
@@ -532,13 +605,18 @@ impl Puct {
         if n == 0 {
             return None;
         }
-        // Order by mean value Q desc, then visits desc, then factor key asc.
+        // Robust PUCT move selection: prefer the most-visited child, breaking
+        // ties by mean value, prior and factor key. (Selecting by a noisy mean
+        // value alone picks lucky low-visit outliers.)
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| {
-            info.q[b]
-                .partial_cmp(&info.q[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(info.visits[b].cmp(&info.visits[a]))
+            info.visits[b]
+                .cmp(&info.visits[a])
+                .then(
+                    info.q[b]
+                        .partial_cmp(&info.q[a])
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
                 .then(
                     info.priors[b]
                         .partial_cmp(&info.priors[a])
@@ -623,6 +701,10 @@ pub fn legal_actions(state: &TnEGame) -> Vec<Action> {
         }
         other => other.generate_moves(state),
     };
+    // Drop candidates the rules engine would reject, so the search never treats
+    // an illegal move as a silent no-op.
+    let gs = state.next_state();
+    actions.retain(|a| state.validate_action(*a, gs).is_ok());
     actions.sort_by_key(|a| eval::Factor::from(a).key());
     actions.dedup();
     actions

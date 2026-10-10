@@ -1,4 +1,6 @@
 use macroquad::{miniquad::conf::Icon, prelude::*};
+use crate::puct::{Puct, PuctConfig};
+use crate::solver::TigrisAndEuphrates;
 use minimax::{Negamax, Strategy};
 
 use crate::game::{
@@ -441,10 +443,26 @@ async fn run_history(history: Vec<TnEGame>) {
     }
 }
 
-async fn run(mut game: TnEGame, self_play: bool) {
+async fn run(mut game: TnEGame, self_play: bool, human_seat: Player, sims: u32) {
     let mut ui = GameUIState::new().await;
-    // Use Negamax with depth 4 for stronger play
-    let mut ai_strategy = Negamax::new(Evaluator::default(), 4);
+    // One search agent per seat. The previous build hardwired
+    // `Negamax<Evaluator>` at depth 4 driving Player2 only, which is both the
+    // weakest search in the tree and 2p-only — T&E is a 3–4 player game
+    // (rulebook: "A game for 3 to 4 players").
+    let num_players = game.num_players;
+    let mut agents: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = (0..num_players)
+        .map(|i| {
+            Box::new(Puct::new(
+                PuctConfig {
+                    sims,
+                    max_depth: 6,
+                    max_children: 100,
+                    ..Default::default()
+                },
+                0x5EED ^ (i as u64 * 0x9E37_79B9),
+            )) as Box<dyn Strategy<TigrisAndEuphrates>>
+        })
+        .collect();
     
     // Move counter for limiting self-play games
     let mut move_count = 0;
@@ -600,13 +618,11 @@ async fn run(mut game: TnEGame, self_play: bool) {
             screenshot("screenshot.png");
         }
 
-        // AI plays for Player 2, or both players if self_play mode
+// The human takes `human_seat`; every other seat is played by the agent.
         let should_ai_play = if self_play {
-            // In self_play mode, AI plays for both players
             true
         } else {
-            // In normal mode, AI only plays for Player 2
-            game.next_player() == Player::Player2
+            game.next_player() != human_seat
         };
 
         if should_ai_play {
@@ -623,7 +639,8 @@ async fn run(mut game: TnEGame, self_play: bool) {
                 return;
             }
             
-            let m = ai_strategy.choose_move(&game);
+            let seat = game.next_player().index().unwrap_or(0);
+            let m = agents[seat].choose_move(&game);
             if m.is_none() {
                 // take a screenshot
                 screenshot("no_move.png");
@@ -693,14 +710,19 @@ pub fn history_viewer(games: Vec<TnEGame>) {
 }
 
 pub fn play(game: TnEGame) {
-    play_with_options(game, false);
+    play_with_options(game, false, Player::Player1, 800)
 }
 
 pub fn play_self_play(game: TnEGame) {
-    play_with_options(game, true);
+    play_with_options(game, true, Player::None, 800)
 }
 
-fn play_with_options(game: TnEGame, self_play: bool) {
+/// Human plays `human_seat`; the agent plays every other seat.
+pub fn play_against(game: TnEGame, human_seat: Player, sims: u32) {
+    play_with_options(game, false, human_seat, sims)
+}
+
+fn play_with_options(game: TnEGame, self_play: bool, human_seat: Player, sims: u32) {
     let small = Image::from_file_with_format(include_bytes!("../assets/icon_small.png"), None)
         .bytes
         .leak()
@@ -728,7 +750,7 @@ fn play_with_options(game: TnEGame, self_play: bool) {
             icon: Some(icon),
             ..Default::default()
         },
-        run(game, self_play),
+        run(game, self_play, human_seat, sims),
     );
 }
 

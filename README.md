@@ -35,6 +35,9 @@ cargo run --release -- test
 cargo run --release -- selfplay --players 4 --games 20 --sims 100 --seed 42
 cargo run --release -- selfplay --players 3 --games 10 --random-maps
 
+# Strength ladder: PUCT vs a Negamax opponent (seat-rotated, Elo)
+cargo run --release -- head-to-head --games 28 --sims 400 --depth 1 --opponent negamax
+
 # Procedural-map evaluation pipeline (rank maps by balance/quality)
 cargo run --release -- eval-maps \
   --maps 20 --games 100 --players 4 --seed 42 \

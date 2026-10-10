@@ -6,23 +6,31 @@
 use super::super::interface::*;
 use super::super::util::*;
 use super::common::*;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use std::cmp::max;
 
 pub struct Negamax<E: Evaluator> {
     max_depth: u8,
     move_pool: MovePool<<E::G as Game>::M>,
-    rng: rand::rngs::ThreadRng,
+    rng: StdRng,
     prev_value: Evaluation,
     eval: E,
 }
 
 impl<E: Evaluator> Negamax<E> {
     pub fn new(eval: E, depth: u8) -> Negamax<E> {
+        Self::with_seed(eval, depth, 0)
+    }
+
+    /// Deterministic constructor: the move-shuffle RNG is seeded, so the same
+    /// search yields the same move (required for a reproducible ladder).
+    pub fn with_seed(eval: E, depth: u8, seed: u64) -> Negamax<E> {
         Negamax {
             max_depth: depth,
             move_pool: MovePool::<_>::default(),
-            rng: rand::rng(),
+            rng: StdRng::seed_from_u64(seed),
             prev_value: 0,
             eval,
         }

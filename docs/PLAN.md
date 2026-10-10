@@ -26,19 +26,77 @@ heuristic PUCT · `PRD-AI-STRENGTH.md` (active) · `004` maps (deferred).
 
 Ladder yardstick: Random → Negamax d1 → d2 → d4 → previous agent.
 
+### Review 2026-10-10 — what the numbers below actually mean
+
+The samples recorded here (16–28 games, e.g. "57% vs Negamax d1") are **not
+readable**. A 28-game win rate carries a 95% interval of roughly ±17 points,
+which cannot separate the recorded result from a coin flip. `head-to-head` now
+prints a Wilson interval and a significance flag on every match; claims must be
+argued from the interval's lower bound.
+
+Findings that changed the plan:
+
+1. **The target is 3–4 players.** The rulebook opens with "A game for 3 to 4
+   players"; 2p is an off-spec convenience. Alpha-beta is *wrong* for 3–4p, not
+   merely weak — it negates on every seat change, assuming the opponent is
+   minimising you, whereas every seat maximises its own score. `EngineEvaluator`
+   was also a hardcoded `P1 − P2`. So the 4p agent is PUCT and the alpha-beta
+   engine stays a 2p measuring stick.
+2. **There was no 4p measurement at all** — `head_to_head_agent` hardcoded
+   `start_game(2, …)`. Added `arena4` (mean final score / win rate / mean rank).
+3. **Compute is not the bottleneck.** 100 → 1500 sims (15×) buys +8% mean score
+   in 4p. The search saturates against its leaf evaluation, so "kill the clone
+   cost, then depth 6 clears the gate" does not follow.
+4. **The leaf evaluation is the ceiling.** Its 19 constants were extracted from
+   `PlayerState::get_eval` into `eval::LeafWeights`; the extraction was verified
+   to reproduce the previous head-to-head exactly (190–203, 7 draws, seed 202) —
+   which caught a transcription bug that silently drifted results to 198–194.
+   A coordinate-descent tuner (`tune`) fits them against real 4p play.
+5. **Correlation with outcomes ≠ usable by a search.** `eval-fit` scored the
+   rejected bag-aware evaluator *best* on sign agreement (86.2%) while it lost
+   9%–48% in play. Correlation is necessary, not sufficient.
+6. **Rejected: bag-aware expected-final-score.** Capping each colour's claim by
+   *current* frontier (~0–4 cells early) collapses its minimum back to banked VP,
+   so the forecast never fires. Kept in `eval.rs`, off by default, documented.
+
+Correctness bugs fixed, each with a regression test:
+- Game-end treasure check was `== 2`; the rule is "one or two". A green trader
+  takes treasures in batches, so the count could jump 4 → 1, skip 2, and the
+  game never ended.
+- Null-move pruning issued `Action::Pass` in forced-conflict sub-states where it
+  is illegal. `apply` failed, `AppliedMove` dereferenced the *unchanged* state,
+  the `same_player_continues` guard read the wrong state, and the "null" search
+  ran on the same position negated — a bogus `value >= beta` silently pruned the
+  best move. T&E has no null move (`Pass` spends one of the two actions in a
+  turn); now disabled.
+
+Test-suite defect fixed: `TnEGame::new()` is `SystemTime`-seeded and was used by
+47 tests, so `test_generate_move` failed **3/60 runs on unmodified code**. Test
+builds now get a fixed seed via `cfg(test)`.
+
+**Value-signal fix (2026):** the two-player utility was still effectively
+*binary* — the squash divided by the mean absolute deviation, so for two
+players `(raw_i − mean)/mad ≡ ±0.5` and every non-tied leaf mapped to the same
+two values (≈0.12/0.88). The search had no gradient. Replaced with a
+**fixed-scale squash** (`DomainEvaluator::utility_vector`, scale = 100). Alone
+this took PUCT vs Negamax d1 from **0–12 → ~57%** (see ladder below).
+
 ### A. Search correctness & representation  → M1
-- [ ] A1 Turn/round-aware horizon (honor `same_player_continues`).
+- [x] A1 Turn/round-aware horizon: never cut mid-turn, honour
+      `same_player_continues` (tree search + rollouts).
 - [ ] A2 Chance handling for tile draws (determinization / chance nodes).
 - [ ] A3 Tactical unit tests (forced wins/conflicts, no-blunder, legality, determinism).
 - [ ] A4 Transposition table (collision-checked), node reuse, time/budget manager.
 
 ### B. Evaluation  → M2
-- [ ] B1 Calibrated value (expected final min-score margin / win prob).
+- [~] B1 Graded leaf value (fixed-scale squash); calibration to self-play data still TODO.
 - [ ] B2 Prior-driven rollouts to terminal, blended with static value.
 - [ ] B3 Feature set (kingdoms, temples, treasures, monuments, conflict, bag).
 
 ### C. Priors  → M2
-- [ ] C1 Shallow-lookahead priors (1–2-ply); keep ε-floor + per-kind diversity.
+- [~] C1 One-ply shallow-lookahead priors implemented (`shallow_depth`, opt-in);
+      full-board lookahead is too slow at every node, so it must be depth-limited.
+- [ ] C2 Keep ε-floor + per-kind diversity; re-tune with the new priors.
 
 ### D. Learning (NN, GPU)  → M3
 - [ ] D1 Self-play data pipeline.
@@ -47,16 +105,58 @@ Ladder yardstick: Random → Negamax d1 → d2 → d4 → previous agent.
 - [ ] D4 Integrate net into PUCT (CPU inference; GPU training).
 
 ### E. Ladder & tuning  → M4/M5
-- [ ] E1 Automated round-robin/Elo with significance.
-- [ ] E2 Weight/hyperparameter tuning.
+- [x] E1 Head-to-head harness with Elo (win-rate + seat rotation + seeds).
+- [~] E2 Tuning: `--scale`, `--max-children`, `--sims`, `--shallow-depth` knobs.
 - [ ] E3 Regression gate vs previous checkpoint.
 
 ### Milestones
-- [ ] M1 beat Random & Negamax d1 ≥75%.
-- [ ] M2 beat d2 ≥75%, d4 ≥55% (heuristic-only).
+- [~] M1 beat Random ✅ (12–0). "Beat Negamax d1 at 57%" is **retracted** — a
+      28-game sample, and the CI now available shows it is indistinguishable
+      from a coin flip. Re-measure at n ≥ 700 before restating it.
+- [ ] M2 beat d2 ≥75%, d4 ≥55% (heuristic-only). **Current 2p state: the
+      alpha-beta engine at d3 scores 48.4% [43.5–53.3] vs Negamax d2 (400
+      games) — a wash.** The 2p ladder has not moved.
 - [ ] M3 NN agent beats M2 agent ≥60%.
 - [ ] M4 NN agent beats d4 ≥80% (2/3/4p).
 - [ ] M5 push Elo to plateau; agent becomes reference for map work.
+
+### Measured ladder — 2p, seed 202, 400 games, engine d3 vs Negamax d2
+| evaluator | result | 95% CI |
+|---|---|---|
+| incumbent `get_eval` | 190–203 (7 draws) = **48.4%** | 43.5–53.3% |
+| + bag-aware term @0.05 | 50.9% | 46.0–55.7% |
+| + bag-aware term @0.15 | 46.4% | 41.5–51.3% |
+| + bag-aware term @0.40 | 45.4% | 40.6–50.3% |
+| bag-aware term alone | 35–363 = **9.0%** | — |
+
+No blend beats the incumbent; all intervals overlap it.
+
+### Measured ladder — 4p (`arena4`, seed 7, 48 games)
+| agent | mean score | win% | mean rank |
+|---|---|---|---|
+| PUCT 100 sims | 5.60 | 31.2% | 1.15 |
+| PUCT 400 sims | 5.67 | 31.2% | 1.00 |
+| PUCT 1500 sims | **6.04** | 37.5% | 0.90 |
+| Random | 0.12 | 0.0% | 2.96 |
+
+15× the compute buys +8% score: the search is eval-bound, not compute-bound.
+
+### `eval-fit` (60 paired games) — correlation vs actual play strength
+| evaluator | r vs real margin | sign agreement |
+|---|---|---|
+| true score (control) | +0.879 | 84.5% |
+| incumbent `get_eval` | +0.895 | 84.5% |
+| `modern_value` (rejected) | +0.867 | **86.2%** |
+| `expected_final` (rejected) | +0.852 | **86.2%** |
+
+The two rejected evaluators order positions *best* and play *worst*.
+
+### CLI
+`selfplay` · `head-to-head` (2p, CI) · `arena4` (4p ladder) · `eval-fit` ·
+`tune` (coordinate descent on `LeafWeights`) · `seat-bias` · `diag` ·
+`eval-maps` · `perft` · `play --players N --seat S --sims K` · `test`
+
+
 
 ## Phase E — Map generation & evaluation  (PRD 004)  ⏸ DEFERRED
 

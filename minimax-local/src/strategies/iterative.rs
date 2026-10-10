@@ -12,7 +12,9 @@ use super::sync_util::timeout_signal;
 use super::table::*;
 
 use instant::Instant;
+use rand::rngs::StdRng;
 use rand::prelude::SliceRandom;
+use rand::SeedableRng;
 use std::cmp::max;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -61,11 +63,18 @@ impl<M: Copy> Table<M> for TranspositionTable<M> {
     fn lookup(&self, hash: u64) -> Option<Entry<M>> {
         let index = (hash as usize) & self.mask;
         let entry = &self.table[index];
-        if high_bits(hash) == entry.high_hash {
+        // Only trust entries from the current generation: an entry left over
+        // from an earlier search (different position, possible hash collision)
+        // can carry a `best_move` that is illegal in the current state.
+        if high_bits(hash) == entry.high_hash && entry.generation == self.generation {
             Some(*entry)
         } else if self.strategy == Replacement::TwoTier {
             let entry = &self.table[index + 1];
-            if high_bits(hash) == entry.high_hash { Some(*entry) } else { None }
+            if high_bits(hash) == entry.high_hash && entry.generation == self.generation {
+                Some(*entry)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -284,6 +293,18 @@ impl Stats {
     }
 }
 
+/// Late-move-reduction amount (plies) for the move at `move_index` at `depth`.
+/// Returns 0 to disable the reduction (shallow nodes, first few moves, or when
+/// the reduction floor would drop the child below depth 1).
+fn lmr_reduction(move_index: usize, depth: u8) -> u8 {
+    if depth < 3 || move_index < 3 {
+        return 0;
+    }
+    let base = 1 + (move_index.min(60) as u8) / 6;
+    let r = if depth >= 6 { base + 1 } else { base };
+    r.min(depth.saturating_sub(2))
+}
+
 pub(super) struct Negamaxer<E: Evaluator, T> {
     #[cfg(not(target_arch = "wasm32"))]
     timeout: Arc<AtomicBool>,
@@ -372,6 +393,12 @@ where
             {
                 // If we just pass and let the opponent play this position (at reduced depth),
                 let mut nulled = AppliedMove::<E::G>::new(s, null_move);
+                // Null-move pruning only makes sense if the "pass" hands the
+                // turn to the opponent. In games where the same player
+                // continues (T&E multi-action turns) it is not a null move.
+                if E::G::same_player_continues(&nulled) {
+                    return Some(WORST_EVAL);
+                }
                 let value =
                     -self.negamax(&mut nulled, None, depth - depth_reduction, -beta, -beta + 1)?;
                 // is the result still so good that we shouldn't bother with a full search?
@@ -475,9 +502,45 @@ where
         let mut best = WORST_EVAL;
         let mut best_move = moves[0];
         let mut null_window = false;
+        let mut move_index = 0usize;
         for &m in moves.iter() {
             let mut new = AppliedMove::<E::G>::new(s, m);
-            let value = if null_window {
+            // When the same player continues (e.g. T&E's multi-action turns),
+            // do NOT negate: the child value is still from this player's
+            // perspective and must be searched with the same (alpha, beta).
+            let same = E::G::same_player_continues(&new);
+            // Late move reduction: after the first few well-ordered moves,
+            // search the rest shallower first and only re-search if they beat
+            // alpha. This is what makes deeper searches affordable.
+            let reduce = lmr_reduction(move_index, depth);
+            let value = if reduce > 0 {
+                let rd = depth - 1 - reduce;
+                let probe = if same {
+                    self.negamax(&mut new, Some(m), rd, alpha, alpha + 1)?
+                } else {
+                    -self.negamax(&mut new, Some(m), rd, -alpha - 1, -alpha)?
+                };
+                if probe > alpha {
+                    if same {
+                        self.negamax(&mut new, Some(m), depth - 1, alpha, beta)?
+                    } else {
+                        -self.negamax(&mut new, Some(m), depth - 1, -beta, -alpha)?
+                    }
+                } else {
+                    probe
+                }
+            } else if same {
+                if null_window {
+                    let probe = self.negamax(&mut new, Some(m), depth - 1, alpha, alpha + 1)?;
+                    if probe > alpha && probe < beta {
+                        self.negamax(&mut new, Some(m), depth - 1, probe, beta)?
+                    } else {
+                        probe
+                    }
+                } else {
+                    self.negamax(&mut new, Some(m), depth - 1, alpha, beta)?
+                }
+            } else if null_window {
                 let probe = -self.negamax(&mut new, Some(m), depth - 1, -alpha - 1, -alpha)?;
                 if probe > alpha && probe < beta {
                     // Full search fallback.
@@ -502,6 +565,7 @@ where
                 self.countermoves.update(prev_move, m);
                 break;
             }
+            move_index += 1;
         }
 
         self.table.update(hash, alpha_orig, beta, depth, best, best_move);
@@ -531,7 +595,12 @@ where
         let beta = BEST_EVAL;
         for value_move in moves.iter_mut() {
             let mut new = AppliedMove::<E::G>::new(s, value_move.m);
-            let value = -self.negamax(&mut new, Some(value_move.m), depth - 1, -beta, -alpha)?;
+            let same = E::G::same_player_continues(&new);
+            let value = if same {
+                self.negamax(&mut new, Some(value_move.m), depth - 1, alpha, beta)?
+            } else {
+                -self.negamax(&mut new, Some(value_move.m), depth - 1, -beta, -alpha)?
+            };
 
             alpha = max(alpha, value);
             value_move.value = value;
@@ -548,6 +617,7 @@ pub struct IterativeSearch<E: Evaluator> {
     negamaxer: Negamaxer<E, TranspositionTable<<E::G as Game>::M>>,
     prev_value: Evaluation,
     opts: IterativeOptions,
+    rng: StdRng,
 
     // Runtime stats for the last move generated.
 
@@ -565,6 +635,12 @@ where
     <E::G as Game>::S: Clone,
 {
     pub fn new(eval: E, opts: IterativeOptions) -> IterativeSearch<E> {
+        Self::with_seed(eval, opts, 0)
+    }
+
+    /// Deterministic constructor: the root move-shuffle RNG is seeded so the
+    /// same search yields the same move (reproducible ladder).
+    pub fn with_seed(eval: E, opts: IterativeOptions, seed: u64) -> IterativeSearch<E> {
         let table = TranspositionTable::new(opts.table_byte_size, opts.strategy);
         let negamaxer = Negamaxer::new(table, eval, opts);
         IterativeSearch {
@@ -573,6 +649,7 @@ where
             prev_value: 0,
             negamaxer,
             opts,
+            rng: StdRng::seed_from_u64(seed),
             actual_depth: 0,
             nodes_explored: Vec::new(),
             pv: Vec::new(),
@@ -656,14 +733,15 @@ where
         // Store the moves so they can be reordered every iteration.
         let mut moves = Vec::new();
         E::G::generate_moves(&s_clone, &mut moves);
-        // Start in a random order.
-        moves.shuffle(&mut rand::rng());
+        // Start in a random (but seeded, hence reproducible) order.
+        moves.shuffle(&mut self.rng);
         let mut moves = moves.into_iter().map(|m| ValueMove::new(0, m)).collect::<Vec<_>>();
 
-        // Start at 1 or 2 to hit the max depth.
-        let mut depth = self.max_depth % self.opts.step_increment;
+        // Start at the step increment so that with a step of 2 the search only
+        // ever completes turn-aligned (even) depths, regardless of `max_depth`.
+        let mut depth = self.opts.step_increment;
         if depth == 0 {
-            depth = self.opts.step_increment;
+            depth = 1;
         }
         while depth <= self.max_depth {
             interval_start = Instant::now();

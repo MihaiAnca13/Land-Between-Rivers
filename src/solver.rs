@@ -1,4 +1,4 @@
-use crate::{game::{Action, Leader, Player, PlayerAction, TnEGame, H, W, TileType, Pos}, pos};
+use crate::{game::{Action, Bitboard, Leader, Player, PlayerAction, TnEGame, H, W, TileType, Pos}, pos};
 use once_cell::sync::Lazy;
 
 pub struct TigrisAndEuphrates;
@@ -75,11 +75,49 @@ fn compute_zobrist_hash(state: &TnEGame) -> u64 {
             | ((ps.hand_black as u64) << 24);
         mix_hash(&mut h, hand);
         mix_hash(&mut h, ps.score_treasure as u64);
+        // Tunable colour scores and catastrophes must be part of the key, or a
+        // transposition table can reuse a value from a state with a different
+        // score (the evaluator depends on them).
+        let scores = ps.score_red as u64
+            | ((ps.score_blue as u64) << 8)
+            | ((ps.score_green as u64) << 16)
+            | ((ps.score_black as u64) << 24);
+        mix_hash(&mut h, scores);
+        mix_hash(&mut h, ps.num_catastrophes as u64);
     }
 
-    if state.next_player() == Player::Player1 {
-        mix_hash(&mut h, 0xABCD_EF01);
+    // Turn machinery: T&E has several actions per turn and conflict resolution
+    // sub-states, so two states can share a board yet be at different points in
+    // a turn (different legal moves and, with `same_player_continues`, a
+    // different value sign). Include it all. Terminal states (empty stack) are
+    // hashed defensively too, since the principal-variation walk hashes them.
+    mix_hash(&mut h, state.play_action_stack.len() as u64);
+    mix_hash(
+        &mut h,
+        state
+            .last_action_player
+            .index()
+            .map(|i| i as u64 + 1)
+            .unwrap_or(0),
+    );
+    if let Some(gs) = state.state.last() {
+        mix_hash(&mut h, *gs as u64);
     }
+    if let Some((p, _)) = state.play_action_stack.last() {
+        mix_hash(&mut h, p.index().map(|i| i as u64 + 1).unwrap_or(0));
+    }
+    let conflicts = state.internal_conflict.is_some() as u64
+        + ((state.external_conflict.is_some() as u64) << 1);
+    mix_hash(&mut h, conflicts);
+
+    // Remaining bag: future draws depend on it.
+    let bag = state.bag();
+    let bag_bits = bag.red as u64
+        | ((bag.blue as u64) << 8)
+        | ((bag.green as u64) << 16)
+        | ((bag.black as u64) << 24);
+    mix_hash(&mut h, bag_bits);
+
     h
 }
 
@@ -93,11 +131,16 @@ impl minimax::Game for TigrisAndEuphrates {
     fn generate_moves(state: &Self::S, moves: &mut Vec<Self::M>) {
         let action = state.next_action();
         let raw_moves = action.generate_moves(state);
-        
-        // Move ordering: prioritize moves that are likely to be good
-        // This improves alpha-beta pruning efficiency
+        let gs = state.next_state();
+
+        // Move ordering: prioritize moves that are likely to be good.
+        // This improves alpha-beta pruning efficiency. Also drop any candidate
+        // the rules engine would reject (generation is a superset in some
+        // conflict sub-states), so the search never treats an illegal move as a
+        // silent no-op.
         let mut scored_moves: Vec<(i16, Action)> = raw_moves
             .into_iter()
+            .filter(|a| state.validate_action(*a, gs).is_ok())
             .map(|a| (score_move(state, &a), a))
             .collect();
         
@@ -132,7 +175,18 @@ impl minimax::Game for TigrisAndEuphrates {
             }
             Err(e) => {
                 // This shouldn't happen if generate_moves is correct
-                eprintln!("Warning: Invalid move {:?} in state {:?}: {:?}", m, state.next_action(), e);
+                let vok = state
+                    .state
+                    .last()
+                    .map(|gs| state.validate_action(m, *gs).is_ok())
+                    .unwrap_or(false);
+                eprintln!(
+                    "Warning: Invalid move {:?} in state {:?}: {:?} (validate_ok={})",
+                    m,
+                    state.next_action(),
+                    e,
+                    vok
+                );
                 // Return None to indicate no change (skip this move)
                 None
             }
@@ -154,6 +208,37 @@ impl minimax::Game for TigrisAndEuphrates {
         // We check by comparing last_action_player with the player whose turn it is
         state.last_action_player == state.next_player() 
             && state.last_action_player != Player::None
+    }
+
+    fn table_index(m: Self::M) -> u16 {
+        // Compact index for countermove/history ordering (collisions are fine).
+        crate::eval::Factor::from(&m).key() as u16
+    }
+
+    fn max_table_index() -> u16 {
+        u16::MAX
+    }
+
+    fn null_move(state: &Self::S) -> Option<Self::M> {
+        // T&E has no null move. `Action::Pass` is a *legal game action* that
+        // spends one of the active player's two actions for the turn; it does
+        // not hand the position to the opponent. Treating it as a null move
+        // was doubly wrong:
+        //
+        //  1. In a forced-conflict sub-state (`AddSupport`, `SelectLeader`)
+        //     `Pass` is illegal, so `apply` fails, returns `None`, and
+        //     `AppliedMove` derefs to the *unchanged* state. The
+        //     `same_player_continues` guard then reads the wrong state and the
+        //     "null" search runs on the very same position, negated, at reduced
+        //     depth. A bogus `value >= beta` from that is a silent wrong
+        //     cutoff that prunes the true best move.
+        //  2. Even where legal, it is not a pass of the turn, so the pruning
+        //     assumption does not hold.
+        //
+        // Returning `None` disables null-move pruning for T&E entirely, which
+        // is the correct behaviour.
+        let _ = state;
+        None
     }
 }
 
@@ -426,19 +511,17 @@ impl PlayerAction {
                 }
             }
             PlayerAction::TakeTreasure(ts) => {
-                // Must take border treasures first according to the rules
-                let border_treasures: Vec<_> = ts.iter()
-                    .filter(|t| crate::game::SPECIAL_BORDER_POSITIONS.get(**t))
-                    .collect();
-                
-                if !border_treasures.is_empty() {
-                    // Only generate moves for border treasures
-                    for t in border_treasures {
-                        moves.push(Action::TakeTreasure(*t));
-                    }
-                } else {
-                    // No border treasures, can take any
-                    for t in ts.iter() {
+                // Rulebook L40 / ruling 2026-10-10: only the treasures nearest a board
+                // edge may be taken while such a treasure remains; ties are the
+                // player's choice. Offering the full set would make the
+                // generator emit moves that `validate_action` rejects.
+                let nearest = ts
+                    .iter()
+                    .map(|t| crate::game::edge_distance(*t))
+                    .min()
+                    .unwrap_or(u8::MAX);
+                for t in ts.iter() {
+                    if crate::game::edge_distance(*t) == nearest {
                         moves.push(Action::TakeTreasure(*t));
                     }
                 }
@@ -520,10 +603,180 @@ impl minimax::Evaluator for SimpleEvaluator {
     }
 }
 
+/// Feature weights for the engine's evaluator (PRD B3/E2). The default
+/// (`base = 1`, rest `0`) reproduces the tuned per-player heuristic exactly, so
+/// the extra terms can be tuned without changing the baseline behaviour.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineWeights {
+    /// Weight on the existing tuned heuristic (`PlayerState::get_eval`).
+    pub base: f32,
+    /// Hand tiles matching the player's weakest colour (raising the min score).
+    pub weak_tiles: f32,
+    /// Leaders adjacent to temples (revolt defence / scoring access).
+    pub temples: f32,
+    /// Total kingdom area under the player's leaders.
+    pub kingdom: f32,
+    /// Treasures collected.
+    pub treasure: f32,
+    /// Leaders standing on monuments.
+    pub monument: f32,
+    /// Weight on the bag-aware evaluator (`eval::modern_value`). Zero by
+    /// default so the previous behaviour is exactly reproducible; set `base`
+    /// to 0 and this to 1 to evaluate with the new terms alone.
+    pub modern: f32,
+}
+
+impl Default for EngineWeights {
+    fn default() -> Self {
+        EngineWeights {
+            base: 1.0,
+            weak_tiles: 0.0,
+            temples: 0.0,
+            kingdom: 0.0,
+            treasure: 0.0,
+            monument: 0.0,
+            modern: 0.0,
+        }
+    }
+}
+
+/// Two-player evaluator used by the alpha-beta engine (see [`EngineWeights`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EngineEvaluator {
+    pub weights: EngineWeights,
+}
+
+impl EngineEvaluator {
+    pub fn new(weights: EngineWeights) -> Self {
+        Self { weights }
+    }
+
+    fn features(&self, state: &TnEGame, p: Player) -> f32 {
+        let w = &self.weights;
+        let ps = state.players.get(p);
+        let mut s = w.base * ps.get_eval(state) as f32;
+
+        if w.modern != 0.0 {
+            s += w.modern * crate::eval::modern_value(state, p);
+        }
+
+        if w.weak_tiles != 0.0 {
+            let scores = [ps.score_red, ps.score_blue, ps.score_green, ps.score_black];
+            let hands = [ps.hand_red, ps.hand_blue, ps.hand_green, ps.hand_black];
+            let weakest = scores
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| **v)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            s += w.weak_tiles * hands[weakest] as f32;
+        }
+
+        if w.temples != 0.0 || w.kingdom != 0.0 {
+            let connectable = state.board.connectable_bitboard();
+            let mut visited = Bitboard::new();
+            for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+                if let Some(pos) = ps.get_leader(l) {
+                    if w.temples != 0.0 {
+                        s += w.temples * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
+                    }
+                    if w.kingdom != 0.0 && !visited.get(pos) {
+                        let kmap = state.board.find_kingdom_map_fast(pos, connectable);
+                        visited |= kmap;
+                        s += w.kingdom * kmap.count_ones() as f32;
+                    }
+                }
+            }
+        }
+
+        if w.treasure != 0.0 {
+            s += w.treasure * ps.score_treasure as f32;
+        }
+
+        if w.monument != 0.0 {
+            let connectable = state.board.connectable_bitboard();
+            for m in &state.monuments {
+                let kmap = state.board.find_kingdom_map_fast(m.pos_top_left, connectable);
+                for l in m.monument_type.unpack() {
+                    if let Some(pos) = ps.get_leader(l) {
+                        if kmap.get(pos) {
+                            s += w.monument;
+                        }
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+impl minimax::Evaluator for EngineEvaluator {
+    type G = TigrisAndEuphrates;
+
+    fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
+        let diff = self.features(state, Player::Player1) - self.features(state, Player::Player2);
+        let v = diff.round().clamp(-30_000.0, 30_000.0) as i16;
+        if state.next_player() == Player::Player1 {
+            v
+        } else {
+            -v
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use minimax::{Negamax, Random, Strategy, Game};
+
+    /// Regression: T&E must report "no null move".
+    ///
+    /// `Action::Pass` is not a null move here — it spends one of the active
+    /// player's two actions. Returning it from `null_move` made the engine try
+    /// to pass during forced-conflict sub-states, where `Pass` is illegal;
+    /// `apply` then failed and `AppliedMove` dereferenced the *unchanged*
+    /// state, so the `same_player_continues` guard read the wrong state and the
+    /// "null" search ran on the same position negated. A bogus cutoff from that
+    /// silently pruned the best move.
+    #[test]
+    fn tne_has_no_null_move() {
+        let state = TnEGame::new();
+        assert!(
+            <TigrisAndEuphrates as minimax::Game>::null_move(&state).is_none(),
+            "T&E has no null move: Pass spends one of the two actions in a turn"
+        );
+    }
+
+    /// The engine's chosen move must always be applicable, including from
+    /// forced-conflict sub-states (the ones that used to emit the illegal
+    /// `Pass`).
+    #[test]
+    fn engine_never_returns_an_inapplicable_move() {
+        let state = crate::maps::MapSpec::default_map().start_game(2, 0xBEEF);
+        for depth in [1u8, 2, 3] {
+            let mut engine = crate::arena::build_engine(depth, 0, 0xBEEF, EngineWeights::default());
+            let mut cur = state.clone();
+            let mut plies = 0;
+            while <TigrisAndEuphrates as minimax::Game>::get_winner(&cur).is_none()
+                && plies < 24
+            {
+                let m = match engine.choose_move(&cur) {
+                    Some(m) => m,
+                    None => break,
+                };
+                let gs = cur.next_state();
+                assert!(
+                    cur.validate_action(m, gs).is_ok(),
+                    "engine produced an inapplicable move at ply {plies}: {m:?}"
+                );
+                match cur.process(m) {
+                    Ok(_) => {}
+                    Err(_) => panic!("valid move failed to process at ply {plies}"),
+                }
+                plies += 1;
+            }
+        }
+    }
 
     /// Helper function to play a single game between two strategies
     /// Returns the winner (Player1, Player2, or None for draw)

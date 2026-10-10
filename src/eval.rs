@@ -3,7 +3,491 @@
 //!
 //! PRD refs: 003 §2 (factorization), §3 (priors), §6 (evaluator).
 
-use crate::game::{Action, Leader, Player, Pos, TileType, Tiles, TnEGame, W, H};
+use crate::game::{Action, Bitboard, Leader, Player, Pos, TileType, Tiles, TnEGame, W, H};
+
+/// Index into the `[red, blue, green, black]` arrays the game stores scores in.
+fn colour_index(l: Leader) -> usize {
+    match l {
+        Leader::Red => 0,
+        Leader::Blue => 1,
+        Leader::Green => 2,
+        Leader::Black => 3,
+        Leader::None => usize::MAX,
+    }
+}
+
+/// Empty, non-river, uncatastrophed spaces touching `mine`.
+///
+/// This is the player's remaining *scoring capacity*: every future tile they
+/// bank has to go on one of these, because a tile only scores if it lands in a
+/// kingdom holding a matching leader. Walking the dilated bitboard touches only
+/// the set bits, so this stays cheap enough for a leaf evaluation.
+fn frontier_spaces(state: &TnEGame, mine: Bitboard) -> u32 {
+    let mut n = 0;
+    for p in mine.dilate().iter() {
+        if state.board.get_tile_type(p) == TileType::Empty
+            && !state.board.river.get(p)
+            && !state.board.get_catastrophe(p)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Bag-aware expected final score for `player`, in raw victory points.
+///
+/// This is the quantity the game actually rewards. A player's score at the end
+/// is the VP in their *fewest* colour (rulebook Goal), after treasures are
+/// dealt to the then-lowest colour. [`PlayerState::calculate_score`] only
+/// counts VP banked so far, so it cannot see tiles still in hand, tiles still
+/// in the bag, or a colour unlocked by a leader that is not on the board yet.
+///
+/// For each colour we take the VP already scored plus every tile of that
+/// colour the player could still realistically bank — their hand, plus roughly
+/// their share of the remaining bag — but only for colours they can score with
+/// (a matching leader, or a black leader, which collects every colour in its
+/// kingdom). The claim is capped by remaining frontier, because tiles with
+/// nowhere to go are worth nothing.
+///
+/// The bag is shared, so `supply / num_players` is the neutral expectation
+/// early and shrinks to nothing as the bag empties, which correctly makes banked
+/// VP dominate late. Treasures are wild and go to the then-lowest colour,
+/// exactly as `calculate_score` does.
+///
+/// The result is a first-order upper bound, not an exact forecast, but it is
+/// monotone in the right things and comparable across seats and player counts,
+/// which is what a search actually needs.
+pub fn expected_final_score(state: &TnEGame, player: Player) -> i32 {
+    let ps = state.players.get(player);
+    let bag = state.bag();
+
+    let mut colour = [
+        ps.score_red as i32,
+        ps.score_blue as i32,
+        ps.score_green as i32,
+        ps.score_black as i32,
+    ];
+    let hand = [
+        ps.hand_red as i32,
+        ps.hand_blue as i32,
+        ps.hand_green as i32,
+        ps.hand_black as i32,
+    ];
+    let supply = [
+        bag.red as i32,
+        bag.blue as i32,
+        bag.green as i32,
+        bag.black as i32,
+    ];
+
+    // Union this player's kingdoms and note which colours they can score.
+    let connectable = state.board.connectable_bitboard();
+    let mut mine = Bitboard::new();
+    let mut can_score = [false; 4];
+    for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+        if let Some(pos) = ps.get_leader(l) {
+            if l == Leader::Black {
+                // A black leader collects points of any colour in its kingdom.
+                can_score = [true; 4];
+            }
+            can_score[colour_index(l)] = true;
+            if !mine.get(pos) {
+                mine |= state.board.find_kingdom_map_fast(pos, connectable);
+            }
+        }
+    }
+
+    let capacity = frontier_spaces(state, mine) as i32;
+    let seats = state.num_players.max(1) as i32;
+
+    for i in 0..4 {
+        if can_score[i] {
+            colour[i] += (hand[i] + supply[i] / seats).min(capacity);
+        }
+    }
+
+    let mut treasures = ps.score_treasure as i32;
+    while treasures > 0 {
+        let mut lowest = 0;
+        for i in 1..4 {
+            if colour[i] < colour[lowest] {
+                lowest = i;
+            }
+        }
+        colour[lowest] += 1;
+        treasures -= 1;
+    }
+
+    *colour.iter().min().unwrap_or(&0)
+}
+
+/// Positional detail [`expected_final_score`] deliberately ignores, but which a
+/// search needs in the opening and midgame.
+struct Position {
+    /// Leaders currently on the board. Each one unlocks a colour for scoring.
+    leaders: u32,
+    /// Tiles sitting inside the player's own kingdoms.
+    kingdom_tiles: u32,
+    /// Red tiles beside the player's leaders: keeps the leader on the board
+    /// and is exactly the ammunition a revolt needs.
+    temple_support: u32,
+    /// Treasures reachable inside the player's kingdoms with a green leader —
+    /// the rule fires automatically, so this is VP already coming.
+    pending_treasures: u32,
+}
+
+fn position_of(state: &TnEGame, player: Player) -> Position {
+    let ps = state.players.get(player);
+    let connectable = state.board.connectable_bitboard();
+    let mut mine = Bitboard::new();
+    let mut p = Position {
+        leaders: 0,
+        kingdom_tiles: 0,
+        temple_support: 0,
+        pending_treasures: 0,
+    };
+
+    for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+        if let Some(pos) = ps.get_leader(l) {
+            p.leaders += 1;
+            p.temple_support += (pos.neighbors() & state.board.red_tiles).count_ones() as u32;
+            if !mine.get(pos) {
+                let k = state.board.find_kingdom_map_fast(pos, connectable);
+                mine |= k;
+                p.kingdom_tiles += k.count_ones() as u32;
+            }
+        }
+    }
+
+    // Rulebook: a kingdom with more than one treasure and a green leader hands
+    // all but one of them over, so those are points already committed.
+    if ps.get_leader(Leader::Green).is_some() {
+        let reachable = (mine & state.board.treasures).count_ones() as u32;
+        p.pending_treasures += reachable.saturating_sub(1);
+    }
+
+    p
+}
+
+/// Value of one player under the bag-aware evaluator, in the same rough units
+/// as [`PlayerState::get_eval`] so the two can be blended or A/B'd.
+///
+/// [`expected_final_score`] carries the endgame, but it is flat at zero while
+/// no leaders are down — every seat looks identical at the start. The
+/// positional terms supply the gradient that opens the game, and they fade into
+/// irrelevance once the score term starts moving.
+pub fn modern_value(state: &TnEGame, player: Player) -> f32 {
+    let pos = position_of(state, player);
+    let frontier = {
+        let connectable = state.board.connectable_bitboard();
+        let ps = state.players.get(player);
+        let mut mine = Bitboard::new();
+        for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+            if let Some(p) = ps.get_leader(l) {
+                if !mine.get(p) {
+                    mine |= state.board.find_kingdom_map_fast(p, connectable);
+                }
+            }
+        }
+        frontier_spaces(state, mine) as f32
+    };
+
+    100.0 * expected_final_score(state, player) as f32
+        + 15.0 * pos.leaders as f32
+        + 4.0 * pos.kingdom_tiles as f32
+        + 3.0 * frontier
+        + 6.0 * pos.temple_support as f32
+        + 30.0 * pos.pending_treasures as f32
+}
+
+/// Coefficients of the domain evaluator.
+///
+/// These are the numbers that were previously hard-coded inside
+/// `PlayerState::get_eval`. Extracting them costs nothing at runtime and makes
+/// the one thing every agent is saturating against — the leaf value — actually
+/// fittable. The defaults reproduce the incumbent formula exactly, so switching
+/// to weights is behaviour-preserving.
+#[derive(Clone, Copy, Debug)]
+pub struct LeafWeights {
+    /// Per point of final (minimum-colour) score. The single dominant term:
+    /// this is what the game rewards.
+    pub min_score: f32,
+    /// Penalty per point of spread between best and worst colour.
+    pub imbalance: f32,
+    pub treasure: f32,
+    /// Having a leader on the board at all (per leader).
+    pub leader_present: f32,
+    /// Separate multiplier on the raw count of leaders placed.
+    pub leaders_placed: f32,
+    /// Extra for a leader in the colour you are weakest in.
+    pub leader_weak: f32,
+    /// Penalty for having no leader in your weakest colour.
+    pub no_leader_weak: f32,
+    pub hand_red: f32,
+    /// Hand tiles matching a leader you already have on the board (war ammo).
+    pub hand_leader_colour: f32,
+    /// Red tiles beside your leaders: revolt defence, and keeps leaders legal.
+    pub nearby_red: f32,
+    pub kingdom_size: f32,
+    /// Tiles of the leader's own colour inside its kingdom.
+    pub colour_tiles: f32,
+    /// Treasures inside a green leader's kingdom: they get taken automatically.
+    pub green_treasure: f32,
+    pub catastrophe: f32,
+    pub score_sum: f32,
+    /// Value of holding tiles whose colour is running out in the bag.
+    pub scarcity: f32,
+    /// Penalty for being weakest in a colour the bag has nearly drained.
+    pub weak_scarce: f32,
+    /// Extra pull of banked score once the bag is nearly empty.
+    pub endgame: f32,
+    /// Your leader standing inside a monument's kingdom.
+    pub monument: f32,
+}
+
+impl Default for LeafWeights {
+    fn default() -> Self {
+        LeafWeights {
+            min_score: 150.0,
+            imbalance: 5.0,
+            treasure: 30.0,
+            leader_present: 35.0,
+            leaders_placed: 30.0,
+            leader_weak: 40.0,
+            no_leader_weak: 25.0,
+            hand_red: 10.0,
+            hand_leader_colour: 5.0,
+            nearby_red: 10.0,
+            kingdom_size: 2.0,
+            colour_tiles: 4.0,
+            green_treasure: 20.0,
+            catastrophe: 5.0,
+            score_sum: 2.0,
+            scarcity: 1.0,
+            weak_scarce: 3.0,
+            endgame: 20.0,
+            monument: 40.0,
+        }
+    }
+}
+
+/// Field-level access to [`LeafWeights`], generated so the tuner can walk the
+/// coefficients by name without hand-written plumbing (and without the
+/// transcription slips that hand-writing invites).
+macro_rules! leaf_fields {
+    ($($variant:ident => $field:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum LeafField { $($variant),* }
+
+        impl LeafField {
+            pub fn all() -> Vec<LeafField> { vec![$(LeafField::$variant),*] }
+            pub fn name(self) -> &'static str {
+                match self { $(LeafField::$variant => stringify!($field)),* }
+            }
+        }
+
+        pub fn leaf_get(w: &LeafWeights, f: LeafField) -> f32 {
+            match f { $(LeafField::$variant => w.$field),* }
+        }
+
+        pub fn leaf_set(w: &mut LeafWeights, f: LeafField, v: f32) {
+            match f { $(LeafField::$variant => w.$field = v),* }
+        }
+    };
+}
+
+leaf_fields! {
+    MinScore => min_score,
+    Imbalance => imbalance,
+    Treasure => treasure,
+    LeaderPresent => leader_present,
+    LeadersPlaced => leaders_placed,
+    LeaderWeak => leader_weak,
+    NoLeaderWeak => no_leader_weak,
+    HandRed => hand_red,
+    HandLeaderColour => hand_leader_colour,
+    NearbyRed => nearby_red,
+    KingdomSize => kingdom_size,
+    ColourTiles => colour_tiles,
+    GreenTreasure => green_treasure,
+    Catastrophe => catastrophe,
+    ScoreSum => score_sum,
+    Scarcity => scarcity,
+    WeakScarce => weak_scarce,
+    Endgame => endgame,
+    Monument => monument,
+}
+
+/// Serialise weights as a copy-pasteable Rust literal.
+pub fn leaf_weights_literal(w: &LeafWeights) -> String {
+    let mut s = String::from("LeafWeights {\n");
+    for f in LeafField::all() {
+        s.push_str(&format!("    {}: {:?},\n", f.name(), leaf_get(w, f)));
+    }
+    s.push('}');
+    s
+}
+
+/// Leaf weights produced by `tune --games 40 --seed 7` — **REJECTED, kept only
+/// so the failure is reproducible**.
+///
+/// The tuner moved `min_score` 150→255, `leader_weak` 40→68 and `kingdom_size`
+/// 2.0→0.6, each accepted against a `--min-gain` floor that sat far below the
+/// objective's own noise (the baseline swung 3.6 points between a 12-game and a
+/// 40-game run of identical code). Held-out check on seed 999, 120 games:
+/// tuned 3.26 mean score vs incumbent **3.88** — the tuned weights are worse.
+///
+/// Conclusion: coordinate descent against 40-game 4p matches is not
+/// statistically viable at this budget. Effect sizes are under 1 point while
+/// run-to-run noise is ~2 points and each evaluation costs ~2 minutes, so
+/// resolving a real gain would take on the order of 10^4 games per candidate.
+/// Deliberately not the `Default`.
+pub const TUNED: LeafWeights = LeafWeights {
+    min_score: 255.0,
+    imbalance: 5.0,
+    treasure: 30.0,
+    leader_present: 35.0,
+    leaders_placed: 30.0,
+    leader_weak: 68.0,
+    no_leader_weak: 25.0,
+    hand_red: 10.0,
+    hand_leader_colour: 5.0,
+    nearby_red: 10.0,
+    kingdom_size: 0.6,
+    colour_tiles: 4.0,
+    green_treasure: 20.0,
+    catastrophe: 5.0,
+    score_sum: 2.0,
+    scarcity: 1.0,
+    weak_scarce: 3.0,
+    endgame: 20.0,
+    monument: 40.0,
+};
+
+/// The domain evaluator as a pure function of `(state, seat, weights)`.
+///
+/// This is the form the tuner drives. It is a transcription of
+/// `PlayerState::get_eval`, which now delegates here with the default weights.
+pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
+    let ps = state.players.get(player);
+    let min_colour = *[
+        ps.score_red, ps.score_blue, ps.score_green, ps.score_black,
+    ]
+    .iter()
+    .min()
+    .unwrap_or(&0);
+    let max_colour = *[
+        ps.score_red, ps.score_blue, ps.score_green, ps.score_black,
+    ]
+    .iter()
+    .max()
+    .unwrap_or(&0);
+
+    let min_score = ps.calculate_score() as f32;
+    let mut s = w.min_score * min_score;
+    s -= w.imbalance * (max_colour as f32 - min_colour as f32);
+    s += w.treasure * ps.score_treasure as f32;
+
+    // Leader presence, weighted toward the colour you are weakest in.
+    let mut leaders_placed = 0.0f32;
+    let mut leader_bonus = 0.0f32;
+    for (leader, score) in [
+        (Leader::Red, ps.score_red),
+        (Leader::Blue, ps.score_blue),
+        (Leader::Green, ps.score_green),
+        (Leader::Black, ps.score_black),
+    ] {
+        if ps.get_leader(leader).is_some() {
+            leaders_placed += 1.0;
+            if score == min_colour {
+                leader_bonus += w.leader_weak;
+            }
+            leader_bonus += w.leader_present;
+        } else if score == min_colour {
+            s -= w.no_leader_weak;
+        }
+    }
+    s += leaders_placed * w.leaders_placed;
+    s += leader_bonus;
+
+    // Red in hand is revolt ammunition.
+    s += w.hand_red * ps.hand_red.min(4) as f32;
+    for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+        if ps.get_leader(l).is_some() {
+            s += w.hand_leader_colour * ps.get_hand(l.as_tile_type()).min(3) as f32;
+        }
+    }
+
+    // Kingdom shape, computed once per distinct kingdom.
+    let connectable = state.board.connectable_bitboard();
+    let mut visited = Bitboard::new();
+    for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+        if let Some(pos) = ps.get_leader(leader) {
+            s += w.nearby_red * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
+            if !visited.get(pos) {
+                let kingdom = state.board.find_kingdom_map_fast(pos, connectable);
+                visited |= kingdom;
+                s += w.kingdom_size * kingdom.count_ones().min(15) as f32;
+                let tiles = match leader {
+                    Leader::Red => (kingdom & state.board.red_tiles).count_ones(),
+                    Leader::Blue => (kingdom & state.board.blue_tiles).count_ones(),
+                    Leader::Green => (kingdom & state.board.green_tiles).count_ones(),
+                    Leader::Black => (kingdom & state.board.black_tiles).count_ones(),
+                    Leader::None => 0,
+                };
+                s += w.colour_tiles * tiles as f32;
+                if leader == Leader::Green {
+                    s += w.green_treasure
+                        * (kingdom & state.board.treasures).count_ones() as f32;
+                }
+            }
+        }
+    }
+
+    s += w.catastrophe * ps.num_catastrophes as f32;
+    s += w.score_sum * ps.score_sum() as f32;
+
+    // Bag scarcity: tiles of a colour that is running out are worth more, and
+    // being weakest in a drained colour is close to unrecoverable.
+    let bag = state.bag();
+    let bag_total = bag.sum() as f32;
+    if bag_total > 0.0 {
+        let scarcity = |bag_c: u8| if bag_c < 10 { (10 - bag_c) as f32 } else { 0.0 };
+        s += w.scarcity * ps.hand_red as f32 * scarcity(bag.red);
+        s += w.scarcity * ps.hand_blue as f32 * scarcity(bag.blue);
+        s += w.scarcity * ps.hand_green as f32 * scarcity(bag.green);
+        s += w.scarcity * ps.hand_black as f32 * scarcity(bag.black);
+
+        for (score, bag_c) in [
+            (ps.score_red, bag.red),
+            (ps.score_blue, bag.blue),
+            (ps.score_green, bag.green),
+            (ps.score_black, bag.black),
+        ] {
+            if score == min_colour && bag_c < 5 {
+                s -= w.weak_scarce * (5 - bag_c) as f32;
+            }
+        }
+    }
+
+    if bag_total < 20.0 {
+        s += w.endgame * min_score;
+    }
+
+    for m in &state.monuments {
+        let kingdom = state.board.find_kingdom_map_fast(m.pos_top_left, connectable);
+        for l in m.monument_type.unpack() {
+            if let Some(pos) = ps.get_leader(l) {
+                if kingdom.get(pos) {
+                    s += w.monument;
+                }
+            }
+        }
+    }
+
+    s
+}
 
 /// Factorized view of an action: `(kind, position, colour, magnitude)`.
 ///
@@ -152,7 +636,7 @@ impl Default for EvalWeights {
             monument: 2.0,
             conflict: 0.4,
             endgame: 2.0,
-            scale: 6.0,
+            scale: 100.0,
         }
     }
 }
@@ -161,17 +645,24 @@ impl Default for EvalWeights {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DomainEvaluator {
     pub weights: EvalWeights,
+    /// Leaf coefficients under tuning. `None` = use `PlayerState::get_eval`
+    /// unchanged.
+    pub leaf_weights: Option<LeafWeights>,
 }
 
 impl DomainEvaluator {
     pub fn new() -> Self {
         Self {
             weights: EvalWeights::default(),
+            leaf_weights: None,
         }
     }
 
     pub fn with_weights(weights: EvalWeights) -> Self {
-        Self { weights }
+        Self {
+            weights,
+            leaf_weights: None,
+        }
     }
 
     /// Raw (unnormalised) heuristic value for one player.
@@ -182,8 +673,13 @@ impl DomainEvaluator {
     /// "personalities" remain possible.
     fn raw_utility(&self, state: &TnEGame, player: Player) -> f32 {
         let ps = state.players.get(player);
-        let base = ps.get_eval(state) as f32;
-        base * (self.weights.min_score / 8.0).max(0.1)
+        match self.leaf_weights {
+            Some(w) => crate::eval::tuned_value(state, player, &w),
+            None => {
+                let base = ps.get_eval(state) as f32;
+                base * (self.weights.min_score / 8.0).max(0.1)
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -258,17 +754,24 @@ impl DomainEvaluator {
     ///
     /// Uses a logistic squash of each player's value against the field mean, so
     /// values are comparable across player counts.
+    ///
+    /// The squash scale is **fixed** (`weights.scale`, in raw-eval units). A
+    /// data-dependent normalisation is a trap: with `mean` and a MAD divisor,
+    /// two players reduce to `(raw_i - mean)/|raw_i - raw_j| = ±0.5`, so every
+    /// non-tied leaf collapses to the same two values (≈0.12/0.88). The search
+    /// then has no gradient and picks moves essentially at random. Fixing the
+    /// scale keeps the signal monotone and graded in the actual margin, which
+    /// is what makes the tree search useful.
     pub fn utility_vector(&self, state: &TnEGame) -> [f32; 4] {
         let n = state.num_players as usize;
+        if n == 0 {
+            return [0.0; 4];
+        }
         let raw: Vec<f32> = (0..n)
             .map(|i| self.raw_utility(state, Player::from_index(i)))
             .collect();
-        let mean = raw.iter().sum::<f32>() / n.max(1) as f32;
-        // Graded, margin-scaled utility in (0,1): a smooth monotone map of each
-        // player's margin over the field. (Min-max was binary for 2p and gave
-        // the search no gradient — the agent played ~randomly.)
-        let mad = raw.iter().map(|r| (r - mean).abs()).sum::<f32>() / n.max(1) as f32;
-        let k = mad.max(1.0);
+        let mean = raw.iter().sum::<f32>() / n as f32;
+        let k = self.weights.scale.max(1.0);
         let mut u = [0.5f32; 4];
         for i in 0..n {
             u[i] = 0.5 + 0.5 * ((raw[i] - mean) / k).tanh();
@@ -297,6 +800,40 @@ impl DomainEvaluator {
             }
         }
         u
+    }
+
+    /// One-ply lookahead prior weights (PRD-AI-STRENGTH C1).
+    ///
+    /// Ranks each child by the acting player's raw evaluator score after the
+    /// move. This strictly dominates the hand-tuned [`prior_weights`]: it is
+    /// the same signal a 1-ply negamax baseline uses, so top-K pruning keeps
+    /// genuinely strong moves (rather than whatever the hand weights fancy)
+    /// and the tree search refines them. Weights are shifted positive and
+    /// unnormalised.
+    pub fn shallow_prior_weights(&self, state: &TnEGame, actions: &[Action]) -> Vec<f32> {
+        let actor = state.next_player();
+        let raw: Vec<Option<f32>> = actions
+            .iter()
+            .map(|a| {
+                let mut child = state.clone();
+                if child.process(*a).is_err() {
+                    return None;
+                }
+                Some(self.raw_utility(&child, actor))
+            })
+            .collect();
+        let min = raw
+            .iter()
+            .flatten()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let min = if min.is_finite() { min } else { 0.0 };
+        raw.into_iter()
+            .map(|r| match r {
+                Some(v) => (v - min) + 1.0,
+                None => 0.001,
+            })
+            .collect()
     }
 }
 
@@ -487,6 +1024,45 @@ impl TileLeader for TileType {
             TileType::Green => Leader::Green,
             TileType::Black => Leader::Black,
             TileType::Empty => Leader::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// Regression (PRD-AI-STRENGTH A/B): the two-player utility must stay a
+    /// graded, monotone function of the score margin. The old MAD-normalised
+    /// squash collapsed every non-tied 2p position to the same pair of values
+    /// (≈0.12/0.88), so the search had no gradient and played at random.
+    #[test]
+    fn two_player_utility_is_graded_in_margin() {
+        let ev = DomainEvaluator::new();
+        let base = MapSpec::default_map().start_game(2, 1);
+
+        let mut prev_gap = {
+            let u = ev.utility_vector(&base);
+            assert!((u[0] + u[1] - 1.0).abs() < 1e-4, "2p utilities sum to 1");
+            u[0] - u[1]
+        };
+
+        for extra in [1u8, 2, 3, 4] {
+            let mut h = base.clone();
+            let ps = &mut h.players.0[0];
+            ps.score_red += extra;
+            ps.score_blue += extra;
+            ps.score_green += extra;
+            ps.score_black += extra;
+            let u = ev.utility_vector(&h);
+            let gap = u[0] - u[1];
+            assert!(
+                gap > prev_gap,
+                "utility gap must grow with the margin (extra={extra})"
+            );
+            assert!((u[0] + u[1] - 1.0).abs() < 1e-4, "2p utilities sum to 1");
+            prev_gap = gap;
         }
     }
 }

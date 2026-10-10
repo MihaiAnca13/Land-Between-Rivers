@@ -6,9 +6,10 @@ use crate::eval::EvalWeights;
 use crate::game::{Action, Player, Rng, TnEGame};
 use crate::maps::MapSpec;
 use crate::puct::{Puct, PuctConfig};
-use crate::solver::{Evaluator, TigrisAndEuphrates};
-use minimax::{Game, Negamax, Strategy};
+use crate::solver::{EngineEvaluator, EngineWeights, Evaluator, TigrisAndEuphrates};
+use minimax::{Game, IterativeOptions, IterativeSearch, Negamax, Strategy};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Configuration for one agent "personality" (PRD 004 §7 mixes these).
 #[derive(Clone, Copy, Debug)]
@@ -647,6 +648,323 @@ fn elo_expected(a: f64, b: f64) -> f64 {
     1.0 / (1.0 + 10f64.powf((b - a) / 400.0))
 }
 
+/// How well a candidate evaluator predicts the actual result.
+///
+/// `r` is Pearson correlation between the evaluator's mean seat-0-minus-seat-1
+/// margin over a game and the game's real final score margin. `agree` is the
+/// fraction of decided games whose margin sign agrees with the real margin
+/// sign. A value of 0 means the evaluator is predicting noise.
+pub struct EvalFit {
+    pub name: String,
+    pub r: f64,
+    pub agree: f64,
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len() as f64;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    for (&x, &y) in xs.iter().zip(ys) {
+        let (a, b) = (x - mx, y - my);
+        num += a * b;
+        dx += a * a;
+        dy += b * b;
+    }
+    if dx <= 0.0 || dy <= 0.0 {
+        return 0.0;
+    }
+    num / (dx.sqrt() * dy.sqrt())
+}
+
+/// Score every candidate evaluator on the *same* games, so the comparison is
+/// paired rather than two noisy win-rates being subtracted.
+///
+/// This exists because hand-designed evaluator terms are guesses, and a guess
+/// that looks plausible can be worth nothing or actively harmful. Measuring a
+/// candidate's correlation with the real final margin settles it in seconds,
+/// where a head-to-head needs hundreds of games to resolve a few points.
+pub fn eval_fit(
+    games: u32,
+    seed: u64,
+    max_moves: u32,
+    candidates: &[(&str, fn(&crate::game::TnEGame, Player) -> f64)],
+) -> Vec<EvalFit> {
+    let weights = EngineWeights::default();
+    let mut margins: Vec<Vec<f64>> = (0..candidates.len()).map(|_| Vec::new()).collect();
+    let mut finals = Vec::new();
+
+    for g in 0..games {
+        let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
+        let map = crate::maps::MapSpec::default_map();
+        let mut game = map.start_game(2, game_seed);
+        let mut p1 = build_engine(3, 0, game_seed, weights);
+        let mut p2 = build_engine(3, 0, game_seed ^ 0x55, weights);
+
+        let mut sums = vec![0.0f64; candidates.len()];
+        let mut samples = 0.0f64;
+        let mut moves = 0u32;
+
+        while !game.state.is_empty() && moves < max_moves {
+            let seat = game.next_player();
+            let action = match seat {
+                Player::Player1 => p1.choose_move(&game),
+                Player::Player2 => p2.choose_move(&game),
+                _ => None,
+            };
+            // Sample on seat 0's decisions only, so every game contributes the
+            // same number of observations from the same side of the board.
+            if seat == Player::Player1 {
+                for (i, (_, f)) in candidates.iter().enumerate() {
+                    sums[i] += f(&game, Player::Player1) - f(&game, Player::Player2);
+                }
+                samples += 1.0;
+            }
+            match action.and_then(|act| TigrisAndEuphrates::apply(&mut game, act)) {
+                Some(next) => game = next,
+                None => break,
+            }
+            moves += 1;
+        }
+
+        if samples == 0.0 {
+            continue;
+        }
+        let real = game.players.get(Player::Player1).calculate_score() as f64
+            - game.players.get(Player::Player2).calculate_score() as f64;
+        if real == 0.0 {
+            continue;
+        }
+        finals.push(real);
+        for (i, s) in sums.iter().enumerate() {
+            margins[i].push(s / samples);
+        }
+    }
+
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let m = &margins[i];
+            let agree = if m.len() == finals.len() {
+                let hits = m
+                    .iter()
+                    .zip(&finals)
+                    .filter(|(&a, &b)| (a > 0.0) == (b > 0.0))
+                    .count();
+                hits as f64 / m.len() as f64
+            } else {
+                0.0
+            };
+            EvalFit {
+                name: (*name).to_string(),
+                r: pearson(m, &finals),
+                agree,
+            }
+        })
+        .collect()
+}
+
+/// Candidate evaluators for [`eval_fit`].
+fn cand_true_score(state: &crate::game::TnEGame, p: Player) -> f64 {
+    state.players.get(p).calculate_score() as f64
+}
+fn cand_old(state: &crate::game::TnEGame, p: Player) -> f64 {
+    state.players.get(p).get_eval(state) as f64
+}
+fn cand_modern(state: &crate::game::TnEGame, p: Player) -> f64 {
+    crate::eval::modern_value(state, p) as f64
+}
+fn cand_final_only(state: &crate::game::TnEGame, p: Player) -> f64 {
+    crate::eval::expected_final_score(state, p) as f64
+}
+
+/// The standard candidate set: the true score as a control, the incumbent
+/// evaluator, and the bag-aware proposals.
+pub fn default_eval_candidates() -> Vec<(&'static str, fn(&crate::game::TnEGame, Player) -> f64)> {
+    vec![
+        ("true_score(control)", cand_true_score),
+        ("old get_eval", cand_old),
+        ("modern_value", cand_modern),
+        ("expected_final", cand_final_only),
+    ]
+}
+
+pub fn eval_fit_summary(fits: &[EvalFit], games: u32) -> String {
+    let mut s = format!("eval fit over {games} paired games:\n");
+    for f in fits {
+        s.push_str(&format!(
+            "  {:<18} r={:+.3}  agrees with real margin {:>5.1}%\n",
+            f.name,
+            f.r,
+            f.agree * 100.0
+        ));
+    }
+    s
+}
+
+/// One seat's agent in a 4-player arena.
+///
+/// The alpha-beta engine is deliberately absent: its evaluator is a hardcoded
+/// two-player difference and negamax negates on every seat change, which is
+/// only valid zero-sum. Four players each maximise their own score, so the
+/// search family for 4p is MCTS.
+#[derive(Clone, Copy, Debug)]
+pub enum Agent4p {
+    Puct(PuctConfig),
+    Random,
+}
+
+/// Aggregate standing of one agent across an arena.
+#[derive(Clone, Debug)]
+pub struct AgentStanding {
+    pub name: String,
+    pub games: u32,
+    /// Mean final score (the quantity the game actually rewards).
+    pub avg_score: f64,
+    /// Fraction of games finished first.
+    pub win_rate: f64,
+    /// Mean finishing position, 1 = best. 2.5 is exactly average in 4p.
+    pub avg_rank: f64,
+}
+
+/// Play `games` 4-player games with one agent per seat and rank them.
+///
+/// This is the only honest way to measure 4p strength: a head-to-head is
+/// ill-defined when three opponents share the win, and "beat the agent" is not
+/// a well-defined event in a race. Average final score over many games is the
+/// metric the game itself scores on.
+pub fn arena_4p(
+    map: &crate::maps::MapSpec,
+    games: u32,
+    agents: &[Agent4p],
+    seed: u64,
+    max_moves: u32,
+) -> Vec<AgentStanding> {
+    assert!(
+        (2..=4).contains(&agents.len()),
+        "arena needs 2..=4 seats"
+    );
+    let n = agents.len();
+    let per_game: Vec<(Vec<u8>, Vec<usize>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..games)
+            .map(|g| {
+                let map = map.clone();
+                let agents = agents.to_vec();
+                scope.spawn(move || {
+                    let game_seed = seed
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(g as u64 + 1);
+                    play_arena_game(&map, &agents, game_seed, max_moves)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut score_tot = vec![0.0f64; n];
+    let mut win_tot = vec![0.0f64; n];
+    let mut rank_tot = vec![0.0f64; n];
+    let mut counted = 0.0f64;
+    for (scores, ranks) in &per_game {
+        for seat in 0..n {
+            score_tot[seat] += scores[seat] as f64;
+            rank_tot[seat] += ranks[seat] as f64;
+            if ranks[seat] == 0 {
+                win_tot[seat] += 1.0;
+            }
+        }
+        counted += 1.0;
+    }
+
+    agents
+        .iter()
+        .enumerate()
+        .map(|(seat, a)| {
+            let name = match a {
+                Agent4p::Puct(c) => format!("puct(sims={},depth={},child={})", c.sims, c.max_depth, c.max_children),
+                Agent4p::Random => "random".to_string(),
+            };
+            let d = counted.max(1.0);
+            AgentStanding {
+                name,
+                games: counted as u32,
+                avg_score: score_tot[seat] / d,
+                win_rate: win_tot[seat] / d,
+                avg_rank: rank_tot[seat] / d,
+            }
+        })
+        .collect()
+}
+
+fn play_arena_game(
+    map: &crate::maps::MapSpec,
+    agents: &[Agent4p],
+    seed: u64,
+    max_moves: u32,
+) -> (Vec<u8>, Vec<usize>) {
+    let n = agents.len() as u8;
+    let mut game = map.start_game(n, seed);
+    let mut seats: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match a {
+            Agent4p::Puct(c) => {
+                Box::new(Puct::new(*c, seed ^ (0xA1 + i as u64 * 0x9E37))) as Box<dyn Strategy<TigrisAndEuphrates>>
+            }
+            Agent4p::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(
+                seed ^ (0xB2 + i as u64),
+            )),
+        })
+        .collect();
+
+    let mut moves = 0u32;
+    while !game.state.is_empty() && moves < max_moves {
+        let seat = match game.next_player().index() {
+            Some(s) => s,
+            None => break,
+        };
+        let action = seats[seat].choose_move(&game);
+        match action.and_then(|a| TigrisAndEuphrates::apply(&mut game, a)) {
+            Some(next) => game = next,
+            None => break,
+        }
+        moves += 1;
+    }
+
+    let scores: Vec<u8> = (0..n as usize)
+        .map(|i| game.players.get(Player::from_index(i)).calculate_score())
+        .collect();
+    let order: Vec<(Player, u8)> = game.standings();
+    let mut ranks = vec![n as usize; n as usize];
+    for (r, (p, _)) in order.iter().enumerate() {
+        if let Some(i) = p.index() {
+            ranks[i] = r;
+        }
+    }
+    (scores, ranks)
+}
+
+pub fn arena_4p_summary(s: &[AgentStanding]) -> String {
+    let mut out = String::from("4p arena (ranked by mean final score)\n");
+    for (i, a) in s.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {:<34} score={:>5.2}  win={:>5.1}%  avg_rank={:.2}\n",
+            i + 1,
+            a.name,
+            a.avg_score,
+            a.win_rate * 100.0,
+            a.avg_rank
+        ));
+    }
+    out
+}
+
 /// Result of a two-player match between agents `A` and `B`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MatchResult {
@@ -658,11 +976,63 @@ pub struct MatchResult {
     pub elo_b: f64,
 }
 
-/// Whom PUCT plays against in the head-to-head harness.
+/// The agent on side A (the agent under test) of a head-to-head match.
+#[derive(Clone, Copy, Debug)]
+pub enum AgentA {
+    Puct(PuctConfig),
+    /// Iterative-deepening alpha-beta (TT + PVS + LMR) over the engine
+    /// evaluator. `time_ms == 0` uses a fixed `depth`; otherwise a wall-clock
+    /// budget.
+    Engine {
+        depth: u8,
+        time_ms: u64,
+        weights: EngineWeights,
+    },
+}
+
+/// Who side B (the yardstick) plays.
 #[derive(Clone, Copy, Debug)]
 pub enum Opponent {
     Negamax { depth: u8 },
+    Engine { depth: u8, time_ms: u64 },
     Random,
+}
+
+/// Iterative-deepening alpha-beta over the engine evaluator (2p).
+pub(crate) fn build_engine(depth: u8, time_ms: u64, seed: u64, weights: EngineWeights) -> IterativeSearch<EngineEvaluator> {
+    let opts = IterativeOptions::new()
+        .with_countermoves()
+        .with_countermove_history()
+        // Null-move pruning is deliberately NOT enabled: T&E has no null move
+        // (`Pass` spends one of the two actions in a turn, it does not hand the
+        // position over). See `TigrisAndEuphrates::null_move`.
+        //
+        // T&E turns are two actions, so leaf evaluations should land on turn
+        // boundaries: complete only every second ply so odd (mid-turn) depths
+        // never become the returned move.
+        .with_double_step_increment();
+    let mut s = IterativeSearch::with_seed(EngineEvaluator::new(weights), opts, seed);
+    if time_ms > 0 {
+        s.set_timeout(Duration::from_millis(time_ms));
+    } else {
+        s.set_max_depth(depth);
+    }
+    s
+}
+
+fn build_opponent(opponent: Opponent, game_seed: u64) -> Box<dyn Strategy<TigrisAndEuphrates>> {
+    match opponent {
+        Opponent::Negamax { depth } => {
+            Box::new(Negamax::with_seed(Evaluator::default(), depth, game_seed))
+        }
+        Opponent::Engine { depth, time_ms } => Box::new(build_engine(
+            depth,
+            time_ms,
+            game_seed,
+            EngineWeights::default(),
+        )),
+        Opponent::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(game_seed)),
+    }
 }
 
 /// PUCT (`A`) vs an `opponent` (`B`), 2 players, seats alternated to control
@@ -675,65 +1045,41 @@ pub fn head_to_head_2p(
     seed: u64,
     max_moves: u32,
 ) -> MatchResult {
-    let sims = cfg.sims;
-    let _ = sims;
+    head_to_head_agent(map, games, AgentA::Puct(cfg), opponent, seed, max_moves)
+}
+
+/// Any agent (`A`) vs an `opponent` (`B`), 2 players, seats alternated. Games
+/// are independent given their seeds, so they run in parallel across cores;
+/// aggregation is order-preserving (deterministic).
+pub fn head_to_head_agent(
+    map: &MapSpec,
+    games: u32,
+    a_kind: AgentA,
+    opponent: Opponent,
+    seed: u64,
+    max_moves: u32,
+) -> MatchResult {
+    let scores: Vec<f64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..games)
+            .map(|g| {
+                scope.spawn(move || {
+                    play_head_to_head_game(map, a_kind, opponent, seed, max_moves, g)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
     let mut elo_a = 1500.0f64;
     let mut elo_b = 1500.0f64;
     let mut a_wins = 0u32;
     let mut b_wins = 0u32;
     let mut draws = 0u32;
-
-    for g in 0..games {
-        let a_is_p1 = g % 2 == 0;
-        let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
-        let mut game = map.start_game(2, game_seed);
-
-        let mut a = Puct::new(cfg, game_seed ^ 0xA1);
-        let mut b: Box<dyn Strategy<TigrisAndEuphrates>> = match opponent {
-            Opponent::Negamax { depth } => Box::new(Negamax::new(Evaluator::default(), depth)),
-            Opponent::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::new()),
-        };
-
-        let mut moves = 0u32;
-        while !game.state.is_empty() && moves < max_moves {
-            let seat = match game.next_player().index() {
-                Some(s) => s,
-                None => break,
-            };
-            let a_to_move = (seat == 0) == a_is_p1;
-            let action = if a_to_move {
-                a.choose_move(&game)
-            } else {
-                b.choose_move(&game)
-            };
-            match action.and_then(|act| TigrisAndEuphrates::apply(&mut game, act)) {
-                Some(next) => game = next,
-                None => break,
-            }
-            moves += 1;
-        }
-
-        let winner = game.winner();
-        let (a_score, b_score) = match winner {
-            Player::Player1 => {
-                if a_is_p1 {
-                    (1.0, 0.0)
-                } else {
-                    (0.0, 1.0)
-                }
-            }
-            Player::Player2 => {
-                if a_is_p1 {
-                    (0.0, 1.0)
-                } else {
-                    (1.0, 0.0)
-                }
-            }
-            _ => (0.5, 0.5),
-        };
+    for &a_score in &scores {
+        let b_score = 1.0 - a_score;
         if a_score == 1.0 {
             a_wins += 1;
-        } else if b_score == 1.0 {
+        } else if a_score == 0.0 {
             b_wins += 1;
         } else {
             draws += 1;
@@ -754,14 +1100,103 @@ pub fn head_to_head_2p(
     }
 }
 
+/// One seat-alternated game; returns side A's score (1/0.5/0).
+fn play_head_to_head_game(
+    map: &MapSpec,
+    a_kind: AgentA,
+    opponent: Opponent,
+    seed: u64,
+    max_moves: u32,
+    g: u32,
+) -> f64 {
+    let a_is_p1 = g % 2 == 0;
+    let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
+    let mut game = map.start_game(2, game_seed);
+
+    let mut a: Box<dyn Strategy<TigrisAndEuphrates>> = match a_kind {
+        AgentA::Puct(cfg) => Box::new(Puct::new(cfg, game_seed ^ 0xA1)),
+        AgentA::Engine {
+            depth,
+            time_ms,
+            weights,
+        } => Box::new(build_engine(depth, time_ms, game_seed, weights)),
+    };
+    let mut b = build_opponent(opponent, game_seed);
+
+    let mut moves = 0u32;
+    while !game.state.is_empty() && moves < max_moves {
+        let seat = match game.next_player().index() {
+            Some(s) => s,
+            None => break,
+        };
+        let a_to_move = (seat == 0) == a_is_p1;
+        let action = if a_to_move {
+            a.choose_move(&game)
+        } else {
+            b.choose_move(&game)
+        };
+        match action.and_then(|act| TigrisAndEuphrates::apply(&mut game, act)) {
+            Some(next) => game = next,
+            None => break,
+        }
+        moves += 1;
+    }
+
+    match game.winner() {
+        Player::Player1 if a_is_p1 => 1.0,
+        Player::Player2 if !a_is_p1 => 1.0,
+        Player::None => 0.5,
+        _ => 0.0,
+    }
+}
+
 impl MatchResult {
+    /// A's score in [0,1] with draws counted as half.
+    pub fn a_score(&self) -> f64 {
+        if self.games == 0 {
+            return 0.5;
+        }
+        (self.a_wins as f64 + 0.5 * self.draws as f64) / self.games as f64
+    }
+
+    /// 95% Wilson score interval for [`MatchResult::a_score`].
+    ///
+    /// A raw win rate over a few dozen games is not a measurement — at 28 games
+    /// the interval is roughly ±17 points, wide enough to call a real
+    /// improvement noise. Gating a claim on the *lower* bound of this interval
+    /// is what makes a ladder rung mean anything.
+    pub fn a_score_ci95(&self) -> (f64, f64) {
+        let n = self.games as f64;
+        if n == 0.0 {
+            return (0.0, 1.0);
+        }
+        let p = self.a_score();
+        let z = 1.959_963_985_f64;
+        let denom = 1.0 + z * z / n;
+        let centre = (p + z * z / (2.0 * n)) / denom;
+        let margin = z * ((p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt()) / denom;
+        ((centre - margin).max(0.0), (centre + margin).min(1.0))
+    }
+
+    /// True when the lower bound of [`MatchResult::a_score_ci95`] clears 50%,
+    /// i.e. A is demonstrably stronger than B rather than merely ahead.
+    pub fn a_beats_b_significantly(&self) -> bool {
+        self.a_score_ci95().0 > 0.5
+    }
+
     pub fn summary(&self) -> String {
+        let (lo, hi) = self.a_score_ci95();
         format!(
-            "PUCT vs Negamax: A {}-{} B ({} draws) over {} games; Elo A={:.0} B={:.0} (Δ={:+.0})",
+            "A {}-{} B ({} draws) over {} games; A score {:.1}% [95% CI {:.1}%..{:.1}%]{}; \
+             Elo A={:.0} B={:.0} (Δ={:+.0})",
             self.a_wins,
             self.b_wins,
             self.draws,
             self.games,
+            self.a_score() * 100.0,
+            lo * 100.0,
+            hi * 100.0,
+            if self.a_beats_b_significantly() { ", significant" } else { "" },
             self.elo_a,
             self.elo_b,
             self.elo_a - self.elo_b
@@ -850,7 +1285,49 @@ mod tests {
     }
 
     #[test]
-    fn gate_is_statistical() {
+    /// The 95% interval is what makes a ladder rung mean anything: a raw win rate
+/// over a few dozen games cannot distinguish a real improvement from noise.
+#[test]
+fn head_to_head_reports_a_confidence_interval() {
+    let mk = |games: u32, a: u32, b: u32, d: u32| MatchResult {
+        games,
+        a_wins: a,
+        b_wins: b,
+        draws: d,
+        elo_a: 1500.0,
+        elo_b: 1500.0,
+    };
+
+    // A dead heat must never read as a win, however many games.
+    let tie = mk(400, 200, 200, 0);
+    assert!(!tie.a_beats_b_significantly());
+
+    // A narrow edge over few games must not read as a win either.
+    let noisy = mk(28, 16, 11, 1);
+    assert!(
+        !noisy.a_beats_b_significantly(),
+        "16-11-1 over 28 games must not be significant"
+    );
+
+    // The same 57% edge over 400 games should be decisive.
+    let solid = mk(400, 232, 168, 0);
+    assert!(solid.a_beats_b_significantly());
+
+    // The interval must actually narrow as evidence accumulates.
+    let few = mk(28, 16, 11, 1).a_score_ci95();
+    let many = mk(400, 232, 168, 0).a_score_ci95();
+    assert!(
+        (many.1 - many.0) < (few.1 - few.0),
+        "wider sample must give a narrower interval"
+    );
+
+    // It must contain the point estimate.
+    let (lo, hi) = solid.a_score_ci95();
+    assert!(lo <= 0.58 && 0.58 <= hi, "CI {lo}..{hi} must contain 0.58");
+}
+
+#[test]
+fn gate_is_statistical() {
         // Too few games -> never rejected on fairness.
         let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 3, 200);
         let m = compute_metrics_with(&[rec], 4, Gate::default());
