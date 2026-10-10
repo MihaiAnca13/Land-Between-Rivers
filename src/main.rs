@@ -362,6 +362,8 @@ fn cmd_arena4(args: &[String]) {
                     max_depth: n(1, 6),
                     max_children: n(2, 100) as usize,
                     leaf_weights: leaf,
+                    // 5th field: rollout length in plies (0 = static leaf eval).
+                    depth_cap: n(4, 0),
                     ..Default::default()
                 })
             } else {

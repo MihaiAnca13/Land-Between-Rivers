@@ -24,11 +24,13 @@ heuristic PUCT · `PRD-AI-STRENGTH.md` (active) · `004` maps (deferred).
 
 ## Phase A — AI strength  (PRD-AI-STRENGTH)  ⬅ ACTIVE
 
-Ladder yardstick: Random → Negamax d1 → d2 → d4 → previous agent.
+Ladder yardstick is now **4p** (`arena4`). The old Negamax d1/d2/d4 rungs are
+unreachable as targets — alpha-beta does not play this game (see
+`PRD-AI-STRENGTH.md` §2). They remain as a 2p sanity check only.
 
 ### Bug campaign 2026-10-10 — the register is closed, the game changed
 
-[`BUGS.md`](BUGS.md) is fully worked: **B1–B13 and A1–A3 all closed**, 93 tests
+[`BUGS.md`](BUGS.md) is fully worked: **B1–B13 and A1–A4 all closed**, 94 tests
 passing. Thirteen of those were defects that silently changed final scores or
 game length, so **every number recorded before this campaign was measured
 against a different game** and the ladders below are stale by construction.
@@ -111,9 +113,13 @@ Findings that changed the plan:
    engine stays a 2p measuring stick.
 2. **There was no 4p measurement at all** — `head_to_head_agent` hardcoded
    `start_game(2, …)`. Added `arena4` (mean final score / win rate / mean rank).
-3. **Compute is not the bottleneck.** 100 → 1500 sims (15×) buys +8% mean score
-   in 4p. The search saturates against its leaf evaluation, so "kill the clone
-   cost, then depth 6 clears the gate" does not follow.
+3. **~~Compute is not the bottleneck~~ — CORRECTED, and it was a sample-size
+   artefact.** An earlier reading of "+8% for 15× sims" came from 48 games, where
+   the config ordering *flipped between seeds*. At 500 games on both seeds,
+   15× sims is worth **~+24%** (5.44 → 6.77 score, 24.4% → 46.0% win rate) and
+   the ordering is stable. Two conclusions followed: compute does scale, and
+   **n=48 cannot resolve differences of this size**, which is why every claim
+   since is made at n≥400 on two seeds.
 4. **The leaf evaluation is the ceiling.** Its 19 constants were extracted from
    `PlayerState::get_eval` into `eval::LeafWeights`; the extraction was verified
    to reproduce the previous head-to-head exactly (190–203, 7 draws, seed 202) —
@@ -145,25 +151,31 @@ builds now get a fixed seed via `cfg(test)`.
 *binary* — the squash divided by the mean absolute deviation, so for two
 players `(raw_i − mean)/mad ≡ ±0.5` and every non-tied leaf mapped to the same
 two values (≈0.12/0.88). The search had no gradient. Replaced with a
-**fixed-scale squash** (`DomainEvaluator::utility_vector`, scale = 100). Alone
-this took PUCT vs Negamax d1 from **0–12 → ~57%** (see ladder below).
+**fixed-scale squash** (`DomainEvaluator::utility_vector`, scale = 100). The
+"0–12 → ~57% vs Negamax d1" figure this fix was credited with is **retracted**
+— it rested on 28 games and is superseded by the 500-game ladders.
 
 ### A. Search correctness & representation  → M1
 - [x] A1 Turn/round-aware horizon: never cut mid-turn, honour
       `same_player_continues` (tree search + rollouts).
 - [ ] A2 Chance handling for tile draws (determinization / chance nodes).
-- [ ] A3 Tactical unit tests (forced wins/conflicts, no-blunder, legality, determinism).
-- [ ] A4 Transposition table (collision-checked), node reuse, time/budget manager.
+- [x] A3 Tactical unit tests: 94 covering war, revolts, treasures, monuments,
+      termination, legality and determinism.
+- [x] A4 `SearchReport`, Wilson CIs, time/sims budget manager, `arena4`.
 
 ### B. Evaluation  → M2
 - [~] B1 Graded leaf value (fixed-scale squash); calibration to self-play data still TODO.
-- [ ] B2 Prior-driven rollouts to terminal, blended with static value.
+- [x] B2 Rollouts — **tested and REJECTED** (400 games × 2 seeds). A short
+      rollout loses by ~5 SE, a deep one is a wash. Keep `depth_cap = 0`;
+      the rollout policy is `prior_weights`, too crude to beat the static
+      evaluation. Do not revisit without new prior evidence.
 - [ ] B3 Feature set (kingdoms, temples, treasures, monuments, conflict, bag).
 
 ### C. Priors  → M2
 - [~] C1 One-ply shallow-lookahead priors implemented (`shallow_depth`, opt-in);
       full-board lookahead is too slow at every node, so it must be depth-limited.
-- [ ] C2 Keep ε-floor + per-kind diversity; re-tune with the new priors.
+- [x] C2 ε-floor and per-kind top-K diversity are implemented (`best_by_kind`
+      in `expand`); re-tuning remains part of B3.
 
 ### D. Learning (NN, GPU)  → M3
 - [ ] D1 Self-play data pipeline.
@@ -172,20 +184,26 @@ this took PUCT vs Negamax d1 from **0–12 → ~57%** (see ladder below).
 - [ ] D4 Integrate net into PUCT (CPU inference; GPU training).
 
 ### E. Ladder & tuning  → M4/M5
-- [x] E1 Head-to-head harness with Elo (win-rate + seat rotation + seeds).
+- [x] E1 `head-to-head` with Elo + 95% Wilson interval, `arena4` (4p ladder,
+      mean score / win rate / mean rank), and `eval-fit` (paired evaluators).
 - [~] E2 Tuning: `--scale`, `--max-children`, `--sims`, `--shallow-depth` knobs.
 - [ ] E3 Regression gate vs previous checkpoint.
 
-### Milestones
-- [~] M1 beat Random ✅ (12–0). "Beat Negamax d1 at 57%" is **retracted** — a
-      28-game sample, and the CI now available shows it is indistinguishable
-      from a coin flip. Re-measure at n ≥ 700 before restating it.
-- [ ] M2 beat d2 ≥75%, d4 ≥55% (heuristic-only). **Current 2p state: the
-      alpha-beta engine at d3 scores 48.4% [43.5–53.3] vs Negamax d2 (400
-      games) — a wash.** The 2p ladder has not moved.
-- [ ] M3 NN agent beats M2 agent ≥60%.
-- [ ] M4 NN agent beats d4 ≥80% (2/3/4p).
-- [ ] M5 push Elo to plateau; agent becomes reference for map work.
+### Milestones (rewritten for 3–4p — see `PRD-AI-STRENGTH.md` §7)
+- [x] M1 Rules engine correct; agent plays 3–4p, no illegal moves, no
+      degenerate games; beats Random ~10:1 on score (0.52 vs 5.44–6.77).
+- [ ] M2 Beat Random **and a 4p reference agent** at a stated margin, n≥1000 per
+      cell, two seeds. (The old 2p Negamax rungs are unreachable — alpha-beta
+      negates on seat change and does not play this game.)
+- [ ] M3 Eval calibration: a leaf value whose correlation with final margin
+      translates into measurable playing strength. **Everything is blocked
+      behind this** — compute scales only +24%, rollouts add nothing because
+      there is nothing better to sample.
+- [ ] M4 NN agent beats the heuristic agent ≥60% head-to-head.
+- [ ] M5 Push to plateau; strongest agent becomes the reference for map work.
+
+**Highest-value small remaining item: E3, a regression gate.** Nothing currently
+prevents a silent strength regression, and several nearly shipped this session.
 
 ### Measured ladder — 2p, seed 202, 400 games, engine d3 vs Negamax d2
 > ⚠️ **Superseded.** Recorded 2026-10-10 *before* the bug campaign. The rules

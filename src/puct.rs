@@ -35,8 +35,13 @@ pub struct PuctConfig {
     pub c_puct: f32,
     /// Prior probability floor so the search can discover moves priors miss.
     pub epsilon: f32,
-    /// Rollout depth cap in plies (`0` = evaluate the leaf immediately).
-    /// Rounded up to a whole number of completed rounds.
+    /// Rollout length in plies (`0` = evaluate each leaf with a single static
+    /// evaluation, i.e. no sampling at all).
+    ///
+    /// This used to ALSO cap tree depth inside the descent loop, which
+    /// confounded "how deep do we sample" with "how deep is the tree" — separate
+    /// concerns, and `max_depth` already bounds the tree. Coupled, any A/B on
+    /// rollouts would have been uninterpretable.
     pub depth_cap: u32,
     /// Regret-mixing weight for 3–4 players (`0` = pure max-n backup).
     pub regret_lambda: f32,
@@ -444,10 +449,6 @@ impl Puct {
                 if arena[node_idx].depth >= self.config.max_depth {
                     break;
                 }
-                if self.config.depth_cap > 0 && arena[node_idx].depth >= self.config.depth_cap {
-                    *cap_hits += 1;
-                    break;
-                }
             } else if arena[node_idx].depth >= self.horizon_ceiling() {
                 // Safety valve: a pathological never-ending turn cannot extend
                 // the search without bound.
@@ -467,6 +468,7 @@ impl Puct {
             // Revisiting a state is treated as a dead end for the mover.
             [0.0; 4]
         } else if self.config.depth_cap > 0 {
+            *cap_hits += 1;
             let v = self.rollout(arena[node_idx].state.clone());
             arena[node_idx].value = v;
             v

@@ -1,154 +1,161 @@
 # PRD — AI Strength (primary workstream)
 
 Status: `ACTIVE`. Supersedes the strength ambitions in `003-ai-search.md`
-(kept as the *v0 heuristic-PUCT* design). Map evaluation (`004`) is **deferred**
-until this is done.
+(kept as the *v0 heuristic-PUCT* design). Map evaluation (`004`) is **deferred**.
 
-> **Read [`BUGS.md`](BUGS.md) first.** It holds rules-engine defects that
-> silently change final scores and game length — including a unification tile
-> awarding a victory point the rulebook explicitly forbids, the green trader
-> taking one treasure where the rule says "all but one", and 163 tiles in play
-> instead of 153. An agent tuned against an incorrect rules engine learns the
-> wrong game, and no amount of search or evaluation work makes up for it. That
-> register is worked before this one.
+> **The rules engine is now correct.** [`BUGS.md`](BUGS.md) is fully worked —
+> B1–B13 and A1–A4 closed, 94 tests. It held thirteen defects that silently
+> changed final scores or game length (a unification tile awarding a point the
+> rulebook forbids, the green trader taking one treasure where the rule says
+> "all but one", 163 tiles in play instead of 153, the active player not choosing
+> conflict order). **Every measurement taken before that campaign was against a
+> different game** and is treated below as void.
 
 ## 1. Objective
 
-Build the **strongest practical Tigris & Euphrates agent** we can, measured on a
-fixed ladder, and only then return to map generation/evaluation. "Done" is not a
-single number — it is a **monotonically improving, measurable ladder** that we
-push as high as compute allows.
+Build the strongest practical Tigris & Euphrates agent we can, measured on a
+fixed ladder. "Done" is not a single number — it is a monotonically improving,
+measurable ladder pushed as high as compute allows.
 
-- Players: 2, 3, 4 (agent must work for all).
+- **Players: 3–4 primarily** (rulebook: *"A game for 3 to 4 players"*). 2p is
+  retained only as a yardstick for the alpha-beta engine, which cannot play the
+  real game (see §2).
 - Determinism: fixed seeds + fixed budget ⇒ identical play.
-- Legality: never plays an illegal move; never degenerates (no infinite loops).
+- Legality: never plays an illegal move; never degenerates.
 
-## 2. Current status
+**Human strength is the goal.** There is no human benchmark wired up here yet
+(§7), so every claim below is ladder-internal. Treat ladder progress as
+necessary, not sufficient.
 
-Heuristic PUCT (`src/puct.rs` + `src/eval.rs`), after the 2026-10 value-signal
-and turn-horizon fixes:
+## 2. Architecture decision: PUCT for 3–4p, alpha-beta for 2p only
 
-| Matchup | Result |
-|---|---|
-| PUCT(sims 400, depth 6, 100 children) vs Random | 12–0 (wins) |
-| PUCT(sims 400, depth 6, 100 children) vs Negamax depth 1 | ~~16–11–1 over 28 games (57%)~~ — **retracted**, see below |
-| Rulebook map, 4p self-play seat fairness | uniform (χ²≈1.1); all games terminate |
+Alpha-beta is **wrong** for 3–4p, not merely weak. It negates on every seat
+change, which asserts zero-sum; with 3–4 players each seat maximises its own
+score, so the negation inverts the wrong objective. `EngineEvaluator` was also a
+hardcoded `P1 − P2`. There is no correct alpha-beta for N players in general.
 
-**The 57% figure above is retracted** (review 2026-10-10, see `PLAN.md`). It
-rests on 28 games, where the 95% interval is roughly ±17 points — the result is
-not distinguishable from a coin flip, and every ladder claim in this document
-inherited that weakness. `head-to-head` now reports a Wilson interval and a
-significance flag, and the 2p ladder has since been re-measured at 400 games:
-the alpha-beta engine at depth 3 sits at **48.4% [43.5–53.3]** against Negamax
-depth 2 — a wash, so the 2p ladder has not actually advanced.
+So: **the agent is PUCT**, and `IterativeSearch`/`Negamax` are retained only as
+2p measuring sticks. This was missed until the 2026-10 review because all
+existing measurement was 2p.
 
-**Player count is 3–4, not 2** (rulebook: "A game for 3 to 4 players"). Two
-points follow, and both were missed until this review:
-- Alpha-beta cannot be the 4p agent. It negates on every seat change, which
-  assumes zero-sum; with 3–4 players each seat maximises its own score, so the
-  negation inverts the wrong objective. `EngineEvaluator` was likewise a
-  hardcoded `P1 − P2`. **The 4p agent is PUCT**; alpha-beta is retained only as
-  a 2p yardstick.
-- There was **no 4p measurement tooling** — `head_to_head_agent` hardcoded
-  `start_game(2, …)`. Added `arena4`, scoring mean final score / win rate / mean
-  rank, which is the only well-defined notion of "winning" in a 4p race.
+## 3. Current status (measured post-campaign, seed 7 and 999, 500 games each)
 
-**Root cause found and fixed (the real reason it lost to a 1-ply baseline):**
-the two-player utility was still *binary*. The squash divided the centred value
-by the mean absolute deviation, and for two players `(raw_i − mean)/mad ≡ ±0.5`,
-so every non-tied leaf collapsed to the same two values (≈0.12/0.88). The
-search had no gradient and picked moves essentially at random. Replaced with a
-**fixed-scale squash** (`DomainEvaluator::utility_vector`, scale = 100). This
-alone moved PUCT vs Negamax d1 from **0–12 → ~57%**.
+| agent (4p) | seed 7: score / win% / rank | seed 999: score / win% / rank |
+|---|---|---|
+| PUCT 100 sims | 5.44 / 24.4% / 1.24 | 5.55 / 26.2% / 1.17 |
+| PUCT 400 sims | 5.95 / 29.6% / 1.06 | 5.99 / 29.6% / 1.08 |
+| PUCT 1500 sims | **6.77 / 46.0% / 0.81** | **6.53 / 44.2% / 0.82** |
+| Random | 0.52 / 0.0% / 2.89 | 0.51 / 0.0% / 2.92 |
 
-Earlier fixes (kept): lossy Zobrist hash, top-K pruning that excluded whole
-action kinds. **Remaining: a 200–400-sim PUCT is still only about as strong as
-1-ply negamax** — it needs effective priors (C1) and a calibrated value (B) to
-beat the deeper baselines.
+2p yardstick, 400 games: engine depth 3 vs Negamax depth 2 = **50.0%
+[45.1–54.9]** — a wash. The 2p ladder has not advanced and is no longer the
+target.
 
-## 3. Baseline ladder (the yardstick)
+**Compute scales: 15× sims is worth ~+24% score**, and the ordering holds on
+both seeds. An earlier reading of "+8%" came from 48 games, where the ordering
+flipped between seeds. That was a sample-size artefact, not a finding — and it
+means *n=48 cannot resolve differences of this size*, which has governed the
+methodology ever since.
 
-Every claim of strength is a win-rate + Elo over these opponents, seats rotated,
-seeds fixed, ≥N games with significance:
+## 4. What was tried and rejected (do not redo these)
 
-1. Random
-2. Legacy `Negamax<Evaluator>` depth 1
-3. Legacy `Negamax<Evaluator>` depth 2
-4. Legacy `Negamax<Evaluator>` depth 4
-5. Previous best agent (regression gate: new version must beat last)
+Each was implemented, measured on held-out data, and rejected:
 
-Later rungs (self-play / human-proxy):
-6. Current agent vs a frozen earlier checkpoint of itself
-7. Mixed-agent pools (different budgets/evaluators) to avoid shared blind spots
+- **Bag-aware expected-final-score evaluator.** Best sign agreement of any
+  candidate (86.2%) and by far the worst in play (9.0% vs 48.4%). Cause:
+  capping each colour's claim by *current* frontier (~0–4 cells early) collapses
+  its minimum back to banked VP, so the forecast never fires. Kept off by
+  default. `eval::TUNED`.
+- **Tuned leaf coefficients** (`tune`, coordinate descent). Fitted weights scored
+  3.26 vs the incumbent's 3.88 on a held-out seed. The objective's noise floor
+  was far above the effect size — the baseline swung 3.6 points between a 12- and
+  40-game run of identical code.
+- **Rollouts (`depth_cap` > 0).** 400 games × 2 seeds: a short rollout (4) loses
+  by ~5 SE, a deep one (10) is a wash. Keep `depth_cap = 0`. The rollout policy
+  is `prior_weights`, too crude to improve on the static evaluation.
 
-## 4. Workstreams (priority order)
+**Methodological lesson, learned the hard way three times:** correlation with
+outcomes is *not* the same as being usable by a search, and small samples
+manufacture findings. `eval-fit` exists to check the first; the 95% Wilson
+interval on `head-to-head` and ≥400 games exists for the second.
 
-### A. Search correctness & representation  → M1
-- A1 ✅ **Turn/round-aware horizon**: search whole turns/rounds; never cut mid-turn
-  (honor `same_player_continues`). Done in `puct.rs` (tree search + rollouts).
-- A2 **Chance handling for tile draws**: replace single cloned-RNG sampling with
-  determinization (sample K worlds, average) or explicit chance nodes.
-- A3 **Tactical unit tests**: forced conflicts/wins, no-blunder positions, illegal
-  moves, determinism.
-- A4 **Infra**: real transposition table (Zobrist, collision-checked), node reuse,
-  time/budget manager, clean `SearchReport`.
+## 5. Performance
 
-### B. Evaluation  → M2
-- B1 **Calibrated value**: estimate expected final min-score margin / win
-  probability from self-play data (regression on features), not raw `get_eval`.
-- B2 **Rollouts**: prior-driven rollouts to terminal (or long horizon) blended
-  with the static value ("roll through completed rounds").
-- B3 **Feature set**: kingdom size/colours, leader adjacency to temples, treasure
-  reach, monument control, conflict readiness (incl. hand support), bag scarcity,
-  turn-order context.
+Profiled by instrumenting the search directly (`perf` needs
+`perf_event_paranoid ≤ 1`; it is 4 and not writable, valgrind absent). **~5.6×
+faster overall, 79 s → ~14 s** on a fixed 16-game 4p benchmark, results
+byte-identical at every step.
 
-### C. Priors  → M2
-- C1 **Shallow-lookahead priors** (1–2-ply negamax-style score over children),
-  which strictly dominates the hand weights. Implemented
-  (`DomainEvaluator::shallow_prior_weights`, `PuctConfig.shallow_depth`) but
-  full-board lookahead is too slow at every node — must be depth-limited
-  (root-first) and re-tuned.
-- C2 Keep the ε-floor; keep per-kind diversity in pruning.
+Per simulation ~49–55 µs, of which **2.7 expansions × 14.4 µs `expand()` is
+~80%**. Wins: hoisting `nearby_kingdom_count` out of per-move validation (~200
+board-wide flood fills per expansion), precomputing leader kingdoms in
+`prior_weights` (~1800 per expansion), `sort_by_cached_key`, keys precomputed
+before the top-K sort, a membership mask replacing an O(n²) `contains`, and an
+array replacing a per-expansion `HashMap`. One further attempt (mirroring child
+repetition flags to avoid pointer-chasing in `select_child`) was **reverted** —
+it measured as noise, so the cache-miss theory was wrong.
 
-### D. Learning (NN)  → M3
-- D1 **Self-play data pipeline**: generate games from the best agent, store
-  (state features, policy, outcome).
-- D2 **Network**: small policy+value NN (e.g. residual MLP or CNN over the
-  16×11 board planes) in Rust (`burn`/`candle`) or a Python trainer exporting
-  weights for a Rust inference path.
-- D3 **Training**: supervised bootstrap on heuristic-guided self-play, then
-  AlphaZero-lite (PUCT with NN priors/value, self-play targets).
-- D4 **Inference**: integrate net into PUCT; keep CPU path; use GPU for training.
+Remaining headroom: **2.7 expansions per simulation** is high for MCTS, which
+should expand ~1 and reuse the tree. With rollouts rejected (§4), value comes
+from a single static evaluation per leaf, so the tree's job is finding positions
+where that evaluation is reliable. Whether deeper paths beat more samples is
+genuinely open and needs its own A/B — not a guess.
 
-### E. Tuning & ladder automation  → M3/M4
-- E1 Automated ladder/round-robin with Elo + confidence.
-- E2 Weight/hyperparameter tuning (coordinate descent / CMA-ES) for the
-  heuristic version; NN hyperparams for the learned version.
-- E3 Regression gate in CI-style script (agent must not regress vs previous).
+## 6. Workstreams
 
-## 5. Milestones (waypoints; the bar is "as high as we can")
+### A. Search correctness & representation
+- A1 ✅ Turn/round-aware horizon; never cut mid-turn.
+- A2 ⬜ **Chance handling for tile draws.** Still open and untouched. The bag is
+  drawn with `rng.below(total)`, a genuine chance node, and every search here
+  treats it as deterministic. In a *shared* bag the opponent's draw competes for
+  your colours — a real strategic blind spot, and a candidate explanation for
+  why compute scales less than it should.
+- A3 ✅ Tactical tests: 94 tests covering war, revolts, treasures, monuments,
+  termination, legality, determinism.
+- A4 ✅ `SearchReport`, CI intervals, budget manager.
 
-- **M1**: beats Random ✅ (12–0) and **Negamax d1** — currently **57%** (16–11–1,
-  28 games), not yet ≥ 75%; no degenerate games ✅.
-- **M2**: beats **Negamax d2** ≥ 75% and **d4** ≥ 55% (heuristic-only).
-- **M3**: NN-augmented agent beats the M2 agent ≥ 60% head-to-head.
-- **M4**: NN agent beats **Negamax d4** ≥ 80%; stable across 2/3/4p.
-- **M5**: push Elo to plateau; strongest agent becomes the reference for map
-  evaluation.
+### B. Evaluation  → the binding constraint
+- B1 ⬜ Calibrated value from self-play. **Everything else is blocked behind
+  this.** Evidence: compute scales only +24% for 15×; the rejected eval showed
+  good correlation with no play strength; rollouts add nothing because there is
+  nothing better to sample.
+- B2 ✅ Rollouts — **tested and rejected** (§4). Do not revisit without new
+  prior evidence.
+- B3 ⬜ Feature set, as a *tuning* exercise over the existing form rather than a
+  redesign: the 19 `LeafWeights` are extracted and tunable, but the objective is
+  too noisy to fit at the current budget. Needs a cheaper or lower-variance
+  objective first.
 
-Final acceptance: the highest ladder rung achieved, with reproducible Elo and
-per-opponent win rates recorded in-repo; the agent must not regress vs the
-previous checkpoint.
+### C. Priors
+- C1 ⬜ Shallow-lookahead priors. Implemented and opt-in; too slow at every node.
+- C2 ✅ ε-floor and per-kind diversity in pruning.
 
-## 6. Decisions (locked)
+### D. Learning (NN, GPU)
+- D1–D4 ⬜ Untouched. Note this is the standard route to genuinely strong play in
+  a game with this much hidden structure, and it is the most likely answer to
+  "human level" — but B1 must be solved first, or the NN bootstraps from noise.
 
-- Rivers **with** the water-monument guarantee (map gen, later).
-- Strength bar: **maximize** (no fixed ceiling).
-- Neural networks **allowed**.
-- **GPU available** for training.
+### E. Tuning & ladder automation
+- E1 ✅ `arena4` (4p ladder), `head-to-head` with Wilson intervals, `eval-fit`.
+- E2 ✅ `tune` built; objective currently too noisy to be useful (§4).
+- E3 ⬜ Regression gate in CI. **Not done, and this is the highest-value small
+  item** — nothing prevents a silent strength regression, and several nearly
+  shipped this session.
 
-## 7. Non-goals (for now)
+## 7. Milestones (rewritten for 3–4p)
 
-- Map generation/evaluation (deferred to `004`, re-enabled after M4/M5).
-- Human-strength guarantees (no human benchmark exists here); we optimize the
-  ladder and Elo.
+- **M1** ✅ Rules engine correct; agent plays 3–4p with no illegal moves and no
+  degenerate games; beats Random ~10:1 on score.
+- **M2** ⬜ Beat Random and a *4p* reference agent at a stated margin on ≥1000
+  games per cell, on two seeds. (The old 2p Negamax rungs are unreachable —
+  alpha-beta does not play this game.)
+- **M3** ⬜ Eval calibration: a leaf value whose correlation with final margin
+  translates into measurable playing strength.
+- **M4** ⬜ NN agent beats the heuristic agent ≥60% head-to-head.
+- **M5** ⬜ Push to plateau; strongest agent becomes the reference for map work.
+
+## 8. Non-goals
+
+- Map generation/evaluation (deferred to `004`, re-enabled after M5).
+- Human-strength *claims* until a human benchmark exists. The goal is human
+  strength; the current evidence is ladder-internal only.
