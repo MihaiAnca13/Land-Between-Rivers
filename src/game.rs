@@ -386,10 +386,31 @@ impl TnEGame {
 }
 
 impl TnEGame {
+    /// Validate a single action, computing the kingdom count for it.
+    ///
+    /// Fine for one-off checks; batch validation should use
+    /// [`Self::validate_action_with`] instead.
     pub fn validate_action(&self, action: Action, state: GameState) -> Result<()> {
+        let kingdom_count = self.board.nearby_kingdom_count();
+        self.validate_action_with(action, state, &kingdom_count)
+    }
+
+    /// Validate `action` against a caller-supplied kingdom count.
+    ///
+    /// `nearby_kingdom_count` is a full-board flood fill over every leader, and
+    /// move generation validates *every* candidate move at the same board
+    /// position — so recomputing it per move meant ~200 identical board-wide
+    /// computations per tree expansion. It is hoisted out here: callers that
+    /// validate many moves compute it once and reuse it.
+    pub fn validate_action_with(
+        &self,
+        action: Action,
+        state: GameState,
+        kingdom_count: &[[u8; W]; H],
+    ) -> Result<()> {
         let current_player = self.next_player();
         let curr_player_state = self.players.get(current_player);
-        let kingdom_count = self.board.nearby_kingdom_count();
+        let kingdom_count = *kingdom_count;
 
         let is_valid = match (state, action) {
             (GameState::Normal, Action::PlaceTile { .. })

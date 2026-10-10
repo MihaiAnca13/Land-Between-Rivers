@@ -703,9 +703,24 @@ pub fn legal_actions(state: &TnEGame) -> Vec<Action> {
     };
     // Drop candidates the rules engine would reject, so the search never treats
     // an illegal move as a silent no-op.
+    //
+    // The kingdom count is computed ONCE here. `validate_action` derives it from
+    // a full-board flood fill over every leader, and validating ~200 candidate
+    // moves one at a time meant ~200 identical board-wide computations per tree
+    // expansion — by far the hottest thing in the search.
     let gs = state.next_state();
-    actions.retain(|a| state.validate_action(*a, gs).is_ok());
-    actions.sort_by_key(|a| eval::Factor::from(a).key());
-    actions.dedup();
+    if !actions.is_empty() {
+        let kingdom_count = state.board.nearby_kingdom_count();
+        actions.retain(|a| state.validate_action_with(*a, gs, &kingdom_count).is_ok());
+    }
+    // `sort_by_key` recomputes the key on every comparison — and the key builds
+    // a `Factor` and hashes it. For ~250 actions that is thousands of redundant
+    // constructions per node expansion. `sort_by_cached_key` evaluates it once
+    // per element.
+    actions.sort_by_cached_key(|a| eval::Factor::from(a).key());
+    // Deduplicate the ACTIONS, not their sort keys. Deduping on `Factor` keys
+    // removes every action that shares a key, and two distinct legal swaps can
+    // legitimately share one — that silently deleted most of the swap move set.
+    actions.dedup_by(|a, b| a == b);
     actions
 }

@@ -770,6 +770,23 @@ pub fn eval_fit(
         .collect()
 }
 
+/// Number of worker threads to use for a match of `games` games.
+///
+/// One thread per game does not scale. Each thread reserves a stack (16 MB by
+/// default) AND holds a live search arena for whichever agent is thinking —
+/// up to `sims` nodes of per-child arrays. A 500-game 4p arena therefore
+/// wanted ~8 GB of stack reservation plus ~4.5 GB of arena, against ~9 GB
+/// free, and the process was killed. Partitioning a fixed number of games
+/// across the available cores gives identical results: the games are
+/// independent and each is seeded from its index, so the only requirement is
+/// that they be reassembled in order.
+fn worker_threads(games: u32) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cores.clamp(1, games.max(1) as usize)
+}
+
 /// Candidate evaluators for [`eval_fit`].
 fn cand_true_score(state: &crate::game::TnEGame, p: Player) -> f64 {
     state.players.get(p).calculate_score() as f64
@@ -851,20 +868,31 @@ pub fn arena_4p(
         "arena needs 2..=4 seats"
     );
     let n = agents.len();
+    let nthreads = worker_threads(games);
+    let chunk = (games as usize).div_ceil(nthreads).max(1);
     let per_game: Vec<(Vec<u8>, Vec<usize>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..games)
-            .map(|g| {
+        let handles: Vec<_> = (0..nthreads as u32)
+            .map(|t| {
                 let map = map.clone();
                 let agents = agents.to_vec();
                 scope.spawn(move || {
-                    let game_seed = seed
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .wrapping_add(g as u64 + 1);
-                    play_arena_game(&map, &agents, game_seed, max_moves)
+                    let start = t as usize * chunk;
+                    let end = (start + chunk).min(games as usize);
+                    (start..end)
+                        .map(|g| {
+                            let game_seed = seed
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                .wrapping_add(g as u64 + 1);
+                            play_arena_game(&map, &agents, game_seed, max_moves)
+                        })
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     });
 
     let mut score_tot = vec![0.0f64; n];
@@ -1059,15 +1087,28 @@ pub fn head_to_head_agent(
     seed: u64,
     max_moves: u32,
 ) -> MatchResult {
+    // Bounded worker pool rather than one thread per game; see
+    // `worker_threads` for why. Games are independent and each is seeded from
+    // its index, so chunking preserves results exactly.
+    let nthreads = worker_threads(games);
+    let chunk = (games as usize).div_ceil(nthreads).max(1);
     let scores: Vec<f64> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..games)
-            .map(|g| {
+        let handles: Vec<_> = (0..nthreads as u32)
+            .map(|t| {
+                let map = map.clone();
                 scope.spawn(move || {
-                    play_head_to_head_game(map, a_kind, opponent, seed, max_moves, g)
+                    let start = t as usize * chunk;
+                    let end = (start + chunk).min(games as usize);
+                    (start..end)
+                        .map(|g| play_head_to_head_game(&map, a_kind, opponent, seed, max_moves, g as u32))
+                        .collect::<Vec<f64>>()
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     });
 
     let mut elo_a = 1500.0f64;

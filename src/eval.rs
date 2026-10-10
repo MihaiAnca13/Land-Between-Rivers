@@ -592,12 +592,40 @@ impl From<&Action> for Factor {
                 colour: None,
                 magnitude: n,
             },
-            Action::ReplaceTile(_) => Factor {
-                kind: ActionKind::ReplaceTile,
-                pos: None,
-                colour: None,
-                magnitude: 0,
-            },
+            // The payload matters: every swap was previously mapped to the
+            // same key, so after sorting they clustered together and the
+            // following `dedup()` silently discarded every distinct swap —
+            // replacing one red tile and replacing two black tiles collapsed
+            // into a single action.
+            Action::ReplaceTile(t) => {
+                let singles = [
+                    (TileType::Red, t.red),
+                    (TileType::Blue, t.blue),
+                    (TileType::Green, t.green),
+                    (TileType::Black, t.black),
+                ];
+                let non_zero: Vec<(TileType, u8)> =
+                    singles.iter().filter(|(_, n)| *n > 0).map(|(c, n)| (*c, *n)).collect();
+                match non_zero.as_slice() {
+                    [(c, n)] => Factor {
+                        kind: ActionKind::ReplaceTile,
+                        pos: None,
+                        colour: Some(*c),
+                        magnitude: *n,
+                    },
+                    // Multi-colour swaps (not produced by the generator, but a
+                    // legal action) keep a stable, distinct key.
+                    _ => Factor {
+                        kind: ActionKind::ReplaceTile,
+                        pos: None,
+                        colour: None,
+                        magnitude: (t.red as u16
+                            + t.blue as u16 * 2
+                            + t.green as u16 * 4
+                            + t.black as u16 * 8) as u8,
+                    },
+                }
+            }
             Action::Pass => Factor {
                 kind: ActionKind::Pass,
                 pos: None,
@@ -846,6 +874,42 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
     let min_color = *scores.iter().min().unwrap();
     let connectable = state.board.connectable_bitboard();
 
+    // Every leader's kingdom, computed ONCE. The previous version called
+    // `find_kingdom_map_fast` inside the per-action loop — twice for tile
+    // placements (own leader, then every opponent's every leader) — so a node
+    // with ~150 tile actions ran on the order of 1800 identical flood fills.
+    let mut kingdoms: Vec<(Player, Vec<(Leader, Bitboard)>)> = Vec::new();
+    for i in 0..state.num_players as usize {
+        let p = Player::from_index(i);
+        let owner = state.players.get(p);
+        let mut ks = Vec::new();
+        for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+            if let Some(lp) = owner.get_leader(l) {
+                if !ks.iter().any(|(kl, _)| *kl == l) {
+                    ks.push((l, state.board.find_kingdom_map_fast(lp, connectable)));
+                }
+            }
+        }
+        kingdoms.push((p, ks));
+    }
+    let kingdom_of = |p: Player, l: Leader| -> Option<Bitboard> {
+        kingdoms
+            .iter()
+            .find(|(kp, _)| *kp == p)
+            .and_then(|(_, ks)| ks.iter().find(|(kl, _)| *kl == l).map(|(_, k)| *k))
+    };
+    let opponent_kingdom_touching =
+        |_pos: Pos, neigh: Bitboard| -> Option<Player> {
+            kingdoms
+                .iter()
+                .filter(|(kp, _)| *kp != actor)
+                .find(|(_, ks)| {
+                    ks.iter().any(|(_, k)| (neigh & *k).count_ones() > 0)
+                })
+                .map(|(kp, _)| *kp)
+        };
+
+    let mut placement_cache: Vec<(Pos, Bitboard)> = Vec::new();
     actions
         .iter()
         .map(|a| {
@@ -857,9 +921,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
                     // denial of an opponent's score.
                     let leader = tile_type.as_leader_via_type();
                     let neighbours = pos.neighbors();
-                    let our_kingdom = ps
-                        .get_leader(leader)
-                        .map(|lp| state.board.find_kingdom_map_fast(lp, connectable))
+                    let our_kingdom = kingdom_of(actor, leader)
                         .filter(|k| (neighbours & *k).count_ones() > 0);
 
                     let our_score = leader_score(ps, tile_type);
@@ -871,7 +933,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
                         }
                     }
                     // Denial: tile lands next to an opponent kingdom.
-                    if let Some(opp) = any_opponent_kingdom_adjacent(state, pos) {
+                    if let Some(opp) = opponent_kingdom_touching(pos, neighbours) {
                         let _ = opp;
                         w += 1.0;
                     }
@@ -889,7 +951,19 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
                         }
                         let nearby_red = (pos.neighbors() & state.board.red_tiles).count_ones();
                         w += nearby_red as f32 * 1.0;
-                        let kmap = state.board.find_kingdom_map_fast(pos, connectable);
+                        // The kingdom here is the one the leader WOULD land
+                        // in — flooded from the candidate square `pos`, not
+                        // from wherever that leader currently sits. Memoised
+                        // per square because each candidate position is offered
+                        // once per unplaced leader.
+                        let kmap = match placement_cache.iter().find(|(cp, _)| *cp == pos) {
+                            Some((_, k)) => *k,
+                            None => {
+                                let k = state.board.find_kingdom_map_fast(pos, connectable);
+                                placement_cache.push((pos, k));
+                                k
+                            }
+                        };
                         w += kmap.count_ones() as f32 * 0.2;
                     }
                 }

@@ -7,7 +7,7 @@ and how confident we are. Entries are worked in the order given.
 **Status key:** ✅ verified by hand · 🔍 delegated lead, not yet reproduced ·
 **[FIXED]** fixed with a regression test that fails without the fix.
 
-**Fixed so far: all thirteen.** B1–B13 and A1–A3 are closed; 93 tests pass.
+**Fixed so far: all seventeen.** B1–B13 and A1–A4 are closed; 94 tests pass.
 Every fix ships with a regression test, and B1, B3, B5, B6, B7 and B10 were
 additionally confirmed to FAIL with the fix reverted, so they are not
 decorative. B1's test was confirmed to fail with the
@@ -350,6 +350,31 @@ Never copied into the evaluator at construction, so a 2.5× weight change
 produced a bit-identical result. Fixed; kept here because the failure mode —
 a tuning harness that reports signal while measuring nothing — is worth not
 repeating.
+
+---
+
+### A4. Distinct legal swaps were silently deleted by `dedup` ✅ [FIXED]
+`src/eval.rs` (`Factor::from`) + `src/puct.rs` (`legal_actions`)
+
+`legal_actions` sorted candidates by `Factor` key and then called `dedup()`.
+`Factor::from` mapped **every** `ReplaceTile(_)` to one constant key
+(`magnitude: 0`, no colour, no position), so after sorting all swaps clustered
+together and `dedup()` removed every one but a single representative.
+Replacing one red tile and replacing two black tiles became the same action, and
+the agent's swap move set was a fraction of what rulebook L89-90 allows
+(*"Discard facedown any number of tiles… and refresh that many"*).
+
+Found while optimising, not by reading: the speedups changed the arena results,
+and rather than accept that I bisected — which pointed at a sort that should
+have been behaviour-preserving.
+
+**[FIXED]** both halves. `Factor::from` now encodes the swap's colour and count
+for single-colour swaps and a distinct fallback key otherwise, and `dedup_by`
+compares the `Action` values rather than their sort keys, so only true
+duplicates are removed. `sort_by_cached_key` is then safe.
+
+Covered by `distinct_swap_actions_survive_generation`, confirmed to fail with
+both halves reverted.
 
 ---
 

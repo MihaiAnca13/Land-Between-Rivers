@@ -138,9 +138,14 @@ impl minimax::Game for TigrisAndEuphrates {
         // the rules engine would reject (generation is a superset in some
         // conflict sub-states), so the search never treats an illegal move as a
         // silent no-op.
+        // The kingdom count is computed ONCE for the whole batch rather than
+        // per move: `validate_action` derives it from a full-board flood fill
+        // over every leader, so validating candidates one at a time meant ~200
+        // identical board-wide computations per node.
+        let kingdom_count = state.board.nearby_kingdom_count();
         let mut scored_moves: Vec<(i16, Action)> = raw_moves
             .into_iter()
-            .filter(|a| state.validate_action(*a, gs).is_ok())
+            .filter(|a| state.validate_action_with(*a, gs, &kingdom_count).is_ok())
             .map(|a| (score_move(state, &a), a))
             .collect();
         
@@ -1186,6 +1191,154 @@ mod tests {
             game.players.get(Player::Player2).score_red,
             2,
             "P2 takes the war point plus the point for the disintegrated temple"
+        );
+    }
+
+    /// Temporary breakdown of where expansion time goes.
+    #[test]
+    #[ignore]
+    fn bench_expansion_parts() {
+        use std::time::Instant;
+        let g = crate::maps::MapSpec::default_map().start_game(4, 5);
+        let n = 3000;
+
+        let t = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..n {
+            acc += g.board.nearby_kingdom_count()[0][0] as usize;
+        }
+        let d_count = t.elapsed();
+        std::hint::black_box(acc);
+
+        let t = Instant::now();
+        let mut acc2 = 0usize;
+        for _ in 0..n {
+            acc2 += g.board.find_empty_leader_space_next_to_red().count_ones() as usize;
+        }
+        let d_leaders = t.elapsed();
+        std::hint::black_box(acc2);
+
+        let t = Instant::now();
+        let mut acc3 = 0usize;
+        for _ in 0..n {
+            acc3 += g.next_action().generate_moves(&g).len();
+        }
+        let d_gen = t.elapsed();
+        std::hint::black_box(acc3);
+
+        let t = Instant::now();
+        let mut acc4 = 0usize;
+        for _ in 0..n {
+            acc4 += crate::puct::legal_actions(&g).len();
+        }
+        let d_legal = t.elapsed();
+        std::hint::black_box(acc4);
+
+        let acts = crate::puct::legal_actions(&g);
+        let t = Instant::now();
+        for _ in 0..n {
+            for a in &acts {
+                std::hint::black_box(g.validate_action(*a, g.next_state()).is_ok());
+            }
+        }
+        let d_val = t.elapsed();
+
+        // clone cost
+        let t = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(g.clone());
+        }
+        let d_clone = t.elapsed();
+
+        // process() cost
+        let t = Instant::now();
+        let mut acc5 = 0usize;
+        for _ in 0..n {
+            let mut c = g.clone();
+            if c.process(Action::Pass).is_ok() { acc5 += 1; }
+        }
+        let d_process = t.elapsed();
+        std::hint::black_box(acc5);
+
+        // eval cost
+        let t = Instant::now();
+        let mut acc6 = 0i32;
+        for _ in 0..n {
+            acc6 += crate::eval::tuned_value(&g, Player::Player1, &crate::eval::LeafWeights::default()) as i32;
+        }
+        let d_eval = t.elapsed();
+        std::hint::black_box(acc6);
+
+        let acts2 = crate::puct::legal_actions(&g);
+        let t = Instant::now();
+        let mut acc7 = 0f32;
+        for _ in 0..n {
+            acc7 += crate::eval::prior_weights(&g, &acts2).iter().sum::<f32>();
+        }
+        let d_prior = t.elapsed();
+        std::hint::black_box(acc7);
+        let tiles = acts2.iter().filter(|a| matches!(a, Action::PlaceTile{..})).count();
+
+        let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / n as f64;
+        println!("  prior_weights ({tiles} tiles)   {:>9.2}", per(d_prior));
+        println!("  TnEGame::clone             {:>9.2}", per(d_clone));
+        println!("  clone + process(Pass)      {:>9.2}", per(d_process));
+        println!("  tuned_value (leaf eval)    {:>9.2}", per(d_eval));
+        println!("BENCH per-call microseconds:");
+        println!("  nearby_kingdom_count      {:>9.2}", per(d_count));
+        println!("  find_empty_leader_spaces  {:>9.2}", per(d_leaders));
+        println!("  generate_moves (raw)      {:>9.2}", per(d_gen));
+        println!("  legal_actions (total)     {:>9.2}", per(d_legal));
+        println!("  validate each x{}        {:>9.2}", acts.len(), per(d_val));
+    }
+
+    /// Regression: distinct swap actions must survive move generation.
+    ///
+    /// `legal_actions` sorted by `Factor` key and then deduplicated. But
+    /// `Factor::from` mapped every `ReplaceTile(_)` to one constant key, so
+    /// after sorting all the swaps clustered and `dedup()` deleted every one
+    /// but a single representative — replacing one red tile and replacing two
+    /// black tiles collapsed into the same action. The move set was silently
+    /// smaller than the rules allow.
+    #[test]
+    fn distinct_swap_actions_survive_generation() {
+        let state = crate::maps::MapSpec::default_map().start_game(2, 0x5A9);
+        let ps = state.players.get(state.next_player());
+        let expected: Vec<Tiles> = [
+            TileType::Red,
+            TileType::Blue,
+            TileType::Green,
+            TileType::Black,
+        ]
+        .into_iter()
+        .flat_map(|t| (1..=ps.get_hand(t)).map(move |n| crate::eval::tiles_of(t, n)))
+        .collect();
+
+        let swaps: Vec<Tiles> = crate::puct::legal_actions(&state)
+            .into_iter()
+            .filter_map(|m| match m {
+                Action::ReplaceTile(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            expected.len() > 1,
+            "fixture must offer more than one swap (got {})",
+            expected.len()
+        );
+        for e in &expected {
+            assert!(
+                swaps.contains(e),
+                "swap {e:?} was generated but did not survive;                  only {} of {} distinct swaps remain",
+                swaps.len(),
+                expected.len()
+            );
+        }
+        assert_eq!(
+            swaps.len(),
+            expected.len(),
+            "dedup must remove only true duplicates, not distinct swaps"
         );
     }
 
