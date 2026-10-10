@@ -250,6 +250,8 @@ impl Puct {
     }
 
     fn expand(&mut self, arena: &mut [Node], node_idx: usize) {
+        #[cfg(test)]
+        EXPANSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if arena[node_idx].expanded {
             return;
         }
@@ -282,35 +284,46 @@ impl Puct {
         // out leaders/treasures/monuments and the agent is crippled).
         let k = self.config.max_children.max(1).min(actions.len());
         if k < actions.len() {
-            use std::collections::HashMap;
-            let mut best_by_kind: HashMap<eval::ActionKind, usize> = HashMap::new();
+            // Fixed-size best-per-kind table. This was a `HashMap` built fresh
+            // on every expansion — an allocation plus hashing per action, for a
+            // key space of exactly eleven kinds.
+            const KINDS: usize = 11;
+            let mut best_by_kind = [usize::MAX; KINDS];
             for i in 0..actions.len() {
-                let kind = eval::Factor::from(&actions[i]).kind;
-                match best_by_kind.get(&kind) {
-                    Some(&j) if priors[j] >= priors[i] => {}
-                    _ => {
-                        best_by_kind.insert(kind, i);
-                    }
+                let kind = eval::Factor::from(&actions[i]).kind as usize;
+                let cur = best_by_kind[kind];
+                if cur == usize::MAX || priors[i] > priors[cur] {
+                    best_by_kind[kind] = i;
                 }
             }
-            let mut chosen: Vec<usize> = best_by_kind.values().copied().collect();
+            let mut chosen: Vec<usize> = best_by_kind
+                .iter()
+                .filter(|&&v| v != usize::MAX)
+                .copied()
+                .collect();
 
+            // Keys computed once. The comparator used to rebuild a `Factor`
+            // and hash it on *both* sides of every one of ~2000 comparisons.
+            let keys: Vec<u32> = actions.iter().map(|a| eval::Factor::from(a).key()).collect();
             let mut order: Vec<usize> = (0..actions.len()).collect();
             order.sort_by(|&a, &b| {
                 priors[b]
                     .partial_cmp(&priors[a])
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(
-                        eval::Factor::from(&actions[a])
-                            .key()
-                            .cmp(&eval::Factor::from(&actions[b]).key()),
-                    )
+                    .then(keys[a].cmp(&keys[b]))
             });
+            // Membership via a mask: `chosen.contains(&i)` inside the loop was
+            // quadratic in the child count.
+            let mut taken = vec![false; actions.len()];
+            for &c in &chosen {
+                taken[c] = true;
+            }
             for i in order {
                 if chosen.len() >= k {
                     break;
                 }
-                if !chosen.contains(&i) {
+                if !taken[i] {
+                    taken[i] = true;
                     chosen.push(i);
                 }
             }
@@ -723,4 +736,132 @@ pub fn legal_actions(state: &TnEGame) -> Vec<Action> {
     // legitimately share one — that silently deleted most of the swap move set.
     actions.dedup_by(|a, b| a == b);
     actions
+}
+
+#[cfg(test)]
+static EXPANSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// Where a simulation's time actually goes.
+    ///
+    /// Stands in for a sampling profiler: `perf` needs
+    /// `kernel.perf_event_paranoid <= 1` (it is 4 here and not writable) and
+    /// valgrind is not installed, so the loop is instrumented directly. Guessing
+    /// at this twice already produced two wrong answers.
+    #[test]
+    #[ignore]
+    fn profile_search() {
+        let g = crate::maps::MapSpec::default_map().start_game(4, 5);
+        let actions = legal_actions(&g);
+        let reps = 20000;
+
+        let t = Instant::now();
+        let mut a = 0f32;
+        for _ in 0..reps {
+            a += crate::eval::prior_weights(&g, &actions).iter().sum::<f32>();
+        }
+        let d_prior = t.elapsed();
+        std::hint::black_box(a);
+
+        let t = Instant::now();
+        let mut b = 0f32;
+        for _ in 0..reps {
+            b += crate::eval::normalize_priors(&crate::eval::prior_weights(&g, &actions), 0.05)
+                .iter()
+                .sum::<f32>();
+        }
+        let d_norm = t.elapsed();
+        std::hint::black_box(b);
+
+        // Whole-move cost, and sims/second.
+        for sims in [400u32, 1500] {
+            EXPANSIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+            let mut p = Puct::new(
+                PuctConfig { sims, max_depth: 6, max_children: 150, ..Default::default() },
+                7,
+            );
+            let moves = 12;
+            let t = Instant::now();
+            for _ in 0..moves {
+                let _ = p.choose_move(&g);
+            }
+            let d = t.elapsed();
+            let exp = EXPANSIONS.load(std::sync::atomic::Ordering::Relaxed);
+            let per_sim = d.as_secs_f64() * 1e6 / (moves as f64 * sims as f64);
+            println!(
+                "PROFILE sims={sims}: {:.2} ms/move, {per_sim:.2} us/sim, \
+                 {:.2} expansions/sim, {exp} total",
+                d.as_secs_f64() * 1e3 / moves as f64,
+                exp as f64 / (moves * sims) as f64
+            );
+        }
+
+        // select_child in isolation, on a synthetic tree.
+        let mut p2 = Puct::new(
+            PuctConfig { sims: 8, max_depth: 6, max_children: 150, ..Default::default() },
+            7,
+        );
+        let n_nodes = 400usize;
+        let n_kids = 150usize;
+        let mut arena: Vec<Node> = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let mut nd = Node::new(g.clone(), Player::Player1, i as u32 / n_kids as u32, NO_PARENT, i as u64);
+            nd.actions = vec![Action::Pass; n_kids];
+            nd.priors = vec![1.0 / n_kids as f32; n_kids];
+            nd.children = vec![usize::MAX; n_kids];
+            nd.n = vec![0; n_kids];
+            nd.w = vec![[0.0; 4]; n_kids];
+            arena.push(nd);
+        }
+        for i in 0..n_nodes {
+            let base = i * n_kids;
+            for j in 0..n_kids {
+                if base + j + 1 < n_nodes {
+                    arena[i].children[j] = base + j + 1;
+                }
+            }
+        }
+        let sel_reps = 2_000_000usize;
+        let t = Instant::now();
+        let mut acc = 0usize;
+        for r in 0..sel_reps {
+            acc += p2.select_child(&arena, r % n_nodes);
+        }
+        let d_sel = t.elapsed();
+        std::hint::black_box(acc);
+
+        // expand() in isolation
+        let exp_reps = 20000usize;
+        let t = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..exp_reps {
+            let mut a2: Vec<Node> = vec![Node::new(g.clone(), g.next_player(), 0, NO_PARENT, 0)];
+            p2.expand(&mut a2, 0);
+            acc += a2[0].actions.len();
+        }
+        let d_exp = t.elapsed();
+        std::hint::black_box(acc);
+
+        // state_hash in isolation
+        let t = Instant::now();
+        let mut acc2 = 0u64;
+        for _ in 0..exp_reps {
+            acc2 = acc2.wrapping_add(state_hash(&g));
+        }
+        let d_hash = t.elapsed();
+        std::hint::black_box(acc2);
+
+        println!("PROFILE expand()           {:>8.2} us", d_exp.as_secs_f64() * 1e6 / exp_reps as f64);
+        println!("PROFILE state_hash()       {:>8.2} us", d_hash.as_secs_f64() * 1e6 / exp_reps as f64);
+
+        let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / reps as f64;
+        let per_sel = d_sel.as_secs_f64() * 1e6 / sel_reps as f64;
+        println!("PROFILE prior_weights      {:>8.2} us", per(d_prior));
+        println!("PROFILE +normalize        {:>8.2} us", per(d_norm));
+        println!("PROFILE select_child(150)  {:>8.3} us  x~3 levels = {:.2} us/sim", per_sel, per_sel * 3.0);
+    }
 }

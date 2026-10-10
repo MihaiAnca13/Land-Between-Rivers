@@ -59,6 +59,40 @@ Every fix has a regression test. B1, B3, B5, B6, B7 and B10 were additionally
 confirmed to **fail with the fix reverted** — a regression test that cannot fail
 is decoration, and this suite already had a 5% flake rate before that was fixed.
 
+### Performance profile (2026-10-10)
+
+`perf` needs `kernel.perf_event_paranoid <= 1`; it is 4 here and not writable,
+and valgrind is not installed, so the search is instrumented directly
+(`puct::bench::profile_search`). Guessing at this twice produced two wrong
+answers, so every number below was measured.
+
+Per simulation, at 1500 sims: **~49–55 µs**, of which **2.7 expansions × 14.4 µs
+`expand()` = ~80%**. Everything else is minor: `select_child` 0.34 µs per call,
+`state_hash` 0.09 µs, `TnEGame::clone` 0.09 µs, leaf eval 0.03 µs, `process`
+0.11 µs.
+
+Fixed, cumulatively 79 s → ~14 s on a fixed 16-game 4p benchmark (~5.6×):
+
+| change | why it cost |
+|---|---|
+| hoist `nearby_kingdom_count` out of per-move validation | ~200 identical board-wide flood fills per expansion |
+| precompute leader kingdoms in `prior_weights` | ~1800 flood fills per expansion |
+| `sort_by_cached_key` in `legal_actions` | key rebuilt on every comparison |
+| keys precomputed before the top-K sort in `expand` | ~2000 comparisons × 2 `Factor` builds |
+| membership mask instead of `chosen.contains` | quadratic in child count |
+| `[usize; 11]` instead of a `HashMap` per expansion | allocation + hashing for 11 kinds |
+
+Two attempted optimisations were **reverted** because measurement showed no
+gain: an inline mirror of each child's repetition flag (81.7 → 80.6 µs/sim, i.e.
+noise), and a rewrite of `prior_weights` that briefly changed behaviour. The
+cache-miss theory behind the first was simply wrong — `select_child` is 0.34 µs
+and was never the problem.
+
+Remaining known headroom: 2.7 expansions per simulation is high for MCTS
+(standard is ~1, since a simulation should reuse the tree rather than expand a
+fresh path down to `max_depth`). That is a design question, not a constant
+factor, and is the next thing to look at.
+
 ### Review 2026-10-10 — what the numbers below actually mean
 
 The samples recorded here (16–28 games, e.g. "57% vs Negamax d1") are **not
