@@ -476,6 +476,16 @@ impl GameUIState {
             }
         }
 
+        // Ring the leader being moved, so its source square reads as picked up
+        // rather than as a second copy of the piece following the cursor.
+        if let Some(Err(leader)) = self.selected {
+            if let Some(from) = game.players.get(game.next_player()).get_leader(leader) {
+                let p = logical_to_physical(grid_to_logical(from) - Vec2 { x: 0., y: 1. });
+                let size = logical_to_physical(Vec2 { x: 12., y: 13. });
+                draw_rectangle_lines(p.x, p.y, size.x, size.y, 2.0, YELLOW);
+            }
+        }
+
         self.draw_hand(game);
     }
 
@@ -824,6 +834,19 @@ async fn run(
                     }
 
                     ui.selected = None;
+                } else if matches!(game.next_action(), PlayerAction::Normal)
+                    && in_grid(mouse_logical)
+                {
+                    // Nothing is held: clicking one of your own leaders on the
+                    // board picks it up to move it (rulebook L45-49). The engine
+                    // lifts the leader from its old square when the placement is
+                    // made, so the same PlaceLeader action serves a placement and
+                    // a move; only the UI was missing the pick-up.
+                    let pos = logical_to_grid(mouse_logical);
+                    let leader = game.board.get_leader(pos);
+                    if leader != Leader::None && game.board.get_player(pos) == game.next_player() {
+                        ui.selected = Some(Err(leader));
+                    }
                 }
 
                 for (i, pos) in ui.get_hand(&game) {

@@ -1700,6 +1700,10 @@ impl TnEGame {
             return Err(Error::CannotPlaceLeaderOnCatastrophe);
         }
 
+        if self.board.get_monument(pos) {
+            return Err(Error::CannotPlaceLeaderOnMonument);
+        }
+
         // a leader cannot join two kingdoms
         if kingdom_count[pos.x as usize][pos.y as usize] > 1 {
             return Err(Error::CannotPlaceLeaderJoiningTwoKingdoms);
@@ -3526,6 +3530,7 @@ pub enum Error {
     LeaderAlreadyPlaced,
     MonumentNot2x2,
     CannotPlaceCatastropheOnMonument,
+    CannotPlaceLeaderOnMonument,
     CannotWithdrawLeader,
     OutOfBounds,
     /// Moving a leader would split its kingdom and rejoin the pieces (L49).
