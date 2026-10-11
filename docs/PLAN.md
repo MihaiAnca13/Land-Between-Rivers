@@ -251,7 +251,70 @@ The two rejected evaluators order positions *best* and play *worst*.
 
 
 
-## Phase E — Map generation & evaluation  (PRD 004)  ⏸ DEFERRED
+## Phase N — Neural agent  (docs/neural-agent.md)  ⬅ ACTIVE
+
+Added 2026-10-10 because every measurement above says the heuristic search is
+**evaluation-bound**: 15× the simulations buys +24% and then flattens, rollouts
+add nothing because there is nothing better to sample, and the leaf evaluation
+cannot be tuned because the objective is too noisy. Learning the value function
+is the only lever that addresses the actual constraint.
+
+- [x] N1 `features.rs` — 193-feature perspective-normalised state vector.
+- [x] N2 `nn.rs` — hand-rolled MLP, binary weight format, header checked on load.
+- [x] N3 `az.rs` — MCTS-maxⁿ, NN priors + values blended with the hand evaluator
+      by `alpha`, subtree retained between plies keyed on a full identity hash.
+- [x] N4 `replay.rs` + `gen.rs` — flat replay format, 32-core self-play, shards.
+- [x] N5 `train/train.py` — GPU trainer; policy cross-entropy over the recorded
+      legal moves, MSE on the graded utility vector, BCE on win, regression on
+      the mover's own final score.
+- [x] N6 `nnladder` — 4p strength gate with two weight files on the board at once.
+- [x] N7 First iteration trained and measured. **Result: the network is weaker
+      than the hand-written evaluator at 4 000 games, so the shipped agent uses
+      the evaluator.** Full evidence in [`neural-agent.md`](neural-agent.md).
+- [ ] N8 Scale self-play (≥40 000 games) and re-run the gate. This is the whole
+      remaining task; nothing else is expected to move the needle.
+
+### N7 measured outcome (2026-10-10)
+
+Two results, both with paired seats on identical boards, 240 games, seed 21:
+
+1. **The new search is the strongest agent in the repo.** `az` (hand-written
+   value) 400 sims beat the legacy `puct` 400 sims on mean score (4.62 vs 4.42),
+   top finishes (55.4% vs 44.6%) and mean rank (1.44 vs 1.55), in both seat
+   pairs.
+2. **Compute scales again.** `az` at 1600 sims beat `az` at 400 sims by +0.55
+   mean score and about half a rank. The legacy figure was +24% for 15×; the
+   difference is the retained subtree and a per-simulation horizon at a turn
+   boundary rather than 2.7 node expansions per simulation.
+3. **The network is not usable yet.** Six candidate uses were measured
+   (utility value, win-head value, α = 0.25, priors only, and the network at 4×
+   the simulations) and every one lost to the plain hand-written evaluator. The
+   network's value correlates 0.71–0.73 with the realised margin; the evaluator's
+   was ~0.9. A search is only as good as its leaf value. This is a data-volume
+   problem, not a defect: the pipeline is unbiased (the value target is the true
+   game outcome) and the loop is correct.
+
+Bugs the pipeline caught while being built, each now covered by a check:
+
+- `Net::forward` returned the policy logits by `mem::take`-ing them out of the
+  scratch buffer, which drained it: the *second* inference in any process wrote
+  into a zero-length vector and panicked. A hand test on a 6-game replay found
+  it before any real data existed.
+- The selection loop broke out of the descent as soon as it reached a node with
+  a cached value, so after the first descent the tree froze and every later
+  simulation re-evaluated a shallow node. It looked like a legitimate search and
+  played ~1.7 points worse than the legacy PUCT.
+- `c_puct_base` defaulted to 25 000. The exploration term is `cb·√P·N/(n+1)` and
+  `N` is *cumulative* visit count, so with the tree retained between plies the
+  term swamped `Q + c_puct·P·√N/(1+n)` and the search went breadth-first:
+  ~48 node expansions per simulation instead of ~1, and 242 µs/sim against 50 µs
+  for a shallower legacy search. At 0 it picks the same opening move as the
+  legacy agent, with 103 of 200 visits on it.
+- The replay writer never filled `GAME_INDEX`, so every record claimed to be from
+  game 0. The trainer's holdout then split *within* games and the first training
+  run silently fitted 513k records of nothing. The trainer now refuses to run.
+- The feature vector's padding branch for inactive seats was one element wider
+  than the live branch, so its length depended on which seat was to move.
 
 Do not start until M4/M5.
 - [ ] Rivers (thin/connected), not lakes; **keep** one 2×2 water square.

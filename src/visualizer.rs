@@ -1,13 +1,12 @@
 use macroquad::{miniquad::conf::Icon, prelude::*};
-use crate::puct::{Puct, PuctConfig};
-use crate::solver::TigrisAndEuphrates;
-use minimax::{Negamax, Strategy};
+use crate::az::{AzAgent, AzConfig};
+use crate::nn::Net;
+use std::time::Instant;
 
 use crate::game::{
     Action, Leader, MonumentType, Player, PlayerAction, Pos, TileType,
     TnEGame, H, W,
 };
-use crate::solver::Evaluator;
 use crate::pos;
 
 // the top left corner of the grid
@@ -278,21 +277,70 @@ impl Textures {
         } else if game.board.get_tile_type(pos) == TileType::Green {
             Some(self.t_green)
         } else {
+            // Every seat needs a piece. The table used to stop at Player2, so
+            // seats 3 and 4 drew *nothing* — a 4p game was unreadable. Seats 1
+            // and 3 share the bull, 2 and 4 the vase, and the seat number drawn
+            // on top is what actually distinguishes them.
             match (game.board.get_leader(pos), game.board.get_player(pos)) {
-                (Leader::Blue, Player::Player1) => Some(self.bull_blue),
-                (Leader::Blue, Player::Player2) => Some(self.vase_blue),
-                (Leader::Green, Player::Player1) => Some(self.bull_green),
-                (Leader::Green, Player::Player2) => Some(self.vase_green),
-                (Leader::Red, Player::Player1) => Some(self.bull_red),
-                (Leader::Red, Player::Player2) => Some(self.vase_red),
-                (Leader::Black, Player::Player1) => Some(self.bull_black),
-                (Leader::Black, Player::Player2) => Some(self.vase_black),
+                (Leader::Blue, Player::Player1)
+                | (Leader::Blue, Player::Player3) => Some(self.bull_blue),
+                (Leader::Blue, Player::Player2)
+                | (Leader::Blue, Player::Player4) => Some(self.vase_blue),
+                (Leader::Green, Player::Player1)
+                | (Leader::Green, Player::Player3) => Some(self.bull_green),
+                (Leader::Green, Player::Player2)
+                | (Leader::Green, Player::Player4) => Some(self.vase_green),
+                (Leader::Red, Player::Player1)
+                | (Leader::Red, Player::Player3) => Some(self.bull_red),
+                (Leader::Red, Player::Player2)
+                | (Leader::Red, Player::Player4) => Some(self.vase_red),
+                (Leader::Black, Player::Player1)
+                | (Leader::Black, Player::Player3) => Some(self.bull_black),
+                (Leader::Black, Player::Player2)
+                | (Leader::Black, Player::Player4) => Some(self.vase_black),
                 _ => None,
             }
         };
         if let Some(t) = texture {
             self.draw_texture_at_grid(t, pos);
         }
+        // A leader piece carries no other mark of who owns it, and two players'
+        // leaders in the same colour are otherwise the identical picture.
+        if game.board.get_leader(pos) != Leader::None {
+            self.draw_seat_badge(game.board.get_player(pos), pos);
+        }
+    }
+
+    /// The owning seat's number, in a disc on the leader piece.
+    fn draw_seat_badge(&self, player: Player, pos: Pos) {
+        let cell = grid_to_logical(pos);
+        self.draw_seat_badge_at(player, Vec2 {
+            x: cell.x + 6.,
+            y: cell.y + 5.5,
+        });
+    }
+
+    fn draw_seat_badge_at(&self, player: Player, centre_logical: Vec2) {
+        let n = match player {
+            Player::Player1 => "1",
+            Player::Player2 => "2",
+            Player::Player3 => "3",
+            Player::Player4 => "4",
+            Player::None => return,
+        };
+        let centre = logical_to_physical(centre_logical);
+        let r = logical_to_physical(vec2(12., 12.)).x * 0.30;
+        draw_circle(centre.x, centre.y, r, Color::new(0.05, 0.04, 0.03, 0.85));
+        draw_circle_lines(centre.x, centre.y, r, 1.5, WHITE);
+        let size = r * 1.5;
+        let d = measure_text(n, None, size as u16, 1.0);
+        draw_text(
+            n,
+            centre.x - d.width / 2.0,
+            centre.y + d.height / 2.0 - size * 0.06,
+            size,
+            WHITE,
+        );
     }
 }
 
@@ -336,10 +384,22 @@ impl GameUIState {
     }
 
     fn draw_hand(&self, game: &TnEGame) {
+        let owner = game.next_player();
         for (ty, pos) in self.get_hand(game) {
             match ty {
                 Result::Ok(t) => self.textures.draw_tile_logical(t, pos),
-                Result::Err(l) => self.textures.draw_leader_logical(l, pos),
+                Result::Err(l) => {
+                    self.textures.draw_leader_logical(l, pos);
+                    // Same disc as on the board, so a piece looks the same
+                    // wherever it is.
+                    self.textures.draw_seat_badge_at(
+                        owner,
+                        Vec2 {
+                            x: pos.x + 6.,
+                            y: pos.y + 5.5,
+                        },
+                    );
+                }
             }
         }
     }
@@ -443,27 +503,33 @@ async fn run_history(history: Vec<TnEGame>) {
     }
 }
 
-async fn run(mut game: TnEGame, self_play: bool, human_seat: Player, sims: u32) {
+async fn run(
+    mut game: TnEGame,
+    self_play: bool,
+    human_seat: Player,
+    cfg: AzConfig,
+    net: Option<Net>,
+) {
     let mut ui = GameUIState::new().await;
-    // One search agent per seat. The previous build hardwired
-    // `Negamax<Evaluator>` at depth 4 driving Player2 only, which is both the
-    // weakest search in the tree and 2p-only — T&E is a 3–4 player game
-    // (rulebook: "A game for 3 to 4 players").
+    // One agent per seat. Each keeps its own retained subtree, which survives
+    // between the two actions of a seat's own turn and is discarded when an
+    // opponent moves — exactly when it describes a position that no longer
+    // exists.
     let num_players = game.num_players;
-    let mut agents: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = (0..num_players)
-        .map(|i| {
-            Box::new(Puct::new(
-                PuctConfig {
-                    sims,
-                    max_depth: 6,
-                    max_children: 100,
-                    ..Default::default()
-                },
-                0x5EED ^ (i as u64 * 0x9E37_79B9),
-            )) as Box<dyn Strategy<TigrisAndEuphrates>>
-        })
+    let mut agents: Vec<AzAgent> = (0..num_players)
+        .map(|i| AzAgent::new(cfg, net.clone(), 0x5EED ^ (i as u64 * 0x9E37_79B9)))
         .collect();
-    
+    let label = if net_is_some(&agents) {
+        "network + hand-written evaluator"
+    } else {
+        "hand-written evaluator only (no weights loaded)"
+    };
+    println!("opponents: {label}, {} sims/move", cfg.sims);
+
+    // Undo: the states before each completed human turn, so a misclick can be
+    // taken back without restarting.
+    let mut undo: Vec<TnEGame> = Vec::new();
+    let mut pending: Option<Instant> = None;
     // Move counter for limiting self-play games
     let mut move_count = 0;
     const MAX_MOVES: usize = 20;
@@ -474,76 +540,88 @@ async fn run(mut game: TnEGame, self_play: bool, human_seat: Player, sims: u32) 
 
         ui.draw(&game);
 
-        if let PlayerAction::SelectLeader {
-            red,
-            blue,
-            green,
-            black,
-        } = game.next_action()
-        {
-            for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black].into_iter() {
-                let in_conflict = match leader {
-                    Leader::Red => red,
-                    Leader::Blue => blue,
-                    Leader::Green => green,
-                    Leader::Black => black,
-                    _ => unreachable!(),
-                };
-                if !in_conflict {
-                    continue;
+        // Input is dispatched on the game's own pending action, because at any
+        // moment exactly one sub-state is waiting and each wants a different
+        // kind of answer. That is why the number keys are overloaded: they mean
+        // "tiles committed" in a war, "which monument" when a 2x2 has formed,
+        // and nothing otherwise.
+        let human_turn = !self_play && game.next_player() == human_seat;
+
+        if human_turn {
+            match game.next_action() {
+                PlayerAction::SelectLeader {
+                    red,
+                    blue,
+                    green,
+                    black,
+                } => {
+                    // External conflict: pick which of your leaders fights.
+                    for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+                        let in_conflict = match leader {
+                            Leader::Red => red,
+                            Leader::Blue => blue,
+                            Leader::Green => green,
+                            Leader::Black => black,
+                            _ => unreachable!(),
+                        };
+                        if !in_conflict {
+                            continue;
+                        }
+                        if let Some(pos) = game.players.get(game.next_player()).get_leader(leader) {
+                            if is_mouse_button_pressed(MouseButton::Left)
+                                && in_tile(mouse_logical, grid_to_logical(pos))
+                            {
+                                process(&mut game, Action::WarSelectLeader(leader));
+                            }
+                        }
+                    }
                 }
 
-                if let Some(pos) = game.players.get(game.next_player()).get_leader(leader) {
-                    if is_mouse_button_pressed(MouseButton::Left)
-                        && in_tile(mouse_logical, grid_to_logical(pos))
-                    {
-                        process(&mut game, Action::WarSelectLeader(leader));
+                PlayerAction::AddSupport(colour) => {
+                    // A war: commit tiles of `colour` from hand. The count is a
+                    // number key; you cannot commit more than you hold, and 0 is
+                    // a legal choice.
+                    let have = game.players.get(game.next_player()).get_hand(colour);
+                    if let Some(n) = digit_pressed() {
+                        if n <= have {
+                            process(&mut game, Action::AddSupport(n));
+                        }
+                    }
+                }
+
+                PlayerAction::BuildMonument(_, avail) => {
+                    // A 2x2 of one colour has formed: build one of the available
+                    // monuments, or decline.
+                    if let Some(n) = digit_pressed() {
+                        if n >= 1 && (n as usize) <= avail.len() {
+                            process(&mut game, Action::BuildMonument(avail[n as usize - 1]));
+                        }
+                    }
+                    if is_key_pressed(KeyCode::N) {
+                        process(&mut game, Action::DeclineMonument);
+                    }
+                }
+
+                PlayerAction::TakeTreasure(ts) => {
+                    for t in ts {
+                        if logical_to_grid(mouse_logical) == t
+                            && is_mouse_button_pressed(MouseButton::Left)
+                        {
+                            process(&mut game, Action::TakeTreasure(t));
+                        }
+                    }
+                }
+
+                PlayerAction::Normal => {
+                    if is_key_pressed(KeyCode::P) {
+                        process(&mut game, Action::Pass);
                     }
                 }
             }
         }
 
-        // if we can take treasure
-        if let PlayerAction::TakeTreasure(ts) = game.next_action() {
-            for t in ts {
-                // if clicked on those tiles, take the treasure
-                if logical_to_grid(mouse_logical) == t && is_mouse_button_pressed(MouseButton::Left)
-                {
-                    process(&mut game, Action::TakeTreasure(t));
-                }
-            }
-        }
-
-        if is_key_pressed(KeyCode::P) {
-            process(&mut game, Action::Pass);
-        }
-
-        // if we can add support, check if we pressed a number key
-        let n = if is_key_pressed(KeyCode::Key0) {
-            Some(0)
-        } else if is_key_pressed(KeyCode::Key1) {
-            Some(1)
-        } else if is_key_pressed(KeyCode::Key2) {
-            Some(2)
-        } else if is_key_pressed(KeyCode::Key3) {
-            Some(3)
-        } else if is_key_pressed(KeyCode::Key4) {
-            Some(4)
-        } else if is_key_pressed(KeyCode::Key5) {
-            Some(5)
-        } else if is_key_pressed(KeyCode::Key6) {
-            Some(6)
-        } else {
-            None
-        };
-        if let Some(n) = n {
-            if let PlayerAction::AddSupport(_tile_type) = game.next_action() {
-                process(&mut game, Action::AddSupport(n));
-            }
-        }
-
         // if clicked on hand or grid
-        if is_mouse_button_pressed(MouseButton::Left) {
+        if human_turn && is_mouse_button_pressed(MouseButton::Left) {
             // if we are holding a tile
             if let Some(holding_type) = ui.selected {
                 if in_grid(mouse_logical) {
@@ -574,39 +652,41 @@ async fn run(mut game: TnEGame, self_play: bool, human_seat: Player, sims: u32) 
         }
 
         // if we are holding a tile
-        if let Some(holding_type) = ui.selected {
-            // if clicked in the grid
-            let pos = if in_grid(mouse_logical) {
-                // snap to grid
-                let x = (mouse_logical.x - LOGICAL_GRID_START_X) / 13.;
-                let grid_x = x.floor();
-                let x = grid_x * 13. + LOGICAL_GRID_START_X;
-                let y = (mouse_logical.y - LOGICAL_GRID_START_Y) / 13.;
-                let grid_y = y.floor();
-                let y = grid_y * 13. + LOGICAL_GRID_START_Y;
+        if human_turn {
+            if let Some(holding_type) = ui.selected {
+                // if clicked in the grid
+                let pos = if in_grid(mouse_logical) {
+                    // snap to grid
+                    let x = (mouse_logical.x - LOGICAL_GRID_START_X) / 13.;
+                    let grid_x = x.floor();
+                    let x = grid_x * 13. + LOGICAL_GRID_START_X;
+                    let y = (mouse_logical.y - LOGICAL_GRID_START_Y) / 13.;
+                    let grid_y = y.floor();
+                    let y = grid_y * 13. + LOGICAL_GRID_START_Y;
 
-                let action = match holding_type {
-                    Ok(tile_type) => Action::PlaceTile {
-                        pos: pos!(grid_y as u8, grid_x as u8),
-                        tile_type,
-                    },
-                    Err(leader) => Action::PlaceLeader {
-                        pos: pos!(grid_y as u8, grid_x as u8),
-                        leader,
-                    },
+                    let action = match holding_type {
+                        Ok(tile_type) => Action::PlaceTile {
+                            pos: pos!(grid_y as u8, grid_x as u8),
+                            tile_type,
+                        },
+                        Err(leader) => Action::PlaceLeader {
+                            pos: pos!(grid_y as u8, grid_x as u8),
+                            leader,
+                        },
+                    };
+                    match game.validate_action(action, game.next_state()) {
+                        Ok(_) => Some(vec2(x, y)),
+                        Err(_) => None,
+                    }
+                } else {
+                    Some(mouse_logical)
                 };
-                match game.validate_action(action, game.next_state()) {
-                    Ok(_) => Some(vec2(x, y)),
-                    Err(_) => None,
-                }
-            } else {
-                Some(mouse_logical)
-            };
 
-            if let Some(pos) = pos {
-                match holding_type {
-                    Ok(t) => ui.textures.draw_tile_logical(t, pos),
-                    Err(l) => ui.textures.draw_leader_logical(l, pos),
+                if let Some(pos) = pos {
+                    match holding_type {
+                        Ok(t) => ui.textures.draw_tile_logical(t, pos),
+                        Err(l) => ui.textures.draw_leader_logical(l, pos),
+                    }
                 }
             }
         }
@@ -619,63 +699,304 @@ async fn run(mut game: TnEGame, self_play: bool, human_seat: Player, sims: u32) 
         }
 
 // The human takes `human_seat`; every other seat is played by the agent.
-        let should_ai_play = if self_play {
-            true
-        } else {
-            game.next_player() != human_seat
-        };
+        let should_ai_play = self_play || game.next_player() != human_seat;
+
+        if !should_ai_play && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::U)) {
+            if let Some(prev) = undo.pop() {
+                game = prev;
+                ui.selected = None;
+                for a in agents.iter_mut() {
+                    a.reset_tree();
+                }
+            }
+        }
+
+        draw_conflict(&game, human_seat);
+        draw_status(&game, human_seat, pending.is_some());
 
         if should_ai_play {
             // In self-play mode, stop after MAX_MOVES
             if self_play && move_count >= MAX_MOVES {
-                println!("\n=== Stopped after {} moves ===", MAX_MOVES);
-                // Draw final frame and take screenshot before buffer swap
+                println!("\n=== Stopped after {} moves ===", move_count);
                 clear_background(LIGHTGRAY);
                 ui.draw(&game);
                 screenshot("after_10_moves.png");
                 next_frame().await;
-                // Wait a moment to ensure file is written
                 next_frame().await;
                 return;
             }
-            
+
             let seat = game.next_player().index().unwrap_or(0);
-            let m = agents[seat].choose_move(&game);
-            if m.is_none() {
-                // take a screenshot
-                screenshot("no_move.png");
-                return;
+            match pending {
+                // Show the "thinking" frame *before* the search, not after: the
+                // search is synchronous and blocks the render loop, and an
+                // indicator that appears once the freeze is over is worse than
+                // none. The 200 ms floor keeps it on screen when the search is
+                // quick enough that a single frame would be missed.
+                None => {
+                    pending = Some(Instant::now());
+                }
+                Some(t) if t.elapsed().as_millis() < 200 => {}
+                Some(_) => {
+                    pending = None;
+                    match agents[seat].search(&game).map(|r| r.action) {
+                        Some(m) => {
+                            if !self_play {
+                                undo.push(game.clone());
+                            }
+                            process(&mut game, m);
+                            move_count += 1;
+                        }
+                        None => {
+                            if game.state.is_empty() {
+                                break;
+                            }
+                            println!("no legal move found; stopping");
+                            screenshot("no_move.png");
+                            return;
+                        }
+                    }
+                }
             }
-
-            let m = m.unwrap();
-            process(&mut game, m);
-            move_count += 1;
-
-            fn calculate_score(game: &mut TnEGame, p: Player) -> (i16, u8) {
-                let player_state = game.players.get(p);
-                (player_state.get_eval(game), player_state.calculate_score())
-            }
-
-            let (e1, s1) = calculate_score(&mut game, Player::Player1);
-            let (e2, s2) = calculate_score(&mut game, Player::Player2);
-            let player_state = game.players.get_mut(Player::Player1);
-            print!("\t[Score: {} - {}]", s1, s2);
-            print!(
-                "[r({}) - black({}) - blue({}) - g({})]",
-                player_state.score_red,
-                player_state.score_black,
-                player_state.score_blue,
-                player_state.score_green
-            );
-            println!("[Eval: {} - {}]", e1, e2);
+        } else {
+            pending = None;
         }
 
         if game.state.is_empty() {
-            // game is over
+            let standings = game.standings();
+            println!("\n=== final standings ===");
+            for (p, s) in &standings {
+                println!("  {:?}: {}", p, s);
+            }
             screenshot("gameover.png");
             return;
         }
     }
+}
+
+fn net_is_some(agents: &[AzAgent]) -> bool {
+    agents.first().map(|a| a.net.is_some()).unwrap_or(false)
+}
+
+/// `0`-`9` on the number row, or the numpad equivalent, for one frame.
+fn digit_pressed() -> Option<u8> {
+    const KEYS: [(KeyCode, u8); 20] = [
+        (KeyCode::Key0, 0),
+        (KeyCode::Key1, 1),
+        (KeyCode::Key2, 2),
+        (KeyCode::Key3, 3),
+        (KeyCode::Key4, 4),
+        (KeyCode::Key5, 5),
+        (KeyCode::Key6, 6),
+        (KeyCode::Key7, 7),
+        (KeyCode::Key8, 8),
+        (KeyCode::Key9, 9),
+        (KeyCode::Kp0, 0),
+        (KeyCode::Kp1, 1),
+        (KeyCode::Kp2, 2),
+        (KeyCode::Kp3, 3),
+        (KeyCode::Kp4, 4),
+        (KeyCode::Kp5, 5),
+        (KeyCode::Kp6, 6),
+        (KeyCode::Kp7, 7),
+        (KeyCode::Kp8, 8),
+        (KeyCode::Kp9, 9),
+    ];
+    KEYS.iter()
+        .find(|(k, _)| is_key_pressed(*k))
+        .map(|(_, d)| *d)
+}
+
+/// The seat's short name, marking the human.
+fn seat_tag(p: Player, human: Player) -> String {
+    let n = match p {
+        Player::Player1 => "P1",
+        Player::Player2 => "P2",
+        Player::Player3 => "P3",
+        Player::Player4 => "P4",
+        Player::None => "??",
+    };
+    if p == human {
+        format!("YOU ({n})")
+    } else {
+        n.to_string()
+    }
+}
+
+/// A box above the status bar showing each live conflict.
+///
+/// Without this the game asks "commit 0-4 tiles" with no indication of who is
+/// attacking, what the current numbers are, or what a tie does — and the answer
+/// to "why did I lose that war" is invisible. The figures are recomputed from
+/// the board (`TnEGame::conflict_standings`), not read off the conflict record,
+/// so what is shown is what the resolution will use.
+fn draw_conflict(game: &TnEGame, human: Player) {
+    let lines = conflict_lines(game, human);
+    if lines.is_empty() {
+        return;
+    }
+    let sw = screen_width();
+    let sh = screen_height();
+    let top = sh - 76.0;
+    draw_rectangle(0.0, top, sw, 40.0, Color::new(0.10, 0.07, 0.05, 0.94));
+    draw_line(0.0, top, sw, top, 1.5, Color::new(0.85, 0.72, 0.35, 0.9));
+    for (i, (head, detail)) in lines.iter().enumerate() {
+        let y = top + 6.0 + i as f32 * 18.0;
+        draw_text(head, 16.0, y + 10.0, 16.0, Color::new(0.95, 0.82, 0.45, 1.0));
+        draw_text(detail, 210.0, y + 10.0, 16.0, WHITE);
+    }
+}
+
+/// The conflict panel's text, split from the drawing so it can be tested.
+fn conflict_lines(game: &TnEGame, human: Player) -> Vec<(String, String)> {
+    if game.next_action() == PlayerAction::Normal {
+        return Vec::new();
+    }
+    game.conflict_standings()
+        .iter()
+        .take(2)
+        .map(|c| {
+            let kind = if c.is_internal { "REVOLT" } else { "WAR" };
+            let head = format!("{kind} over {} ({})", colour_name(c.colour), colour_hint(c.colour));
+            let winner = c.leader();
+            let outcome = if c.attacker_total() == c.defender_total() {
+                "tie -> defender"
+            } else {
+                "wins"
+            };
+            let detail = format!(
+                "attacker {}: {} + {} = {}   |   defender {}: {} + {} = {}   -> {} {}",
+                seat_tag(c.attacker, human),
+                c.attacker_base,
+                c.attacker_support,
+                c.attacker_total(),
+                seat_tag(c.defender, human),
+                c.defender_base,
+                c.defender_support,
+                c.defender_total(),
+                seat_tag(winner, human),
+                outcome,
+            );
+            (head, detail)
+        })
+        .collect()
+}
+
+/// What the game is currently waiting for, in words.
+///
+/// The pending action is the only thing that says which input is wanted — a war
+/// is waiting for a number of tiles, a formed 2x2 for a monument choice, a
+/// treasure for a click — and without spelling it out the number keys look like
+/// they do nothing. This is the difference between a playable game and one that
+/// appears frozen.
+fn prompt(game: &TnEGame) -> Option<String> {
+    let me = game.next_player();
+    let hand = game.players.get(me);
+    Some(match game.next_action() {
+        PlayerAction::Normal => return None,
+        PlayerAction::SelectLeader { .. } => {
+            "WAR — click the flashing leader you want to fight with".to_string()
+        }
+        PlayerAction::AddSupport(colour) => {
+            let have = hand.get_hand(colour);
+            format!(
+                "WAR — commit {} ({}) tiles: press 0-{have}   (you hold {have})",
+                colour_name(colour),
+                colour_hint(colour),
+            )
+        }
+        PlayerAction::TakeTreasure(_) => "click a highlighted treasure to take it".to_string(),
+        PlayerAction::BuildMonument(_, avail) => {
+            let opts: Vec<String> = avail
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("{}={}", i + 1, monument_name(*m)))
+                .collect();
+            format!("2x2 formed — build [{}]  or press N to decline", opts.join("  "))
+        }
+    })
+}
+
+fn colour_name(c: TileType) -> &'static str {
+    match c {
+        TileType::Red => "red",
+        TileType::Blue => "blue",
+        TileType::Green => "green",
+        TileType::Black => "black",
+        TileType::Empty => "?",
+    }
+}
+
+fn colour_hint(c: TileType) -> &'static str {
+    match c {
+        TileType::Red => "temple",
+        TileType::Blue => "farm",
+        TileType::Green => "market",
+        TileType::Black => "settlement",
+        TileType::Empty => "?",
+    }
+}
+
+fn monument_name(m: MonumentType) -> &'static str {
+    match m {
+        MonumentType::RedGreen => "R+G",
+        MonumentType::RedBlue => "R+B",
+        MonumentType::GreenBlue => "G+B",
+        MonumentType::BlackRed => "K+R",
+        MonumentType::BlackGreen => "K+G",
+        MonumentType::BlackBlue => "K+B",
+    }
+}
+
+/// Bottom status bar: whose turn it is, every seat's live score, and whether an
+/// opponent is thinking.
+fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool) {
+    let sw = screen_width();
+    let sh = screen_height();
+    draw_rectangle(0.0, sh - 34.0, sw, 34.0, Color::new(0.08, 0.07, 0.06, 0.93));
+    let to_move = game.next_player();
+    let mut x = 14.0;
+    let seats = [
+        (Player::Player1, DARKBLUE),
+        (Player::Player2, GREEN),
+        (Player::Player3, RED),
+        (Player::Player4, YELLOW),
+    ];
+    for (p, c) in seats.iter() {
+        if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
+            continue;
+        }
+        let ps = game.players.get(*p);
+        let active = *p == to_move;
+        let label = format!(
+            "{}{} {}",
+            if active { "> " } else { "  " },
+            if *p == human_seat { "YOU" } else { "AI " },
+            ps.calculate_score()
+        );
+        draw_rectangle(x - 6.0, sh - 28.0, 8.0, 8.0, *c);
+        draw_text(&label, x + 6.0, sh - 26.0, 17.0, if active { YELLOW } else { WHITE });
+        x += 96.0;
+    }
+    let status = if thinking {
+        "opponent thinking...".to_string()
+    } else if game.state.is_empty() {
+        "game over".to_string()
+    } else if game.next_player() == human_seat {
+        match prompt(game) {
+            Some(p) => p,
+            None => "your turn — click a piece on the right, then a square".to_string(),
+        }
+    } else {
+        "U undo   P pass   S screenshot".to_string()
+    };
+    let colour = if thinking || game.next_player() != human_seat {
+        LIGHTGRAY
+    } else {
+        YELLOW
+    };
+    let w = measure_text(&status, None, 15, 1.0).width;
+    draw_text(&status, (sw - w - 12.0).max(400.0), sh - 26.0, 15.0, colour);
 }
 
 fn screenshot(filename: &str) {
@@ -710,19 +1031,52 @@ pub fn history_viewer(games: Vec<TnEGame>) {
 }
 
 pub fn play(game: TnEGame) {
-    play_with_options(game, false, Player::Player1, 800)
+    play_with_options(game, false, Player::Player1, default_cfg(800, 0.0), None)
 }
 
 pub fn play_self_play(game: TnEGame) {
-    play_with_options(game, true, Player::None, 800)
+    play_with_options(game, true, Player::None, default_cfg(400, 0.0), None)
+}
+
+/// Play config for a human-facing game.
+///
+/// No exploration noise and no move sampling: this is a game, not a training
+/// run, and the agent should play its best move every time.
+///
+/// `alpha` is the blend onto the network. **0 is the shipped default because it
+/// is the strongest agent measured so far** — the current checkpoint is trained
+/// on 4 000 self-play games and its value estimates are worse than the
+/// hand-written evaluator's, so mixing it in costs strength. See
+/// `docs/neural-agent.md` for the numbers and for what to change once more
+/// self-play data exists.
+pub fn default_cfg(sims: u32, alpha: f32) -> AzConfig {
+    AzConfig {
+        sims,
+        dirichlet_alpha: 0.0,
+        dirichlet_eps: 0.0,
+        temperature: 0.0,
+        max_depth: 12,
+        max_children: 100,
+        descend_to_horizon: true,
+        alpha_policy: alpha,
+        alpha_value: alpha,
+        value_source: crate::az::ValueSource::Utility,
+        ..AzConfig::default()
+    }
 }
 
 /// Human plays `human_seat`; the agent plays every other seat.
-pub fn play_against(game: TnEGame, human_seat: Player, sims: u32) {
-    play_with_options(game, false, human_seat, sims)
+pub fn play_against(game: TnEGame, human_seat: Player, cfg: AzConfig, net: Option<Net>) {
+    play_with_options(game, false, human_seat, cfg, net)
 }
 
-fn play_with_options(game: TnEGame, self_play: bool, human_seat: Player, sims: u32) {
+fn play_with_options(
+    game: TnEGame,
+    self_play: bool,
+    human_seat: Player,
+    cfg: AzConfig,
+    net: Option<Net>,
+) {
     let small = Image::from_file_with_format(include_bytes!("../assets/icon_small.png"), None)
         .bytes
         .leak()
@@ -750,7 +1104,7 @@ fn play_with_options(game: TnEGame, self_play: bool, human_seat: Player, sims: u
             icon: Some(icon),
             ..Default::default()
         },
-        run(game, self_play, human_seat, sims),
+        run(game, self_play, human_seat, cfg, net),
     );
 }
 
@@ -760,5 +1114,86 @@ fn process(game: &mut TnEGame, action: Action) {
         println!("{:?}: {:?}", game.last_action_player, &action);
     } else {
         dbg!(ret.unwrap_err());
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// The prompt is the only thing that tells the player which input is wanted.
+    /// A war asks for a *number of tiles* and a formed 2x2 asks for a monument
+    /// choice, both on the same keys; if the text does not appear the game looks
+    /// broken. These assert the strings name the colour, the count and the
+    /// options, driven through real positions rather than hand-made state.
+    #[test]
+    fn prompts_describe_every_decision_phase() {
+        let mut seen_support = false;
+        let mut seen_monument = false;
+
+        for seed in [20261u64, 7] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig {
+                    sims: 40,
+                    ..Default::default()
+                },
+                seed,
+            );
+            for _ in 0..3000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                // Normal play needs no prompt: the board itself says what to do.
+                let p = match game.next_action() {
+                    PlayerAction::Normal => {
+                        assert!(prompt(&game).is_none(), "Normal must not prompt");
+                        let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                            break;
+                        };
+                        if game.process(pick).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => prompt(&game)
+                        .unwrap_or_else(|| panic!("{:?} produced no prompt", game.next_action())),
+                };
+                match game.next_action() {
+                    PlayerAction::AddSupport(colour) => {
+                        seen_support = true;
+                        let have = game.players.get(game.next_player()).get_hand(colour);
+                        assert!(p.contains("WAR"), "support prompt lacks WAR: {p:?}");
+                        assert!(
+                            p.contains(colour_name(colour)),
+                            "support prompt lacks the colour: {p:?}"
+                        );
+                        assert!(
+                            p.contains(&format!("{have}")),
+                            "support prompt lacks the count: {p:?}"
+                        );
+                    }
+                    PlayerAction::BuildMonument(_, avail) => {
+                        seen_monument = true;
+                        assert!(p.contains("N"), "monument prompt lacks the decline key: {p:?}");
+                        for m in avail.iter() {
+                            assert!(
+                                p.contains(monument_name(*m)),
+                                "monument prompt omits {m:?}: {p:?}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(seen_support && seen_monument, "phases not reached");
     }
 }

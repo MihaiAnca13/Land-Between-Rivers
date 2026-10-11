@@ -38,10 +38,17 @@ cargo run --release -- selfplay --players 3 --games 10 --random-maps
 # Strength ladder: PUCT vs a Negamax opponent (seat-rotated, Elo)
 cargo run --release -- head-to-head --games 28 --sims 400 --depth 1 --opponent negamax
 
-# Procedural-map evaluation pipeline (rank maps by balance/quality)
-cargo run --release -- eval-maps \
-  --maps 20 --games 100 --players 4 --seed 42 \
-  --stage screening --sims 200 --out maps.json
+# 4p ladder, current agent vs an incumbent, paired seats
+cargo run --release -- nnladder --games 300 --seed 21 \
+  --seats "az:1600:0:8:100,heur:400:0:8:100,az:1600:0:8:100,heur:400:0:8:100"
+
+# Neural agent: self-play data -> train -> ladder (docs/neural-agent.md)
+./train/iterate.sh 0 3000 300 8
+cargo run --release -- gen --games 3000 --sims 300 --depth 8 --alpha 0 --out runs/it0.bin
+/tmp/opencode/tnevenv/bin/python train/train.py --replay runs/it0.bin --out runs/w0.bin
+
+# Play against it (4p, you are seat 1, ~4000 sims/move)
+cargo run --release --features game -- play --players 4 --seat 1 --sims 4000
 
 # Desktop game (macroquad window)
 cargo run --release --features game -- play
@@ -59,15 +66,22 @@ and a regret-weighted agent to guard against shared AI weaknesses.
 - `src/game.rs` — rules engine, bitboards, seeded RNG, N-player turn/conflict logic.
 - `src/solver.rs` — legacy 2-player `minimax::Game` impl, move generation, evaluator.
 - `src/eval.rs` — factorized action view, domain evaluator (utility vector), priors.
-- `src/puct.rs` — multiplayer PUCT (priors, completed-round rollouts, max-n backup).
+- `src/puct.rs` — legacy multiplayer PUCT (kept as the strength yardstick).
+- `src/az.rs` — MCTS-maxⁿ: the shipped agent. NN priors/values blended with the
+  hand evaluator, subtree retained between plies, maxⁿ backup.
+- `src/features.rs` + `src/nn.rs` — 193-feature state encoding and the MLP.
+- `src/gen.rs` + `src/replay.rs` — 32-core self-play and the replay format.
+- `train/` — PyTorch trainer and the iteration driver.
 - `src/maps.rs` — `MapSpec`, procedural generation + playability constraints.
 - `src/arena.rs` — self-play harness, metrics, ranking, progressive evaluation.
 - `minimax-local/` — vendored search library (negamax, MCTS, interfaces).
+
+Current best agent and the evidence for it: [`docs/neural-agent.md`](docs/neural-agent.md).
 
 ## Notes
 
 - The engine is deterministic given `(map, num_players, seed)`.
 - `MapSpec::default_map()` reproduces the rulebook board exactly, so `perft`
   and legacy behaviour are unchanged.
-- The legacy 2-player `Negamax` path is preserved; `Puct` is the multiplayer
-  agent used by the evaluation pipeline.
+- Two searches are kept: `puct` (the original yardstick) and `az` (the shipped
+  agent). `nnladder` puts them on the same boards so the comparison is exact.

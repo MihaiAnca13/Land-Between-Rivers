@@ -40,6 +40,19 @@ existing measurement was 2p.
 
 ## 3. Current status (measured post-campaign, seed 7 and 999, 500 games each)
 
+> **Superseded by the `az` search (2026-10-10).** The numbers below are the
+> legacy `puct` agent and are kept for the record. The shipped agent is now
+> `az` — MCTS-maxⁿ with a retained subtree and a turn-aware horizon — which
+> beats `puct` head-to-head in paired seats on the same boards. The single
+> biggest change is that **compute now scales**: 1600 simulations beat 400 by
+> **+0.55 mean score and about half a rank position**, against +24% for 15× in
+> the table below. See [`neural-agent.md`](neural-agent.md) §Results.
+>
+> The learned value network is implemented, trained and measured, and is
+> **not yet stronger** than the hand-written evaluator at 4 000 games of
+> self-play; the shipped agent therefore uses the evaluator and the network is
+> opt-in. That document has the full evidence and the recipe to scale it.
+
 | agent (4p) | seed 7: score / win% / rank | seed 999: score / win% / rank |
 |---|---|---|
 | PUCT 100 sims | 5.44 / 24.4% / 1.24 | 5.55 / 26.2% / 1.17 |

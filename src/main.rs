@@ -25,10 +25,15 @@ pub mod game;
 mod history;
 mod solver;
 // AI / map-evaluation modules (shared with the library target).
-mod arena;
-mod eval;
-mod maps;
-mod puct;
+pub mod arena;
+pub mod az;
+pub mod eval;
+pub mod features;
+pub mod gen;
+pub mod maps;
+pub mod nn;
+pub mod puct;
+pub mod replay;
 #[cfg(feature = "game")]
 mod visualizer;
 
@@ -41,14 +46,27 @@ fn main() {
         "play" => {
             let players = arg_u64(&args, "--players", 4).clamp(2, 4) as u8;
             let seat = arg_u64(&args, "--seat", 1) as u8;
-            let sims = arg_u64(&args, "--sims", 800) as u32;
-            let seed = arg_u64(&args, "--seed", 7);
+            let sims = arg_u64(&args, "--sims", 4000) as u32;
+            // A fixed default seed here made every launch the identical game —
+            // same opening hands, same draws, every time. Determinism is still
+            // available by passing --seed, which is what you want for a bug
+            // report and never what you want for "deal me a new game".
+            let seed = arg_u64_opt(&args, "--seed").unwrap_or_else(fresh_seed);
+            let net_path = arg_str(&args, "--net", "");
+            let alpha = arg_f32(&args, "--alpha", if net_path.is_empty() { 0.0 } else { 1.0 });
+            let net = load_net_or_die(&net_path).map(|n| (*n).clone());
+            let cfg = visualizer::default_cfg(sims, alpha);
             let game = maps::MapSpec::default_map().start_game(players, seed);
+            // Print the seat's *name*, not the index: `--seat 1` is Player2, and
+            // a banner reading "you are seat 1" while the board says Player2 is
+            // how you end up in a war unsure which side you are on.
+            let me = Player::from_index(seat as usize);
             println!(
-                "play: {players}p, you are seat {}, {} sims/agent, seed {seed}",
-                seat, sims
+                "play: {players}p, you are {me:?} (--seat {seat} is a 0-based index), \
+                 {sims} sims/agent, seed {seed}, alpha={alpha}, net={}",
+                if net.is_some() { net_path.as_str() } else { "(none)" }
             );
-            visualizer::play_against(game, Player::from_index(seat as usize), sims);
+            visualizer::play_against(game, me, cfg, net);
         }
         "selfplay" => {
             // Visual self-play when launched from the game build with no flags;
@@ -56,7 +74,12 @@ fn main() {
             #[cfg(feature = "game")]
             {
                 if !args.iter().any(|a| a.starts_with("--")) {
-                    visualizer::play_self_play(TnEGame::new());
+                    // 4-player, not `TnEGame::new()`: the rulebook is "a game
+                    // for 3 to 4 players", and the 2-player default also hid the
+                    // seats whose leader pieces used to be missing entirely.
+                    visualizer::play_self_play(
+                        maps::MapSpec::default_map().start_game(4, fresh_seed()),
+                    );
                     return;
                 }
             }
@@ -70,6 +93,9 @@ fn main() {
         "eval-fit" => cmd_eval_fit(&args),
         "arena4" => cmd_arena4(&args),
         "tune" => cmd_tune(&args),
+        "gen" => cmd_gen(&args),
+        "nnladder" => cmd_nnladder(&args),
+        "nnbench" => cmd_nnbench(&args),
         #[cfg(feature = "game")]
         "view" => {
             let path = args.get(2).cloned().expect("no path");
@@ -95,6 +121,27 @@ fn main() {
 // ---------------------------------------------------------------------------
 // Argument helpers
 // ---------------------------------------------------------------------------
+
+/// A seed that differs between launches, for the interactive commands.
+///
+/// Not a cryptographic source and not meant to be: the only requirement is that
+/// two launches do not deal the same game.
+fn fresh_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (std::process::id() as u64).rotate_left(32)
+}
+
+fn arg_u64_opt(args: &[String], key: &str) -> Option<u64> {
+    args.iter()
+        .position(|a| a == key)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+}
 
 fn arg_u64(args: &[String], key: &str, default: u64) -> u64 {
     args.iter()
@@ -385,6 +432,14 @@ fn cmd_arena4(args: &[String]) {
                 c.sims, c.max_depth, c.max_children
             ),
             arena::Agent4p::Random => "random".into(),
+            arena::Agent4p::Az { cfg, net } => format!(
+                "az(sims={},depth={},child={},alpha={:.2},{})",
+                cfg.sims,
+                cfg.max_depth,
+                cfg.max_children,
+                cfg.alpha_value,
+                if net.is_some() { "net" } else { "heur" }
+            ),
         };
         println!("  seat {i}: {d}");
     }
@@ -429,10 +484,11 @@ fn cmd_tune(args: &[String]) {
             ..base_cfg
         });
         let base = arena::Agent4p::Puct(base_cfg);
+        let seats = [cand.clone(), base.clone(), cand, base];
         let s = arena::arena_4p(
             &maps::MapSpec::default_map(),
             games,
-            &[cand, base, cand, base],
+            &seats,
             seed,
             max_moves,
         );
@@ -494,6 +550,388 @@ fn cmd_tune(args: &[String]) {
     if !out.is_empty() {
         let _ = std::fs::write(&out, eval::leaf_weights_literal(&best));
         println!("wrote {out}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Neural-agent pipeline: self-play data, strength ladder, search benchmark
+// ---------------------------------------------------------------------------
+
+fn load_net_or_die(path: &str) -> Option<az::SharedNet> {
+    if path.is_empty() {
+        return None;
+    }
+    match az::load_net(path) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `gen` — play self-play games and write a replay file for the trainer.
+fn cmd_gen(args: &[String]) {
+    let games = arg_u64(args, "--games", 256) as u32;
+    let players = arg_u64(args, "--players", 4).clamp(2, 4) as u8;
+    let sims = arg_u64(args, "--sims", 200) as u32;
+    let seed = arg_u64(args, "--seed", 1);
+    let alpha = arg_f32(args, "--alpha", 1.0);
+    let depth = arg_u64(args, "--depth", 12) as u32;
+    let children = arg_u64(args, "--children", 48) as usize;
+    let out = arg_str(args, "--out", "replay.bin");
+    let threads = arg_u64(args, "--threads", 0) as usize;
+    let net = load_net_or_die(&arg_str(args, "--net", ""));
+    let learner_seats = arg_u64(args, "--learner-seats", 2) as u8;
+
+    // The learner is the checkpoint being trained; its plies are the only ones
+    // recorded. Opponents only shape the games.
+    let learner = gen::AgentSpec::with_net("learner", net.clone(), alpha);
+
+    // `--pool` is a comma list of opponents: `self` (the learner's own net),
+    // `heur` (the hand-written evaluator agent), or a path to a past checkpoint.
+    // Any entry may carry `=alpha`. Repeating an entry up-weights it.
+    let pool_arg = arg_str(args, "--pool", "self,heur");
+    let mut opponents: Vec<gen::AgentSpec> = Vec::new();
+    for tok in pool_arg.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let (name, a) = match tok.split_once('=') {
+            Some((n, v)) => (n.trim(), v.trim().parse::<f32>().ok()),
+            None => (tok, None),
+        };
+        let spec = match name {
+            "self" => gen::AgentSpec::with_net("self", net.clone(), a.unwrap_or(alpha)),
+            "heur" => {
+                let mut h = gen::AgentSpec::heur();
+                h.alpha = a.unwrap_or(0.0);
+                h
+            }
+            path => {
+                let Some(n) = load_net_or_die(path) else {
+                    eprintln!("pool entry {path} did not load; skipping");
+                    continue;
+                };
+                gen::AgentSpec::with_net(path, Some(n), a.unwrap_or(1.0))
+            }
+        };
+        opponents.push(spec);
+    }
+    if opponents.is_empty() {
+        opponents.push(gen::AgentSpec::heur());
+    }
+
+    let cfg = gen::GenConfig {
+        games,
+        players,
+        az: az::AzConfig {
+            sims,
+            max_depth: depth,
+            max_children: children,
+            dirichlet_alpha: arg_f32(args, "--dirichlet-alpha", 0.3),
+            dirichlet_eps: arg_f32(args, "--dirichlet-eps", 0.25),
+            ..az::AzConfig::default()
+        },
+        seed,
+        explore_plies: arg_u64(args, "--explore-plies", 24) as u32,
+        max_moves: arg_u64(args, "--max-moves", 900) as u32,
+        learner,
+        opponents,
+        learner_seats,
+    };
+    let workers = if threads > 0 { threads } else { arena::worker_threads(games) };
+    let pool_desc: Vec<String> = cfg
+        .opponents
+        .iter()
+        .map(|o| format!("{}@{:.2}", o.label, o.alpha))
+        .collect();
+    println!(
+        "gen: {} games, {}p, sims={}, depth={}, children={}, learner_alpha={:.2} x{} seats, \
+         pool=[{}], workers={} -> {out}",
+        games, players, sims, depth, children, alpha, learner_seats,
+        pool_desc.join(" "), workers
+    );
+    let t = std::time::Instant::now();
+    let (path, st) = gen::generate(&cfg, workers, &out).expect("gen");
+    println!(
+        "wrote {path}\n  games={} records={} ({:.1} MB) avg_moves={:.1} mean_score={:?} \
+         learner_search_value={:.3}\n  in {:.1}s ({:.2}s/game)",
+        st.games,
+        st.records,
+        st.bytes as f64 / 1e6,
+        st.moves,
+        &st.scores,
+        st.search_value,
+        t.elapsed().as_secs_f64(),
+        t.elapsed().as_secs_f64() / st.games.max(1) as f64
+    );
+}
+
+/// `nnladder` — 4p strength ladder over network and heuristic agents.
+///
+/// This is the only measurement that decides whether training helped. Every
+/// other signal (loss curves, self-play scores) is invariant under a change
+/// that made the agent worse.
+fn cmd_nnladder(args: &[String]) {
+    let games = arg_u64(args, "--games", 200) as u32;
+    let seed = arg_u64(args, "--seed", 7);
+    let max_moves = arg_u64(args, "--max-moves", 900) as u32;
+    let net = load_net_or_die(&arg_str(args, "--net", ""));
+    // A second weight file, so one command can answer "did training help?" with
+    // both checkpoints on the board at once instead of two runs whose seat
+    // assignments differ.
+    let net_b = load_net_or_die(&arg_str(args, "--net-b", ""));
+    let sims = arg_u64(args, "--sims", 200) as u32;
+    let alpha = arg_f32(args, "--alpha", 1.0);
+    let depth = arg_u64(args, "--depth", 12) as u32;
+    let children = arg_u64(args, "--children", 48) as usize;
+    let descend = !args.iter().any(|a| a == "--no-descend");
+    let seats_arg = arg_str(args, "--seats", "heur:400,az:400,az:400,az:400");
+    println!("seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>");
+    let azcfg = |sims: u32,
+                 alpha: f32,
+                 depth: u32,
+                 children: usize,
+                 descend: bool| -> az::AzConfig {
+        az::AzConfig {
+            sims,
+            alpha_policy: alpha,
+            alpha_value: alpha,
+            max_depth: depth,
+            max_children: children,
+            dirichlet_alpha: 0.0,
+            dirichlet_eps: 0.0,
+            descend_to_horizon: descend,
+            ..az::AzConfig::default()
+        }
+    };
+    let agents: Vec<arena::Agent4p> = seats_arg
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let s = s.trim();
+            let n = |i: usize, d: u32| {
+                s.split(':')
+                    .nth(i)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(d)
+            };
+            if s == "random" {
+                arena::Agent4p::Random
+            } else if s.starts_with("az") || s.starts_with("heur") {
+                // `az` uses the primary network, `azb` the one given by --net-b.
+                let kind2 = if s.starts_with("azb") {
+                    Some(&net_b)
+                } else if s.starts_with("az") {
+                    Some(&net)
+                } else {
+                    None
+                };
+                let a = s
+                    .split(':')
+                    .nth(2)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(alpha);
+                // Optional fields, so one command can put a candidate and an
+                // incumbent on the board in the *same* games instead of two runs
+                // with different seat assignments:
+                //   az:<sims>:<ap>:<depth>:<children>:<descend>:<av>:<source>:<gain>
+                // `source` is 0 = utility, 1 = win.
+                let f = |i: usize| s.split(':').nth(i).map(|v| v.trim().to_string());
+                let desc = f(5)
+                    .map(|v| v != "0" && v != "no")
+                    .unwrap_or(descend);
+                let av = f(6).and_then(|v| v.parse::<f32>().ok()).unwrap_or(a);
+                let src = match f(7).as_deref() {
+                    Some("1") | Some("win") => az::ValueSource::Win,
+                    _ => az::ValueSource::Utility,
+                };
+                let gain = f(8).and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+                let mut cfg = azcfg(
+                    n(1, sims),
+                    if kind2.is_some() { a } else { 0.0 },
+                    n(3, depth),
+                    n(4, children as u32) as usize,
+                    desc,
+                );
+                if kind2.is_some() {
+                    cfg.alpha_value = av;
+                }
+                cfg.value_source = src;
+                cfg.value_gain = gain;
+                arena::Agent4p::Az {
+                    cfg,
+                    net: kind2.and_then(|o| o.clone()),
+                }
+            } else if let Some(rest) = s.strip_prefix("puct") {
+                let parts: Vec<&str> = rest.trim_start_matches(':').split(':').collect();
+                let n = |i: usize, d: u32| {
+                    parts.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(d)
+                };
+                arena::Agent4p::Puct(puct::PuctConfig {
+                    sims: n(0, sims),
+                    max_depth: n(1, 6),
+                    max_children: n(2, 100) as usize,
+                    ..puct::PuctConfig::default()
+                })
+            } else {
+                panic!("unknown seat spec: {s}");
+            }
+        })
+        .collect();
+    println!("nnladder: games={} seed={} net={}", games, seed, if net.is_some() { "yes" } else { "no" });
+    let t = std::time::Instant::now();
+    let res = arena::arena_4p(
+        &maps::MapSpec::default_map(),
+        games,
+        &agents,
+        seed,
+        max_moves,
+    );
+    print!("{}", arena::arena_4p_summary(&res));
+    println!("({:.1}s)", t.elapsed().as_secs_f64());
+}
+
+/// `nnbench` — where the search's time goes, and whether the network is the
+/// bottleneck. Run before tuning sim budgets, never after.
+fn cmd_nnbench(args: &[String]) {
+    let sims = arg_u64(args, "--sims", 400) as u32;
+    let depth = arg_u64(args, "--depth", 12) as u32;
+    let children = arg_u64(args, "--children", 48) as usize;
+    let alpha = arg_f32(args, "--alpha", 1.0);
+    let net = load_net_or_die(&arg_str(args, "--net", ""));
+    let players = arg_u64(args, "--players", 4).clamp(2, 4) as u8;
+    let n_nets = arg_u64(args, "--nets", 2000);
+
+    let mut cfg = az::AzConfig {
+        sims,
+        alpha_policy: alpha,
+        alpha_value: alpha,
+        max_depth: depth,
+        max_children: children,
+        ..az::AzConfig::default()
+    };
+    cfg.dirichlet_alpha = 0.0;
+    cfg.dirichlet_eps = 0.0;
+    let mut agent = az::AzAgent::new(cfg, net.as_ref().map(|n| (**n).clone()), 7);
+
+    // Single network evaluations.
+    if let Some(n) = agent.net.as_ref() {
+        let g = maps::MapSpec::default_map().start_game(players, 5);
+        let mut f = [0f32; features::NFEAT];
+        features::extract(&g, &mut f);
+        let mut s = nn::Scratch::default();
+        let t = std::time::Instant::now();
+        let mut acc = 0f32;
+        for _ in 0..n_nets {
+            let o = n.forward(&f, &mut s);
+            acc += o.utility[0];
+        }
+        std::hint::black_box(acc);
+        println!(
+            "net forward: {:.1} us  (n={n_nets})",
+            t.elapsed().as_secs_f64() * 1e6 / n_nets as f64
+        );
+    } else {
+        println!("net forward: no --net given, skipping");
+    }
+
+    // Feature extraction.
+    {
+        let g = maps::MapSpec::default_map().start_game(players, 5);
+        let mut f = [0f32; features::NFEAT];
+        let t = std::time::Instant::now();
+        for _ in 0..2000 {
+            features::extract(&g, &mut f);
+        }
+        std::hint::black_box(f[0]);
+        println!(
+            "features::extract: {:.1} us",
+            t.elapsed().as_secs_f64() * 1e6 / 2000.0
+        );
+    }
+
+    // Whole-move search, a few moves into a real game so the tree is not empty.
+    {
+        let mut game = maps::MapSpec::default_map().start_game(players, 5);
+        let mut moves = 0;
+        let t = std::time::Instant::now();
+        let n_moves = 12;
+        while moves < n_moves && !game.state.is_empty() {
+            if args.iter().any(|a| a == "--trace") {
+                println!("  ply {moves}: identity={:016x}", game.identity_hash());
+            }
+            if let Some(r) = agent.search(&game) {
+                if game.process(r.action).is_err() {
+                    break;
+                }
+                moves += 1;
+            } else {
+                break;
+            }
+        }
+        let d = t.elapsed();
+        println!(
+            "search: {:.1} ms/move, {:.1} us/sim at sims={sims} (alpha={alpha}, depth={depth}, children={children})",
+            d.as_secs_f64() * 1e3 / n_moves as f64,
+            d.as_secs_f64() * 1e6 / (n_moves as f64 * sims as f64)
+        );
+        println!(
+            "reuse: {}/{} searches kept a subtree",
+            agent.reuse_hits, agent.searches
+        );
+        if args.iter().any(|a| a == "--trace") {
+            let g = maps::MapSpec::default_map().start_game(players, 5);
+            let actions = puct::legal_actions(&g);
+            println!("opening position: {} legal actions", actions.len());
+            // Network output straight from Rust, so a Python/Rust tensor-order
+            // mismatch cannot hide behind the search.
+            if let Some(n) = agent.net.as_ref() {
+                let mut f = [0f32; features::NFEAT];
+                features::extract(&g, &mut f);
+                let mut s = nn::Scratch::default();
+                let o = n.forward(&f, &mut s);
+                println!("  net utility {:?}", o.utility.map(|v| (v * 1000.0).round() / 1000.0));
+                println!("  net win     {:?}", o.win.map(|v| (v * 1000.0).round() / 1000.0));
+                println!("  net own_score {:.3}", o.own_score);
+                let mut scored: Vec<(f32, &game::Action)> = actions
+                    .iter()
+                    .map(|a| (features::slot_logit(o.policy, &features::slot_of(a)), a))
+                    .collect();
+                scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+                println!("  top 6 by network policy logit:");
+                for (l, a) in scored.iter().take(6) {
+                    println!("      {:>7.3}  {:?}", l, a);
+                }
+                println!("  worst by network policy logit:");
+                for (l, a) in scored.iter().rev().take(3) {
+                    println!("      {:>7.3}  {:?}", l, a);
+                }
+            }
+            let w = eval::prior_weights(&g, &actions);
+            let mut hs: Vec<(f32, &game::Action)> = actions.iter().zip(w.iter()).map(|(a, v)| (*v, a)).collect();
+            hs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+            println!("  top 6 by hand-written prior:");
+            for (v, a) in hs.iter().take(6) {
+                println!("      {:>7.3}  {:?}", v, a);
+            }
+            let mut a2 = az::AzAgent::new(
+                az::AzConfig { sims: 200, ..cfg },
+                net.as_ref().map(|n| (**n).clone()),
+                3,
+            );
+            if let Some(r) = a2.search(&g) {
+                let mut ord: Vec<usize> = (0..r.root_actions.len()).collect();
+                ord.sort_by(|&i, &j| r.visits[j].cmp(&r.visits[i]));
+                println!("  search root, top 5 by visits:");
+                for &i in ord.iter().take(5) {
+                    println!("      {:>4} visits  {:?}", r.visits[i], r.root_actions[i]);
+                }
+            }
+        }
+        println!(
+            "expansions/search: {:.2}   leaf evals/search: {:.2}",
+            az::EXPANSIONS.load(std::sync::atomic::Ordering::Relaxed) as f64 / n_moves as f64,
+            az::LEAF_EVALS.load(std::sync::atomic::Ordering::Relaxed) as f64 / n_moves as f64
+        );
     }
 }
 
@@ -646,4 +1084,19 @@ fn test_perft() {
     // Deterministic starting position (fixed seed) so the benchmark is stable.
     let mut state = TnEGame::with_start(2, 0x5EED, Player::Player1);
     perft::<TigrisAndEuphrates>(&mut state, 4, false);
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    /// The interactive commands draw a fresh seed per launch. If this ever
+    /// returned a constant, `play` would silently deal the same game every time
+    /// again — which is exactly the bug it was added to fix.
+    #[test]
+    fn fresh_seed_differs_between_launches() {
+        let a = fresh_seed();
+        let b = fresh_seed();
+        assert_ne!(a, b, "fresh_seed must not be constant");
+    }
 }

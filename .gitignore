@@ -6,3 +6,17 @@ assets/*.png~
 perf.data*
 flamegraph_after.svg
 flamegraph_*.svg
+
+# Neural-agent artefacts. A single self-play run is ~1 GB of replay and the
+# checkpoints are hundreds of kB; neither belongs in the repo. Regenerate with
+# `./train/iterate.sh` (see docs/neural-agent.md).
+/runs/
+*.bin
+
+# Screenshots written by the desktop build.
+screenshot.png
+no_move.png
+gameover.png
+
+# Python caches
+__pycache__/

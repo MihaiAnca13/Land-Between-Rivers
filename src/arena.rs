@@ -780,7 +780,7 @@ pub fn eval_fit(
 /// across the available cores gives identical results: the games are
 /// independent and each is seeded from its index, so the only requirement is
 /// that they be reassembled in order.
-fn worker_threads(games: u32) -> usize {
+pub fn worker_threads(games: u32) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -831,15 +831,23 @@ pub fn eval_fit_summary(fits: &[EvalFit], games: u32) -> String {
 /// two-player difference and negamax negates on every seat change, which is
 /// only valid zero-sum. Four players each maximise their own score, so the
 /// search family for 4p is MCTS.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Agent4p {
     Puct(PuctConfig),
+    /// MCTS-maxⁿ guided by a learned policy/value, optionally blended with the
+    /// hand-written evaluator.
+    Az {
+        cfg: crate::az::AzConfig,
+        net: Option<crate::az::SharedNet>,
+    },
     Random,
 }
 
 /// Aggregate standing of one agent across an arena.
 #[derive(Clone, Debug)]
 pub struct AgentStanding {
+    /// Seat index this agent occupied.
+    pub seat: usize,
     pub name: String,
     pub games: u32,
     /// Mean final score (the quantity the game actually rewards).
@@ -916,10 +924,19 @@ pub fn arena_4p(
         .map(|(seat, a)| {
             let name = match a {
                 Agent4p::Puct(c) => format!("puct(sims={},depth={},child={})", c.sims, c.max_depth, c.max_children),
+                Agent4p::Az { cfg, net } => format!(
+                    "az(sims={},depth={},child={},a={:.2},{})",
+                    cfg.sims,
+                    cfg.max_depth,
+                    cfg.max_children,
+                    cfg.alpha_value,
+                    if net.is_some() { "net" } else { "heur" }
+                ),
                 Agent4p::Random => "random".to_string(),
             };
             let d = counted.max(1.0);
             AgentStanding {
+                seat,
                 name,
                 games: counted as u32,
                 avg_score: score_tot[seat] / d,
@@ -945,6 +962,11 @@ fn play_arena_game(
             Agent4p::Puct(c) => {
                 Box::new(Puct::new(*c, seed ^ (0xA1 + i as u64 * 0x9E37))) as Box<dyn Strategy<TigrisAndEuphrates>>
             }
+            Agent4p::Az { cfg, net } => Box::new(crate::az::AzAgent::new(
+                *cfg,
+                net.as_ref().map(|n| (**n).clone()),
+                seed ^ (0xC7 + i as u64 * 0x9E37),
+            )) as Box<dyn Strategy<TigrisAndEuphrates>>,
             Agent4p::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(
                 seed ^ (0xB2 + i as u64),
             )),
@@ -982,8 +1004,9 @@ pub fn arena_4p_summary(s: &[AgentStanding]) -> String {
     let mut out = String::from("4p arena (ranked by mean final score)\n");
     for (i, a) in s.iter().enumerate() {
         out.push_str(&format!(
-            "  {}. {:<34} score={:>5.2}  win={:>5.1}%  avg_rank={:.2}\n",
+            "  {}. seat {}  {:<34} score={:>5.2}  win={:>5.1}%  avg_rank={:.2}\n",
             i + 1,
+            a.seat,
             a.name,
             a.avg_score,
             a.win_rate * 100.0,

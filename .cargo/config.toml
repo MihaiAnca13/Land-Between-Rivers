@@ -1,0 +1,6 @@
+# The search's inner loop is a small dense mat-vec: it is bound by how many
+# f32 lanes LLVM can use per multiply-add, not by memory. Without this the build
+# targets baseline x86-64 and gets SSE2 (4 lanes); the host has AVX2 (8 lanes).
+# Measured on the 193-feature network, so re-check if the machine changes.
+[build]
+rustflags = ["-C", "target-cpu=native"]
