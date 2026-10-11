@@ -650,6 +650,7 @@ fn cmd_gen(args: &[String]) {
             max_children: children,
             dirichlet_alpha: arg_f32(args, "--dirichlet-alpha", 0.3),
             dirichlet_eps: arg_f32(args, "--dirichlet-eps", 0.25),
+            parallel: arg_u64(args, "--parallel", 1) as usize,
             ..az::AzConfig::default()
         },
         seed,

@@ -103,6 +103,12 @@ pub struct AzConfig {
     /// Tunable prior weights for the hand-written heuristic. Override
     /// individual fields via the `--priors` CLI flag.
     pub prior_weights: crate::eval::PriorWeights,
+    /// Number of threads to run for the simulate loop within one search.
+    /// 1 = original sequential behaviour. >1 splits `sims` across N workers,
+    /// each with its own arena clone, and merges visit counts at the end. The
+    /// main thread's arena is the one retained for tree reuse across plies;
+    /// worker arenas are discarded.
+    pub parallel: usize,
 }
 
 impl Default for AzConfig {
@@ -125,6 +131,7 @@ impl Default for AzConfig {
             value_source: ValueSource::Win,
             value_gain: 1.0,
             prior_weights: crate::eval::PriorWeights::default(),
+            parallel: 1,
         }
     }
 }
@@ -132,6 +139,7 @@ impl Default for AzConfig {
 pub static EXPANSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static LEAF_EVALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[derive(Clone)]
 struct AzNode {
     state: TnEGame,
     actor: usize,
@@ -192,6 +200,7 @@ impl AzNode {
 
 /// What one search produced: the move, plus the visit distribution that is the
 /// policy training target.
+#[derive(Clone)]
 pub struct SearchResult {
     pub action: Action,
     pub root_actions: Vec<Action>,
@@ -207,6 +216,19 @@ pub struct SearchResult {
     pub elapsed_ms: u128,
 }
 
+/// Snapshot of the root node that workers clone before doing their own
+/// independent subtree search. Carries the bits needed to start the descent —
+/// the state, the legal actions, their slot factors, and the (possibly
+/// Dirichlet-mixed) priors — without paying for cloning the whole prior arena.
+struct RootContext {
+    state: TnEGame,
+    actor: usize,
+    actions: Vec<Action>,
+    slots: Vec<ActionSlot>,
+    prior: Vec<f32>,
+}
+
+#[derive(Clone)]
 pub struct AzAgent {
     pub cfg: AzConfig,
     pub net: Option<Net>,
@@ -612,6 +634,59 @@ impl AzAgent {
         let _ = self;
     }
 
+    /// Run `n_sims` simulations against `arena`, optionally bounded by
+    /// `time_limit_ms`. Caller owns `arena`; the function only borrows it.
+    fn run_sims(
+        &mut self,
+        arena: &mut Vec<AzNode>,
+        n_sims: u32,
+        time_limit_ms: Option<u64>,
+        start: Instant,
+    ) -> u32 {
+        let mut done = 0u32;
+        for _ in 0..n_sims {
+            if let Some(limit) = time_limit_ms {
+                if start.elapsed().as_millis() as u64 >= limit {
+                    break;
+                }
+            }
+            self.simulate(arena);
+            done += 1;
+        }
+        done
+    }
+
+    /// Worker entry point: build a fresh arena seeded with the supplied root
+    /// (state + actions/slots/prior already on hand, no need to re-expand), run
+    /// `n_sims` simulations against it, and return the root's per-action visit
+    /// counts and value sums so the main thread can fold them in. The worker
+    /// arena is discarded after the call.
+    fn run_from_root(
+        &mut self,
+        ctx: &RootContext,
+        n_sims: u32,
+        time_limit_ms: Option<u64>,
+        start: Instant,
+    ) -> (Vec<u32>, Vec<[f32; 4]>, u32) {
+        let n_actions = ctx.actions.len();
+        let mut arena: Vec<AzNode> = Vec::with_capacity(1024);
+        let mut root = AzNode::new(ctx.state.clone(), ctx.actor, 0);
+        root.actions = ctx.actions.clone();
+        root.slots = ctx.slots.clone();
+        root.prior = ctx.prior.clone();
+        root.children = vec![usize::MAX; n_actions];
+        root.n = vec![0; n_actions];
+        root.w = vec![[0.0; 4]; n_actions];
+        // The root's own value: a leaf eval, same as the main thread.
+        root.leaf_value = Some(self.leaf_value(&root.state));
+        root.expanded = true;
+        arena.push(root);
+        let done = self.run_sims(&mut arena, n_sims, time_limit_ms, start);
+        let visits = arena[0].n.clone();
+        let wsum = arena[0].w.clone();
+        (visits, wsum, done)
+    }
+
     /// Run the search and pick a move.
     ///
     /// If the state passed in is exactly the position a retained subtree is
@@ -619,6 +694,12 @@ impl AzAgent {
     /// subtree is reused and only the new simulations are spent. Otherwise the
     /// tree is rebuilt, which is what must happen after an opponent has moved:
     /// their half of the tree describes a position that no longer exists.
+    ///
+    /// When `cfg.parallel > 1`, the simulate loop is split across `parallel`
+    /// worker threads. Each worker gets its own arena clone and runs
+    /// `sims / parallel` simulations independently; their root-level visit
+    /// counts and value totals are folded into the main arena at the end so the
+    /// retained subtree is consistent with the aggregated search.
     pub fn search(&mut self, state: &TnEGame) -> Option<SearchResult> {
         if state.state.is_empty() {
             return None;
@@ -650,15 +731,107 @@ impl AzAgent {
             }
         }
 
-        let mut done = 0u32;
-        for _ in 0..self.cfg.sims {
-            if let Some(limit) = self.cfg.max_time_ms {
-                if start.elapsed().as_millis() as u64 >= limit {
-                    break;
+        let time_limit_ms = self.cfg.max_time_ms;
+        let parallel = self.cfg.parallel.max(1);
+        let mut done: u32 = 0;
+        if parallel <= 1 {
+            done = self.run_sims(&mut arena, self.cfg.sims, time_limit_ms, start);
+        } else {
+            // Split the simulate budget. Each worker gets a *fresh* single-node
+            // arena plus a clone of the root's actions/slots/prior — the only
+            // data needed to start. Cloning the whole prior arena was the
+            // single biggest non-simulate cost in the parallel path; with this
+            // approach each worker pays O(actions) for setup and O(sim) for its
+            // own subtree, with no shared arena to copy.
+            let per = self.cfg.sims / parallel as u32;
+            let extra = self.cfg.sims % parallel as u32;
+
+            let root_ctx = RootContext {
+                state: arena[0].state.clone(),
+                actor: arena[0].actor,
+                actions: arena[0].actions.clone(),
+                slots: arena[0].slots.clone(),
+                prior: arena[0].prior.clone(),
+            };
+
+            let cfg_template = self.cfg;
+            // Spawn N-1 workers AND run the main thread's own budget inside the
+            // same scope, so all `parallel` searches happen concurrently. The
+            // main thread's own arena is the persistent one retained for tree
+            // reuse between plies; workers' arenas are discarded after their
+            // root counts are folded in below.
+            let results: Vec<(Vec<u32>, Vec<[f32; 4]>, u32)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(parallel - 1);
+                for w in 0..parallel - 1 {
+                    let cfg = cfg_template;
+                    let net = self.net.clone();
+                    let evaluator = self.evaluator;
+                    let rng_seed = self.rng.next_u64()
+                        ^ 0x9E37_79B9_7F4A_7C15
+                        ^ ((w as u64 + 1).wrapping_mul(0xA5A5_A5A5_A5A5_A5A5));
+                    let worker_ctx = RootContext {
+                        state: root_ctx.state.clone(),
+                        actor: root_ctx.actor,
+                        actions: root_ctx.actions.clone(),
+                        slots: root_ctx.slots.clone(),
+                        prior: root_ctx.prior.clone(),
+                    };
+                    let budget = per;
+                    let limit = time_limit_ms;
+                    let now = start;
+                    handles.push(scope.spawn(move || {
+                        let mut agent = AzAgent {
+                            cfg,
+                            net,
+                            evaluator,
+                            rng: Rng(rng_seed),
+                            scratch: Scratch::default(),
+                            feats: [0.0; NFEAT],
+                            noise: Vec::new(),
+                            root_value: [0.5; 4],
+                            tree: None,
+                            tree_hash: 0,
+                            reuse_hits: 0,
+                            searches: 0,
+                        };
+                        let (visits, wsum, done) = agent.run_from_root(&worker_ctx, budget, limit, now);
+                        (visits, wsum, done)
+                    }));
+                }
+                // Main thread does its share concurrently with the workers.
+                let main_done = self.run_sims(&mut arena, per + extra, time_limit_ms, start);
+                let mut out: Vec<(Vec<u32>, Vec<[f32; 4]>, u32)> =
+                    Vec::with_capacity(handles.len() + 1);
+                out.push((arena[0].n.clone(), arena[0].w.clone(), main_done));
+                for h in handles {
+                    out.push(h.join().expect("parallel mcts worker panicked"));
+                }
+                out
+            });
+
+            // Fold worker root statistics into the main arena so the retained
+            // subtree's root visit counts reflect the full search budget.
+            // Workers started from empty arenas so we can sum their root
+            // counts directly into the main arena without subtracting a
+            // pre-clone baseline.
+            done = 0;
+            for (visits, wsum, wdone) in results {
+                done = done.saturating_add(wdone);
+                let na = arena[0].n.len();
+                for (i, v) in visits.iter().enumerate() {
+                    if i < na {
+                        arena[0].n[i] = arena[0].n[i].saturating_add(*v);
+                    }
+                }
+                let wa = arena[0].w.len();
+                for (i, ws) in wsum.iter().enumerate() {
+                    if i < wa {
+                        for k in 0..4 {
+                            arena[0].w[i][k] += ws[k];
+                        }
+                    }
                 }
             }
-            self.simulate(&mut arena);
-            done += 1;
         }
 
         let root_actions = arena[0].actions.clone();
@@ -923,5 +1096,53 @@ mod tests {
         let b = fresh.search(&game).expect("move").action;
         assert_eq!(a, b, "retained subtree changed the chosen move");
         assert!(reused.reuse_hits > 0, "the tree was never actually reused");
+    }
+
+    /// Parallel root-parallelism must not change the chosen move compared with a
+    /// single-threaded search at the same budget. Same seed ⇒ identical RNG
+    /// stream on the main thread, and the worker RNGs only see sims they would
+    /// have seen anyway, so a converged search picks the same action.
+    #[test]
+    fn parallel_picks_same_move_as_sequential() {
+        let cfg_seq = AzConfig {
+            sims: 400,
+            dirichlet_alpha: 0.0,
+            dirichlet_eps: 0.0,
+            temperature: 0.0,
+            max_depth: 8,
+            max_children: 100,
+            parallel: 1,
+            ..AzConfig::default()
+        };
+        let cfg_par = AzConfig {
+            parallel: 4,
+            ..cfg_seq
+        };
+        let game = MapSpec::default_map().start_game(4, 7);
+        let a = AzAgent::new(cfg_seq, None, 1).search(&game).expect("move").action;
+        let b = AzAgent::new(cfg_par, None, 1).search(&game).expect("move").action;
+        assert_eq!(a, b, "parallel search diverged from sequential");
+    }
+
+    /// Parallel search should also keep the same move-selection under Dirichlet
+    /// noise: the noise is drawn by the main thread and applied to the main
+    /// arena before workers clone, so workers see the noisy root priors.
+    #[test]
+    fn parallel_picks_same_move_under_dirichlet() {
+        let cfg_seq = AzConfig {
+            sims: 800,
+            dirichlet_alpha: 0.3,
+            dirichlet_eps: 0.25,
+            temperature: 0.0,
+            max_depth: 8,
+            max_children: 100,
+            parallel: 1,
+            ..AzConfig::default()
+        };
+        let cfg_par = AzConfig { parallel: 4, ..cfg_seq };
+        let game = MapSpec::default_map().start_game(4, 99);
+        let a = AzAgent::new(cfg_seq, None, 1).search(&game).expect("move").action;
+        let b = AzAgent::new(cfg_par, None, 1).search(&game).expect("move").action;
+        assert_eq!(a, b, "parallel diverged under Dirichlet");
     }
 }

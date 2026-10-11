@@ -286,6 +286,7 @@ fn sigmoid(x: f32) -> f32 {
 
 /// Reusable activation buffers. One per search worker: allocating these per
 /// network call would dominate the cost.
+#[derive(Clone)]
 pub struct Scratch {
     pub h1: Vec<f32>,
     pub h2: Vec<f32>,
