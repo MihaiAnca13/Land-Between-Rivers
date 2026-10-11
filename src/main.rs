@@ -55,7 +55,17 @@ fn main() {
             let net_path = arg_str(&args, "--net", "");
             let alpha = arg_f32(&args, "--alpha", if net_path.is_empty() { 0.0 } else { 1.0 });
             let net = load_net_or_die(&net_path).map(|n| (*n).clone());
-            let cfg = visualizer::default_cfg(sims, alpha);
+            let priors = match arg_priors(&args, "--priors") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            };
+            let mut cfg = visualizer::default_cfg(sims, alpha);
+            if let Some(pw) = priors {
+                cfg.prior_weights = pw;
+            }
             let game = maps::MapSpec::default_map().start_game(players, seed);
             // Print the seat's *name*, not the index: `--seat 1` is Player2, and
             // a banner reading "you are seat 1" while the board says Player2 is
@@ -111,7 +121,8 @@ fn main() {
                  commands: selfplay [--players N --games G --seed S --sims K --depth-cap D --time-ms MS --random-maps]\n\
                  \x20         head-to-head [--games G --sims K --depth D --seed S --time-ms MS --max-depth D --max-children K --scale X --shallow-depth N --opponent negamax|random]\n\
                  \x20         eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
-                 \x20         test | perft | play | view"
+                 \x20         play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
+                 \x20         test | perft | view"
             );
             std::process::exit(2);
         }
@@ -173,6 +184,17 @@ fn arg_f32(args: &[String], key: &str, default: f32) -> f32 {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// Parse `--priors k1=v1,k2=v2,...`. None when the flag is absent.
+fn arg_priors(args: &[String], key: &str) -> Result<Option<eval::PriorWeights>, String> {
+    match args.iter().position(|a| a == key) {
+        None => Ok(None),
+        Some(i) => match args.get(i + 1) {
+            None => Err(format!("{key} requires a value")),
+            Some(s) => eval::PriorWeights::parse_overrides(s).map(Some),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -906,7 +928,7 @@ fn cmd_nnbench(args: &[String]) {
                     println!("      {:>7.3}  {:?}", l, a);
                 }
             }
-            let w = eval::prior_weights(&g, &actions);
+            let w = eval::prior_weights(&g, &actions, &eval::PriorWeights::default());
             let mut hs: Vec<(f32, &game::Action)> = actions.iter().zip(w.iter()).map(|(a, v)| (*v, a)).collect();
             hs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
             println!("  top 6 by hand-written prior:");

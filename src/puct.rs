@@ -280,7 +280,7 @@ impl Puct {
             self.evaluator
                 .shallow_prior_weights(&arena[node_idx].state, &actions)
         } else {
-            eval::prior_weights(&arena[node_idx].state, &actions)
+            eval::prior_weights(&arena[node_idx].state, &actions, &eval::PriorWeights::default())
         };
         let mut priors = eval::normalize_priors(&weights, self.config.epsilon);
 
@@ -506,7 +506,7 @@ impl Puct {
             if actions.is_empty() {
                 break;
             }
-            let weights = eval::prior_weights(&state, &actions);
+            let weights = eval::prior_weights(&state, &actions, &eval::PriorWeights::default());
             let total: f32 = weights.iter().sum();
             let r = (self.rng.below(1_000_000) as f32 / 1_000_000.0) * total;
             let mut acc = 0.0;
@@ -764,7 +764,9 @@ mod bench {
         let t = Instant::now();
         let mut a = 0f32;
         for _ in 0..reps {
-            a += crate::eval::prior_weights(&g, &actions).iter().sum::<f32>();
+            a += crate::eval::prior_weights(&g, &actions, &crate::eval::PriorWeights::default())
+                .iter()
+                .sum::<f32>();
         }
         let d_prior = t.elapsed();
         std::hint::black_box(a);
@@ -772,9 +774,12 @@ mod bench {
         let t = Instant::now();
         let mut b = 0f32;
         for _ in 0..reps {
-            b += crate::eval::normalize_priors(&crate::eval::prior_weights(&g, &actions), 0.05)
-                .iter()
-                .sum::<f32>();
+            b += crate::eval::normalize_priors(
+                &crate::eval::prior_weights(&g, &actions, &crate::eval::PriorWeights::default()),
+                0.05,
+            )
+            .iter()
+            .sum::<f32>();
         }
         let d_norm = t.elapsed();
         std::hint::black_box(b);

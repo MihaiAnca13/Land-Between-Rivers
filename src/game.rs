@@ -1089,7 +1089,9 @@ impl TnEGame {
                         // remove the leader, then decide what disintegrates —
                         // so L74's "another leader next to them" cannot be
                         // satisfied by the leader that is being removed.
-                        let loser_kingdom = self.board.find_kingdom(loser_pos, &mut Bitboard::new()).map;
+                        let loser_kingdom = self.board
+                            .find_kingdom_excluding(loser_pos, self.board.unification_tile)
+                            .map;
 
                         self.players.get_mut(loser).set_leader(conflict_leader, None);
                         self.board.set_leader(loser_pos, Leader::None);

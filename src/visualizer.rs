@@ -8,17 +8,27 @@ use crate::game::{
 };
 use crate::pos;
 
-// the top left corner of the grid
-const LOGICAL_GRID_START_Y: f32 = 8.;
-const LOGICAL_GRID_START_X: f32 = 17.;
+// The logical canvas is the Gameboy screen tripled (720x480). Every layout
+// constant below is in these tripled units while the physical window is
+// unchanged, so tiles still render 5x from their 12px source, and leader art
+// can be drawn from a high-resolution sheet into the same cells.
+const SCALE: f32 = 3.;
 
-// logical size of the screen, it's the size of gameboy
-const LOGICAL_W: f32 = 240.;
-const LOGICAL_H: f32 = 160.;
+const CELL: f32 = 13. * SCALE;
+const TILE_W: f32 = 12. * SCALE;
+const TILE_H: f32 = 13. * SCALE;
+
+// the top left corner of the grid
+const LOGICAL_GRID_START_Y: f32 = 8. * SCALE;
+const LOGICAL_GRID_START_X: f32 = 17. * SCALE;
+
+// logical size of the screen
+const LOGICAL_W: f32 = 240. * SCALE;
+const LOGICAL_H: f32 = 160. * SCALE;
 
 // draw the hand at the right side of the screen
-const HAND_X: f32 = 226.;
-const HAND_Y: f32 = 10.;
+const HAND_X: f32 = 226. * SCALE;
+const HAND_Y: f32 = 10. * SCALE;
 
 fn physical_to_logical(v2: Vec2) -> Vec2 {
     Vec2 {
@@ -36,14 +46,14 @@ fn logical_to_physical(v2: Vec2) -> Vec2 {
 
 fn grid_to_logical(pos: Pos) -> Vec2 {
     Vec2 {
-        x: LOGICAL_GRID_START_X + pos.y as f32 * 13.,
-        y: LOGICAL_GRID_START_Y + pos.x as f32 * 13.,
+        x: LOGICAL_GRID_START_X + pos.y as f32 * CELL,
+        y: LOGICAL_GRID_START_Y + pos.x as f32 * CELL,
     }
 }
 
 fn logical_to_grid(pos: Vec2) -> Pos {
-    let y = (pos.x - LOGICAL_GRID_START_X) / 13.;
-    let x = (pos.y - LOGICAL_GRID_START_Y) / 13.;
+    let y = (pos.x - LOGICAL_GRID_START_X) / CELL;
+    let x = (pos.y - LOGICAL_GRID_START_Y) / CELL;
     Pos {
         x: x as u8,
         y: y as u8,
@@ -52,21 +62,17 @@ fn logical_to_grid(pos: Vec2) -> Pos {
 
 // if mouse is in the one of the grid cells
 fn in_tile(pos: Vec2, tile: Vec2) -> bool {
-    pos.x >= tile.x && pos.x <= tile.x + 12. && pos.y >= tile.y && pos.y <= tile.y + 12.
+    pos.x >= tile.x && pos.x <= tile.x + TILE_W && pos.y >= tile.y && pos.y <= tile.y + TILE_W
 }
 
 // holds all the textures
 pub struct Textures {
     unification: Texture2D,
     treasure_blue: Texture2D,
-    bull_blue: Texture2D,
-    bull_green: Texture2D,
-    bull_red: Texture2D,
-    bull_black: Texture2D,
-    vase_blue: Texture2D,
-    vase_green: Texture2D,
-    vase_red: Texture2D,
-    vase_black: Texture2D,
+    /// The 16 leader pieces, indexed `dynasty * 4 + colour`. Dynasty is the
+    /// seat's mark (bull/urn/lion/bow); colour is the leader's type
+    /// (blue/green/red/black). Drawn from a high-resolution sheet.
+    leaders: Vec<Texture2D>,
     t_red: Texture2D,
     t_red_treasure: Texture2D,
     t_blue: Texture2D,
@@ -115,15 +121,27 @@ impl Textures {
 
         let unification = sub_img!(0.);
         let treasure_blue = sub_img!(1.);
-        let bull_blue = sub_img!(2.);
-        let bull_green = sub_img!(3.);
-        let bull_red = sub_img!(4.);
-        let bull_black = sub_img!(5.);
 
-        let vase_blue = sub_img!(6.);
-        let vase_green = sub_img!(7.);
-        let vase_red = sub_img!(8.);
-        let vase_black = sub_img!(9.);
+        // Leaders come from a separate high-resolution sheet: 4 dynasties
+        // (rows: bull, urn, lion, bow) by 4 leader colours (cols: blue, green,
+        // red, black). See assets/leaders.png.
+        let leader_img = load_texture("assets/leaders.png")
+            .await
+            .unwrap()
+            .get_texture_data();
+        let mut leaders = Vec::with_capacity(16);
+        for row in 0..4u8 {
+            for col in 0..4u8 {
+                let t = Texture2D::from_image(&leader_img.sub_image(Rect {
+                    x: 256. * col as f32,
+                    y: 256. * row as f32,
+                    w: 256.,
+                    h: 256.,
+                }));
+                t.set_filter(FilterMode::Linear);
+                leaders.push(t);
+            }
+        }
 
         let t_red = sub_img!(10.);
         let t_red_treasure = sub_img!(11.);
@@ -155,14 +173,7 @@ impl Textures {
 
             unification,
             treasure_blue,
-            bull_blue,
-            bull_green,
-            bull_red,
-            bull_black,
-            vase_blue,
-            vase_green,
-            vase_red,
-            vase_black,
+            leaders,
             t_red,
             t_red_treasure,
             t_blue,
@@ -174,16 +185,52 @@ impl Textures {
         }
     }
 
-    fn draw_leader_logical(&self, leader: Leader, pos: Vec2) {
-        let texture = match leader {
-            Leader::Red => Some(self.bull_red),
-            Leader::Blue => Some(self.bull_blue),
-            Leader::Black => Some(self.bull_black),
-            Leader::Green => Some(self.bull_green),
-            _ => None,
+    /// The leader piece for a seat's mark in a given colour, or `None` for an
+    /// empty seat / empty leader. Dynasty (seat mark) is the row, colour the
+    /// column, of `assets/leaders.png`.
+    fn leader_texture(&self, leader: Leader, player: Player) -> Option<Texture2D> {
+        let dynasty = match player {
+            Player::Player1 => 0,
+            Player::Player2 => 1,
+            Player::Player3 => 2,
+            Player::Player4 => 3,
+            Player::None => return None,
         };
-        if let Some(t) = texture {
-            self.draw_texture_at_logical(t, pos);
+        let colour = match leader {
+            Leader::Blue => 0,
+            Leader::Green => 1,
+            Leader::Red => 2,
+            Leader::Black => 3,
+            Leader::None => return None,
+        };
+        self.leaders.get(dynasty * 4 + colour).copied()
+    }
+
+    fn draw_leader_logical(&self, leader: Leader, player: Player, pos: Vec2) {
+        if let Some(t) = self.leader_texture(leader, player) {
+            self.draw_leader_at_logical(t, pos);
+        }
+    }
+
+    /// Leaders are square disks, centred in the (taller) cell.
+    fn draw_leader_at_logical(&self, texture: Texture2D, pos: Vec2) {
+        let pos = logical_to_physical(pos - Vec2 { x: 0., y: SCALE * 0.5 });
+        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_W });
+        draw_texture_ex(
+            texture,
+            pos.x,
+            pos.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(size),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn draw_leader_at_grid(&self, leader: Leader, player: Player, pos: Pos) {
+        if let Some(t) = self.leader_texture(leader, player) {
+            self.draw_leader_at_logical(t, grid_to_logical(pos));
         }
     }
 
@@ -201,8 +248,8 @@ impl Textures {
     }
 
     fn draw_texture_at_logical(&self, texture: Texture2D, pos: Vec2) {
-        let pos = logical_to_physical(pos - Vec2 { x: 0., y: 1. });
-        let size = logical_to_physical(Vec2 { x: 12., y: 13. });
+        let pos = logical_to_physical(pos - Vec2 { x: 0., y: SCALE });
+        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
         draw_texture_ex(
             texture,
             pos.x,
@@ -216,8 +263,8 @@ impl Textures {
     }
 
     fn draw_texture_at_grid(&self, texture: Texture2D, pos: Pos) {
-        let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: 1. });
-        let size = logical_to_physical(Vec2 { x: 12., y: 13. });
+        let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
+        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
         draw_texture_ex(
             texture,
             pos.x,
@@ -259,8 +306,8 @@ impl Textures {
                 MonumentType::RedGreen => self.monument_red_green,
             };
 
-            let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: 1. });
-            let size = logical_to_physical(Vec2 { x: 25., y: 24. });
+            let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
+            let size = logical_to_physical(Vec2 { x: 25. * SCALE, y: 24. * SCALE });
             draw_texture_ex(
                 texture,
                 pos.x,
@@ -287,70 +334,16 @@ impl Textures {
         } else if game.board.get_tile_type(pos) == TileType::Green {
             Some(self.t_green)
         } else {
-            // Every seat needs a piece. The table used to stop at Player2, so
-            // seats 3 and 4 drew *nothing* — a 4p game was unreadable. Seats 1
-            // and 3 share the bull, 2 and 4 the vase, and the seat number drawn
-            // on top is what actually distinguishes them.
-            match (game.board.get_leader(pos), game.board.get_player(pos)) {
-                (Leader::Blue, Player::Player1)
-                | (Leader::Blue, Player::Player3) => Some(self.bull_blue),
-                (Leader::Blue, Player::Player2)
-                | (Leader::Blue, Player::Player4) => Some(self.vase_blue),
-                (Leader::Green, Player::Player1)
-                | (Leader::Green, Player::Player3) => Some(self.bull_green),
-                (Leader::Green, Player::Player2)
-                | (Leader::Green, Player::Player4) => Some(self.vase_green),
-                (Leader::Red, Player::Player1)
-                | (Leader::Red, Player::Player3) => Some(self.bull_red),
-                (Leader::Red, Player::Player2)
-                | (Leader::Red, Player::Player4) => Some(self.vase_red),
-                (Leader::Black, Player::Player1)
-                | (Leader::Black, Player::Player3) => Some(self.bull_black),
-                (Leader::Black, Player::Player2)
-                | (Leader::Black, Player::Player4) => Some(self.vase_black),
-                _ => None,
-            }
+            None
         };
         if let Some(t) = texture {
             self.draw_texture_at_grid(t, pos);
         }
-        // A leader piece carries no other mark of who owns it, and two players'
-        // leaders in the same colour are otherwise the identical picture.
+        // A leader's seat mark (bull/urn/lion/bow) identifies its owner, so the
+        // piece needs no separate seat badge. Draw it over any tile beneath.
         if game.board.get_leader(pos) != Leader::None {
-            self.draw_seat_badge(game.board.get_player(pos), pos);
+            self.draw_leader_at_grid(game.board.get_leader(pos), game.board.get_player(pos), pos);
         }
-    }
-
-    /// The owning seat's number, in a disc on the leader piece.
-    fn draw_seat_badge(&self, player: Player, pos: Pos) {
-        let cell = grid_to_logical(pos);
-        self.draw_seat_badge_at(player, Vec2 {
-            x: cell.x + 6.,
-            y: cell.y + 5.5,
-        });
-    }
-
-    fn draw_seat_badge_at(&self, player: Player, centre_logical: Vec2) {
-        let n = match player {
-            Player::Player1 => "1",
-            Player::Player2 => "2",
-            Player::Player3 => "3",
-            Player::Player4 => "4",
-            Player::None => return,
-        };
-        let centre = logical_to_physical(centre_logical);
-        let r = logical_to_physical(vec2(12., 12.)).x * 0.30;
-        draw_circle(centre.x, centre.y, r, Color::new(0.05, 0.04, 0.03, 0.85));
-        draw_circle_lines(centre.x, centre.y, r, 1.5, WHITE);
-        let size = r * 1.5;
-        let d = measure_text(n, None, size as u16, 1.0);
-        draw_text(
-            n,
-            centre.x - d.width / 2.0,
-            centre.y + d.height / 2.0 - size * 0.06,
-            size,
-            WHITE,
-        );
     }
 }
 
@@ -378,13 +371,13 @@ impl GameUIState {
         let hand = player.hand_to_vec();
         let mut i = 0;
         for t in hand.iter() {
-            let pos = vec2(HAND_X, HAND_Y + i as f32 * 12. + 2. * i as f32);
+            let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
             ret.push((Ok(*t), pos));
             i += 1;
         }
         for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black].iter() {
             if player.get_leader(*leader).is_none() {
-                let pos = vec2(HAND_X, HAND_Y + i as f32 * 12. + 2. * i as f32);
+                let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
                 ret.push((Err(*leader), pos));
                 i += 1;
             }
@@ -398,18 +391,7 @@ impl GameUIState {
         for (ty, pos) in self.get_hand(game) {
             match ty {
                 Result::Ok(t) => self.textures.draw_tile_logical(t, pos),
-                Result::Err(l) => {
-                    self.textures.draw_leader_logical(l, pos);
-                    // Same disc as on the board, so a piece looks the same
-                    // wherever it is.
-                    self.textures.draw_seat_badge_at(
-                        owner,
-                        Vec2 {
-                            x: pos.x + 6.,
-                            y: pos.y + 5.5,
-                        },
-                    );
-                }
+                Result::Err(l) => self.textures.draw_leader_logical(l, owner, pos),
             }
         }
     }
@@ -480,8 +462,8 @@ impl GameUIState {
         // rather than as a second copy of the piece following the cursor.
         if let Some(Err(leader)) = self.selected {
             if let Some(from) = game.players.get(game.next_player()).get_leader(leader) {
-                let p = logical_to_physical(grid_to_logical(from) - Vec2 { x: 0., y: 1. });
-                let size = logical_to_physical(Vec2 { x: 12., y: 13. });
+                let p = logical_to_physical(grid_to_logical(from) - Vec2 { x: 0., y: SCALE });
+                let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
                 draw_rectangle_lines(p.x, p.y, size.x, size.y, 2.0, YELLOW);
             }
         }
@@ -864,12 +846,12 @@ async fn run(
                 // if clicked in the grid
                 let pos = if in_grid(mouse_logical) {
                     // snap to grid
-                    let x = (mouse_logical.x - LOGICAL_GRID_START_X) / 13.;
+                    let x = (mouse_logical.x - LOGICAL_GRID_START_X) / CELL;
                     let grid_x = x.floor();
-                    let x = grid_x * 13. + LOGICAL_GRID_START_X;
-                    let y = (mouse_logical.y - LOGICAL_GRID_START_Y) / 13.;
+                    let x = grid_x * CELL + LOGICAL_GRID_START_X;
+                    let y = (mouse_logical.y - LOGICAL_GRID_START_Y) / CELL;
                     let grid_y = y.floor();
-                    let y = grid_y * 13. + LOGICAL_GRID_START_Y;
+                    let y = grid_y * CELL + LOGICAL_GRID_START_Y;
 
                     let action = match holding_type {
                         Ok(tile_type) => Action::PlaceTile {
@@ -892,7 +874,7 @@ async fn run(
                 if let Some(pos) = pos {
                     match holding_type {
                         Ok(t) => ui.textures.draw_tile_logical(t, pos),
-                        Err(l) => ui.textures.draw_leader_logical(l, pos),
+                        Err(l) => ui.textures.draw_leader_logical(l, game.next_player(), pos),
                     }
                 }
             }
@@ -1400,9 +1382,9 @@ fn mouse_position_logical() -> Vec2 {
 
 fn in_grid(Vec2 { x, y }: Vec2) -> bool {
     x > LOGICAL_GRID_START_X
-        && x < LOGICAL_GRID_START_X + 12. * W as f32 + W as f32
+        && x < LOGICAL_GRID_START_X + TILE_W * W as f32 + W as f32
         && y > LOGICAL_GRID_START_Y
-        && y < LOGICAL_GRID_START_Y + 12. * H as f32 + H as f32
+        && y < LOGICAL_GRID_START_Y + TILE_W * H as f32 + H as f32
 }
 
 pub fn history_viewer(games: Vec<TnEGame>) {

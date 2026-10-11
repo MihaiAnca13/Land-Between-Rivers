@@ -1372,7 +1372,9 @@ mod tests {
         let t = Instant::now();
         let mut acc7 = 0f32;
         for _ in 0..n {
-            acc7 += crate::eval::prior_weights(&g, &acts2).iter().sum::<f32>();
+            acc7 += crate::eval::prior_weights(&g, &acts2, &crate::eval::PriorWeights::default())
+                .iter()
+                .sum::<f32>();
         }
         let d_prior = t.elapsed();
         std::hint::black_box(acc7);

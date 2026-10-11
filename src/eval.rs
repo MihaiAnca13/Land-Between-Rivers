@@ -865,9 +865,139 @@ impl DomainEvaluator {
     }
 }
 
+/// Tunable prior weights for the hand-written action heuristic.
+///
+/// All numbers map directly to the magic constants in [`prior_weights`].
+/// Defaults preserve the pre-tunable behaviour; override individual fields via
+/// the CLI (`--priors key=value,...`) or programmatically by constructing a
+/// non-default value and passing it through `AzConfig`.
+#[derive(Clone, Copy, Debug)]
+pub struct PriorWeights {
+    // PlaceTile
+    pub tile_base: f32,             // 10.0
+    pub tile_our_kingdom: f32,      // 8.0
+    pub tile_weak_color: f32,       // 8.0
+    pub tile_opp_denial: f32,       // 1.0
+    pub tile_red_bonus: f32,        // 1.0 (temple utility)
+
+    // PlaceLeader
+    pub leader_base: f32,           // 4.0
+    pub leader_already_placed: f32, // -2.0
+    pub leader_weak_color: f32,     // 3.0
+    pub leader_red_nearby: f32,     // 1.0
+    pub leader_kingdom_size: f32,   // 0.2 per cell
+
+    // WithdrawLeader
+    pub withdraw: f32,              // -5.0
+
+    // PlaceCatastrophe
+    pub catastrophe_base: f32,      // 3.0
+    pub catastrophe_monument: f32,  // 4.0 (monument or enemy leader)
+
+    // Treasures & monuments
+    pub take_treasure: f32,         // 8.0
+    pub build_monument: f32,        // 5.0
+    pub decline_monument: f32,      // -1.0
+
+    // Catch-alls
+    pub replace_tile: f32,          // 0.5
+    pub pass_value: f32,            // -2.0
+}
+
+impl Default for PriorWeights {
+    fn default() -> Self {
+        Self {
+            tile_base: 10.0,
+            tile_our_kingdom: 8.0,
+            tile_weak_color: 8.0,
+            tile_opp_denial: 1.0,
+            tile_red_bonus: 1.0,
+
+            leader_base: 4.0,
+            leader_already_placed: -2.0,
+            leader_weak_color: 3.0,
+            leader_red_nearby: 1.0,
+            leader_kingdom_size: 0.2,
+
+            withdraw: -5.0,
+
+            catastrophe_base: 3.0,
+            catastrophe_monument: 4.0,
+
+            take_treasure: 8.0,
+            build_monument: 5.0,
+            decline_monument: -1.0,
+
+            replace_tile: 0.5,
+            pass_value: -2.0,
+        }
+    }
+}
+
+impl PriorWeights {
+    /// Parse a `key=value,key=value,...` override string. Unknown keys are
+    /// rejected with an error listing the valid keys.
+    pub fn parse_overrides(s: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        for pair in s.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').ok_or_else(|| {
+                format!("expected key=value, got '{pair}'")
+            })?;
+            let k = k.trim();
+            let v: f32 = v.trim().parse().map_err(|_| {
+                format!("invalid f32 for key '{k}': '{v}'")
+            })?;
+            let slot = match k {
+                "tile_base" => &mut out.tile_base,
+                "tile_our_kingdom" => &mut out.tile_our_kingdom,
+                "tile_weak_color" => &mut out.tile_weak_color,
+                "tile_opp_denial" => &mut out.tile_opp_denial,
+                "tile_red_bonus" => &mut out.tile_red_bonus,
+
+                "leader_base" => &mut out.leader_base,
+                "leader_already_placed" => &mut out.leader_already_placed,
+                "leader_weak_color" => &mut out.leader_weak_color,
+                "leader_red_nearby" => &mut out.leader_red_nearby,
+                "leader_kingdom_size" => &mut out.leader_kingdom_size,
+
+                "withdraw" => &mut out.withdraw,
+
+                "catastrophe_base" => &mut out.catastrophe_base,
+                "catastrophe_monument" => &mut out.catastrophe_monument,
+
+                "take_treasure" => &mut out.take_treasure,
+                "build_monument" => &mut out.build_monument,
+                "decline_monument" => &mut out.decline_monument,
+
+                "replace_tile" => &mut out.replace_tile,
+                "pass" => &mut out.pass_value,
+
+                other => {
+                    return Err(format!(
+                        "unknown prior key '{other}'; valid keys: \
+                         tile_base, tile_our_kingdom, tile_weak_color, \
+                         tile_opp_denial, tile_red_bonus, leader_base, \
+                         leader_already_placed, leader_weak_color, \
+                         leader_red_nearby, leader_kingdom_size, withdraw, \
+                         catastrophe_base, catastrophe_monument, \
+                         take_treasure, build_monument, decline_monument, \
+                         replace_tile, pass"
+                    ));
+                }
+            };
+            *slot = v;
+        }
+        Ok(out)
+    }
+}
+
 /// Heuristic prior weights for candidate actions, from the perspective of the
 /// player to move. Higher = more promising. Unnormalised.
-pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
+pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> Vec<f32> {
     let actor = state.next_player();
     let ps = state.players.get(actor);
     let scores = [ps.score_red, ps.score_blue, ps.score_green, ps.score_black];
@@ -925,32 +1055,32 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
                         .filter(|k| (neighbours & *k).count_ones() > 0);
 
                     let our_score = leader_score(ps, tile_type);
-                    w += 10.0;
+                    w += pw.tile_base;
                     if our_kingdom.is_some() {
-                        w += 8.0;
+                        w += pw.tile_our_kingdom;
                         if our_score == min_color {
-                            w += 8.0; // improves weakest colour
+                            w += pw.tile_weak_color; // improves weakest colour
                         }
                     }
                     // Denial: tile lands next to an opponent kingdom.
                     if let Some(opp) = opponent_kingdom_touching(pos, neighbours) {
                         let _ = opp;
-                        w += 1.0;
+                        w += pw.tile_opp_denial;
                     }
                     if tile_type == TileType::Red {
-                        w += 1.0; // temple utility (leader support/defence)
+                        w += pw.tile_red_bonus; // temple utility (leader support/defence)
                     }
                 }
                 Action::PlaceLeader { pos, leader } => {
                     if ps.get_leader(leader).is_some() {
-                        w -= 2.0;
+                        w += pw.leader_already_placed;
                     } else {
-                        w += 4.0;
+                        w += pw.leader_base;
                         if leader_score(ps, leader.as_tile_type()) == min_color {
-                            w += 3.0; // shore up weakest colour
+                            w += pw.leader_weak_color; // shore up weakest colour
                         }
                         let nearby_red = (pos.neighbors() & state.board.red_tiles).count_ones();
-                        w += nearby_red as f32 * 1.0;
+                        w += nearby_red as f32 * pw.leader_red_nearby;
                         // The kingdom here is the one the leader WOULD land
                         // in — flooded from the candidate square `pos`, not
                         // from wherever that leader currently sits. Memoised
@@ -964,28 +1094,28 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action]) -> Vec<f32> {
                                 k
                             }
                         };
-                        w += kmap.count_ones() as f32 * 0.2;
+                        w += kmap.count_ones() as f32 * pw.leader_kingdom_size;
                     }
                 }
-                Action::WithdrawLeader(_) => w -= 5.0,
+                Action::WithdrawLeader(_) => w += pw.withdraw,
                 Action::PlaceCatastrophe(pos) => {
-                    w += 3.0;
+                    w += pw.catastrophe_base;
                     // Disrupting a monument or an enemy leader is valuable.
                     for m in &state.monuments {
                         if m.pos_top_left.manhattan_distance(pos) <= 2 {
-                            w += 4.0;
+                            w += pw.catastrophe_monument;
                         }
                     }
                 }
-                Action::TakeTreasure(_) => w += 8.0,
-                Action::BuildMonument(_) => w += 5.0,
-                Action::DeclineMonument => w -= 1.0,
+                Action::TakeTreasure(_) => w += pw.take_treasure,
+                Action::BuildMonument(_) => w += pw.build_monument,
+                Action::DeclineMonument => w += pw.decline_monument,
                 Action::WarSelectLeader(_) | Action::AddSupport(_) => {
                     // Conflict actions: weight by local material swing.
                     w += conflict_prior(state, actor);
                 }
-                Action::ReplaceTile(_) => w += 0.5,
-                Action::Pass => w -= 2.0,
+                Action::ReplaceTile(_) => w += pw.replace_tile,
+                Action::Pass => w += pw.pass_value,
             }
             w.max(0.001)
         })

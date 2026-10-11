@@ -100,6 +100,9 @@ pub struct AzConfig {
     /// so the contrast between siblings is what matters, and a regression fit
     /// systematically under-states it.
     pub value_gain: f32,
+    /// Tunable prior weights for the hand-written heuristic. Override
+    /// individual fields via the `--priors` CLI flag.
+    pub prior_weights: crate::eval::PriorWeights,
 }
 
 impl Default for AzConfig {
@@ -121,6 +124,7 @@ impl Default for AzConfig {
             descend_to_horizon: true,
             value_source: ValueSource::Win,
             value_gain: 1.0,
+            prior_weights: crate::eval::PriorWeights::default(),
         }
     }
 }
@@ -270,7 +274,7 @@ impl AzAgent {
     fn blend_priors(cfg: &AzConfig, state: &TnEGame, actions: &[Action], net: Option<&NetOut>) -> Vec<f32> {
         let n = actions.len();
         let heuristic = {
-            let w = eval::prior_weights(state, actions);
+            let w = eval::prior_weights(state, actions, &cfg.prior_weights);
             let mut p = eval::normalize_priors(&w, cfg.epsilon);
             let s: f32 = p.iter().sum();
             if s > 0.0 {
