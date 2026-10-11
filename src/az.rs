@@ -733,9 +733,8 @@ impl AzAgent {
 
         let time_limit_ms = self.cfg.max_time_ms;
         let parallel = self.cfg.parallel.max(1);
-        let mut done: u32 = 0;
-        if parallel <= 1 {
-            done = self.run_sims(&mut arena, self.cfg.sims, time_limit_ms, start);
+        let done: u32 = if parallel <= 1 {
+            self.run_sims(&mut arena, self.cfg.sims, time_limit_ms, start)
         } else {
             // Split the simulate budget. Each worker gets a *fresh* single-node
             // arena plus a clone of the root's actions/slots/prior — the only
@@ -794,8 +793,8 @@ impl AzAgent {
                             reuse_hits: 0,
                             searches: 0,
                         };
-                        let (visits, wsum, done) = agent.run_from_root(&worker_ctx, budget, limit, now);
-                        (visits, wsum, done)
+                        let (visits, wsum, wdone) = agent.run_from_root(&worker_ctx, budget, limit, now);
+                        (visits, wsum, wdone)
                     }));
                 }
                 // Main thread does its share concurrently with the workers.
@@ -814,10 +813,12 @@ impl AzAgent {
             // Workers started from empty arenas so we can sum their root
             // counts directly into the main arena without subtracting a
             // pre-clone baseline.
-            done = 0;
-            for (visits, wsum, wdone) in results {
-                done = done.saturating_add(wdone);
-                let na = arena[0].n.len();
+            let mut done: u32 = 0;
+            for (_visits, _wsum, wdone) in &results {
+                done = done.saturating_add(*wdone);
+            }
+            let na = arena[0].n.len();
+            for (visits, wsum, _wdone) in results {
                 for (i, v) in visits.iter().enumerate() {
                     if i < na {
                         arena[0].n[i] = arena[0].n[i].saturating_add(*v);
@@ -832,7 +833,8 @@ impl AzAgent {
                     }
                 }
             }
-        }
+            done
+        };
 
         let root_actions = arena[0].actions.clone();
         let visits = arena[0].n.clone();

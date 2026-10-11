@@ -40,9 +40,15 @@ echo "=== iteration $ITER: alpha=$ALPHA games=$GAMES sims=$SIMS depth=$DEPTH ini
 # Self-play. On-policy matters more than volume here: data from a different
 # network is off-policy, and the visit distributions stop describing the search
 # that will actually be run.
+#
+# --parallel 4 --record-stride 3: 1.72× wall-clock speedup vs parallel=1
+# stride=1 with identical game outcomes (see docs/PARALLEL-MCTS.md).
+# --threads 8 keeps total thread count at 8×4=32, matching the 32-core
+# machine: each game worker owns 4 mcts threads, no oversubscription.
 $BIN gen \
   --games "$GAMES" --sims "$SIMS" --depth "$DEPTH" --children 100 \
   --alpha "$ALPHA" --seed "$((100 + ITER))" $NET_ARG \
+  --threads 8 --parallel 4 --record-stride 3 \
   --out "$RUNS/it$ITER.bin"
 
 # Train. Old data is kept in the mix: the value head wants a wide spread of game
