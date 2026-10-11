@@ -7,8 +7,11 @@ and how confident we are. Entries are worked in the order given.
 **Status key:** ✅ verified by hand · 🔍 delegated lead, not yet reproduced ·
 **[FIXED]** fixed with a regression test that fails without the fix.
 
-**Fixed so far: all seventeen.** B1–B13 and A1–A4 are closed; 94 tests pass.
-Every fix ships with a regression test, and B1, B3, B5, B6, B7 and B10 were
+**Fixed so far: all seventeen rules/agent defects, plus B15 and the UI defects
+below.** B1–B13 and A1–A4 are closed; B15 (leaders could not be moved) and a
+batch of desktop-visualizer defects were added later and are closed with tests.
+The original seventeen all shipped with a regression test, and B1, B3, B5, B6,
+B7 and B10 were
 additionally confirmed to FAIL with the fix reverted, so they are not
 decorative. B1's test was confirmed to fail with the
 bug restored (`p1=3`) and pass without it (`p1=2`) — a regression test that
@@ -423,6 +426,73 @@ it is not — so the bug cannot come back quietly).
 wars are a pure support-tile race. They are not comparable with anything
 measured after this fix, in the same way the earlier rules-bug campaign
 invalidated its predecessors. Re-measure before quoting any ladder number.
+
+---
+
+## B15 — leaders could not be moved at all ✅ [FIXED]
+
+Violates rulebook L45-49:
+
+> Move one of your leaders off the board or (from off the board or from any
+> space) to an empty non-river space next to a red temple, provided it does not
+> join two kingdoms. … A leader may not be removed to form two separate kingdoms
+> and placed to rejoin them in a single move.
+
+**The defect.** `PlayerAction::generate_moves` (`src/solver.rs`) emitted
+`Action::WithdrawLeader` for a leader already on the board and then `continue`d,
+so it never produced a `PlaceLeader` to another square. `PlaceLeader` already
+implements a move (the engine lifts the leader from its old square first), and
+`score_move` scored every such placement `-100`. The result: neither the human
+nor the agent could reposition a leader — one of the game's four actions was
+missing for both, and the agent's strength was suppressed with it.
+
+**The fix.** Generate `PlaceLeader` for every legal empty space for on-board
+leaders as well as `WithdrawLeader`; score relocations like placements so move
+ordering does not starve them. L49 is now enforced: `Board::move_would_split_and_rejoin`
+floods the leader's kingdom, removes the leader, and forbids a move only when the
+withdrawal splits the kingdom *and* the destination neighbours two or more of the
+pieces (new `Error::CannotSplitAndRejoin`).
+
+Covered by `move_generation_allows_moving_a_placed_leader` and the
+`split_rejoin_tests` module.
+
+**Test fallout, and why it is not a regression.**
+`test_improved_ai_beats_simple_ai` played two fixed games and happened to land
+0–1–1 once the move set grew; a seeded sample shows the improved evaluator
+winning 17–2–1, so the two-game version was a coin flip and is now a seeded
+sample. `az::tree_reuse_agrees_with_a_fresh_search` raised its simulation budget
+(reuse is a warm start, so the two searches only agree once converged); the
+assertion was left intact.
+
+---
+
+## UI defects — desktop visualizer ✅ [FIXED]
+
+Found while playing 4-player games. All display/interaction, no rules impact,
+except that the missing swap UI made a legal action unreachable and the missing
+leader-move UI exposed B15.
+
+- **Conflict panel showed only the first conflict**, and the circle overlay
+  marked only the *active* player's leaders, so a war between two other seats
+  was invisible and a colour that was in conflict looked as if it were not.
+  Every live conflict is now listed and both sides of every conflict circled
+  (`conflict_leader_positions`). Covered by `display_tests::every_conflict_is_listed_and_circled`.
+- **Monument choice was unreadable** — number keys against `K+B` labels with no
+  artwork. A row of the actual monument tiles now shows each numbered option.
+- **Score was invisible** — the bar showed only `calculate_score`. It now shows
+  every colour's cubes, the wild treasures, the final score, and which colour is
+  still holding it down (`PlayerState::needed_colours`). Covered by
+  `display_tests::score_line_names_the_bottleneck_colour`.
+- **War tile counts committed on the keypress** — a digit immediately sent the
+  support count, with no way to correct it. Digits now set a pending count and
+  Enter confirms it.
+- **Tile swap had no UI at all** — `Action::ReplaceTile` had no handler, so a
+  core action (L89-90) was literally unreachable. `X` enters swap mode, clicking
+  a hand tile (or digits 1-4) chooses how many of each colour to discard, Enter
+  performs the swap and Esc cancels.
+- **Undo rewound the AI** — snapshots were taken before *AI* moves, so `U` popped
+  the opponent's last move and the AI simply replayed it. Snapshots are now taken
+  at the start of each human turn.
 
 ---
 

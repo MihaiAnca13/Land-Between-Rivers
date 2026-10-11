@@ -888,10 +888,18 @@ mod tests {
     /// from scratch. This is the check that the retained tree is actually the
     /// same position — the hash could agree while the tree meant something else,
     /// and the symptom (a slow strength regression) is invisible without it.
+    ///
+    /// The two searches are not identical by construction: reuse is a warm start
+    /// (retained visit counts survive), so agreement is only guaranteed once the
+    /// search has converged. 120 simulations used to be enough; now that move
+    /// generation emits leader *relocations* as well as placements (rulebook
+    /// L45-49), the move set is larger and the two need a bigger budget to
+    /// settle on the same best child. The budget is raised rather than the
+    /// assertion weakened: a disagreement here would still be a real defect.
     #[test]
     fn tree_reuse_agrees_with_a_fresh_search() {
         let cfg = AzConfig {
-            sims: 120,
+            sims: 400,
             dirichlet_alpha: 0.0,
             dirichlet_eps: 0.0,
             temperature: 0.0,

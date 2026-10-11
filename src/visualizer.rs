@@ -1,11 +1,10 @@
-use macroquad::{miniquad::conf::Icon, prelude::*};
 use crate::az::{AzAgent, AzConfig};
 use crate::nn::Net;
+use macroquad::{miniquad::conf::Icon, prelude::*};
 use std::time::Instant;
 
 use crate::game::{
-    Action, Leader, MonumentType, Player, PlayerAction, Pos, TileType,
-    TnEGame, H, W,
+    Action, Leader, MonumentType, Player, PlayerAction, Pos, TileType, Tiles, TnEGame, H, W,
 };
 use crate::pos;
 
@@ -231,6 +230,17 @@ impl Textures {
         )
     }
 
+    fn monument_texture(&self, m: MonumentType) -> Texture2D {
+        match m {
+            MonumentType::RedBlue => self.monument_red_blue,
+            MonumentType::BlackGreen => self.monument_black_green,
+            MonumentType::BlackBlue => self.monument_black_blue,
+            MonumentType::BlackRed => self.monument_black_red,
+            MonumentType::GreenBlue => self.monument_green_blue,
+            MonumentType::RedGreen => self.monument_red_green,
+        }
+    }
+
     fn draw(&self, game: &TnEGame, pos: Pos) {
         let texture = if game.board.get_monument(pos) {
             let m = game
@@ -440,30 +450,14 @@ impl GameUIState {
         }
 
         // draw external conflict, a black circle surrounding leaders
-        if let PlayerAction::SelectLeader {
-            red,
-            blue,
-            green,
-            black,
-        } = game.next_action()
-        {
-            for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black].into_iter() {
-                let in_conflict = match leader {
-                    Leader::Red => red,
-                    Leader::Blue => blue,
-                    Leader::Green => green,
-                    Leader::Black => black,
-                    _ => unreachable!(),
-                };
-                if !in_conflict {
-                    continue;
-                }
-
-                if let Some(pos) = game.players.get(game.next_player()).get_leader(leader) {
-                    self.textures
-                        .draw_texture_at_grid(self.textures.circle, pos);
-                }
-            }
+        //
+        // Every leader in every live conflict is circled, not just the active
+        // player's. A war is between two *other* seats often enough — the active
+        // player places the joining tile — and circling only the seated
+        // player's leaders made those conflicts invisible on the board.
+        for pos in conflict_leader_positions(game) {
+            self.textures
+                .draw_texture_at_grid(self.textures.circle, pos);
         }
 
         // draw the tiles
@@ -483,6 +477,51 @@ impl GameUIState {
         }
 
         self.draw_hand(game);
+    }
+
+    /// The monument choice, drawn as a row of the actual monument tiles.
+    ///
+    /// The decision was previously a number key against a two-letter label
+    /// ("K+B") with no picture, which is unreadable even for a player who knows
+    /// the six monuments — there is no reference on the board for a monument
+    /// that has not been built. This shows the artwork for each option, the
+    /// number that selects it, and its colours.
+    fn draw_monument_choice(&self, game: &TnEGame) {
+        let options = monument_options(game);
+        if options.is_empty() {
+            return;
+        }
+        let sw = screen_width();
+        let sh = screen_height();
+        let h = MONUMENT_PANEL_H;
+        let top = sh - BAR_H - h;
+        draw_rectangle(0.0, top, sw, h, Color::new(0.10, 0.07, 0.05, 0.95));
+        draw_line(0.0, top, sw, top, 1.5, Color::new(0.85, 0.72, 0.35, 0.9));
+        draw_text(
+            "2x2 formed — press a number to build, or N to decline",
+            12.0,
+            top + 16.0,
+            15.0,
+            YELLOW,
+        );
+
+        let cell_w = (sw - 24.0) / options.len() as f32;
+        let size = h - 28.0;
+        for (i, (label, m)) in options.iter().enumerate() {
+            let x = 12.0 + i as f32 * cell_w;
+            let tex = self.textures.monument_texture(*m);
+            draw_texture_ex(
+                tex,
+                x,
+                top + 22.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(size, size)),
+                    ..Default::default()
+                },
+            );
+            draw_text(label, x + size + 6.0, top + 22.0 + size * 0.7, 15.0, WHITE);
+        }
     }
 }
 
@@ -527,9 +566,25 @@ async fn run(
     println!("opponents: {label}, {} sims/move", cfg.sims);
 
     // Undo: the states before each completed human turn, so a misclick can be
-    // taken back without restarting.
+    // taken back without restarting. Snapshots are taken at the *start* of a
+    // human turn (not before an AI move), so pressing U rewinds the human's own
+    // decisions and the opponent does not simply replay the move that was undone.
     let mut undo: Vec<TnEGame> = Vec::new();
+    let mut turn_open = false;
     let mut pending: Option<Instant> = None;
+    // A war's tile commitment is chosen, not committed on the keypress: digits
+    // set this pending count, Enter confirms it. Without the pause a mistyped
+    // digit was irreversible, and a war is decided by exactly this number.
+    let mut pending_support: Option<u8> = None;
+    // Tile swap (rulebook L89-90) has no board target, so it needs its own mode:
+    // pick how many of each colour to discard, then confirm.
+    let mut swap_mode = false;
+    let mut swap_counts = Tiles {
+        red: 0,
+        black: 0,
+        green: 0,
+        blue: 0,
+    };
     // Move counter for limiting self-play games
     let mut move_count = 0;
     const MAX_MOVES: usize = 20;
@@ -546,6 +601,37 @@ async fn run(
         // "tiles committed" in a war, "which monument" when a 2x2 has formed,
         // and nothing otherwise.
         let human_turn = !self_play && game.next_player() == human_seat;
+        // A whole turn, war included. `next_player` visits every seat that
+        // answers a conflict, so keying the snapshot on it would take several
+        // per turn; `turn_player` stays on the seat that owns the turn.
+        let my_turn = !self_play && game.turn_player() == human_seat;
+
+        // One snapshot per human turn, taken as the turn opens. The turn may
+        // span several sub-actions (war steps, monument, treasure), which is why
+        // this keys off the transition rather than every process() call.
+        if my_turn {
+            if !turn_open {
+                undo.push(game.clone());
+                turn_open = true;
+            }
+        } else {
+            turn_open = false;
+        }
+
+        // Decisions that only belong to one sub-state are cleared when the game
+        // moves on, so a stale count cannot be carried into the next war.
+        if !matches!(game.next_action(), PlayerAction::AddSupport(_)) {
+            pending_support = None;
+        }
+        if swap_mode && !matches!(game.next_action(), PlayerAction::Normal) {
+            swap_mode = false;
+            swap_counts = Tiles {
+                red: 0,
+                black: 0,
+                green: 0,
+                blue: 0,
+            };
+        }
 
         if human_turn {
             match game.next_action() {
@@ -578,14 +664,24 @@ async fn run(
                 }
 
                 PlayerAction::AddSupport(colour) => {
-                    // A war: commit tiles of `colour` from hand. The count is a
-                    // number key; you cannot commit more than you hold, and 0 is
-                    // a legal choice.
+                    // A war: choose how many tiles of `colour` to commit, then
+                    // confirm. Digits set the pending count (0 is legal); Enter
+                    // commits it. A digit on its own used to commit instantly,
+                    // so there was no way to correct a mistyped number in the
+                    // one decision a war is decided by.
                     let have = game.players.get(game.next_player()).get_hand(colour);
                     if let Some(n) = digit_pressed() {
-                        if n <= have {
-                            process(&mut game, Action::AddSupport(n));
-                        }
+                        pending_support = Some(n.min(have));
+                    }
+                    // Confirm with Enter (main or keypad) or Space. A bare digit
+                    // only selects the count, so it can be revised; the centred
+                    // banner says so, because otherwise the keys look dead.
+                    if is_key_pressed(KeyCode::Enter)
+                        || is_key_pressed(KeyCode::KpEnter)
+                        || is_key_pressed(KeyCode::Space)
+                    {
+                        process(&mut game, Action::AddSupport(pending_support.unwrap_or(0)));
+                        pending_support = None;
                     }
                 }
 
@@ -613,8 +709,74 @@ async fn run(
                 }
 
                 PlayerAction::Normal => {
-                    if is_key_pressed(KeyCode::P) {
-                        process(&mut game, Action::Pass);
+                    if swap_mode {
+                        // Swap mode: digits 1-4 toggle a whole colour in/out,
+                        // Enter performs the swap, Esc abandons it.
+                        let ps = game.players.get(game.next_player());
+                        for (d, colour) in [
+                            (1u8, TileType::Red),
+                            (2, TileType::Blue),
+                            (3, TileType::Green),
+                            (4, TileType::Black),
+                        ] {
+                            if is_key_pressed(match d {
+                                1 => KeyCode::Key1,
+                                2 => KeyCode::Key2,
+                                3 => KeyCode::Key3,
+                                _ => KeyCode::Key4,
+                            }) {
+                                let have = ps.get_hand(colour);
+                                let field = match colour {
+                                    TileType::Red => &mut swap_counts.red,
+                                    TileType::Blue => &mut swap_counts.blue,
+                                    TileType::Green => &mut swap_counts.green,
+                                    _ => &mut swap_counts.black,
+                                };
+                                *field = if *field == 0 { have } else { 0 };
+                            }
+                        }
+                        if is_key_pressed(KeyCode::Enter) {
+                            if swap_counts.sum() > 0
+                                && game
+                                    .validate_action(
+                                        Action::ReplaceTile(swap_counts),
+                                        game.next_state(),
+                                    )
+                                    .is_ok()
+                            {
+                                process(&mut game, Action::ReplaceTile(swap_counts));
+                            }
+                            swap_mode = false;
+                            swap_counts = Tiles {
+                                red: 0,
+                                black: 0,
+                                green: 0,
+                                blue: 0,
+                            };
+                        }
+                        if is_key_pressed(KeyCode::Escape) {
+                            swap_mode = false;
+                            swap_counts = Tiles {
+                                red: 0,
+                                black: 0,
+                                green: 0,
+                                blue: 0,
+                            };
+                        }
+                    } else {
+                        if is_key_pressed(KeyCode::X) {
+                            swap_mode = true;
+                            swap_counts = Tiles {
+                                red: 0,
+                                black: 0,
+                                green: 0,
+                                blue: 0,
+                            };
+                            ui.selected = None;
+                        }
+                        if is_key_pressed(KeyCode::P) {
+                            process(&mut game, Action::Pass);
+                        }
                     }
                 }
             }
@@ -622,37 +784,59 @@ async fn run(
 
         // if clicked on hand or grid
         if human_turn && is_mouse_button_pressed(MouseButton::Left) {
-            // if we are holding a tile
-            if let Some(holding_type) = ui.selected {
-                if in_grid(mouse_logical) {
-                    let pos = logical_to_grid(mouse_logical);
+            if swap_mode {
+                // Clicking a hand tile cycles how many of that colour to
+                // discard: 0 → 1 → … → held → 0.
+                for (hand, pos) in ui.get_hand(&game) {
+                    if !in_tile(mouse_logical, pos) {
+                        continue;
+                    }
+                    if let Ok(tile_type) = hand {
+                        let have = game.players.get(game.next_player()).get_hand(tile_type);
+                        let field = match tile_type {
+                            TileType::Red => &mut swap_counts.red,
+                            TileType::Blue => &mut swap_counts.blue,
+                            TileType::Green => &mut swap_counts.green,
+                            TileType::Black => &mut swap_counts.black,
+                            TileType::Empty => continue,
+                        };
+                        *field = (*field + 1) % (have + 1);
+                    }
+                    break;
+                }
+            } else {
+                // if we are holding a tile
+                if let Some(holding_type) = ui.selected {
+                    if in_grid(mouse_logical) {
+                        let pos = logical_to_grid(mouse_logical);
 
-                    let action = match holding_type {
-                        Ok(tile_type) => Action::PlaceTile { pos, tile_type },
-                        Err(leader) => Action::PlaceLeader {
+                        let action = match holding_type {
+                            Ok(tile_type) => Action::PlaceTile { pos, tile_type },
+                            Err(leader) => Action::PlaceLeader {
                             pos: pos,
                             leader,
                         },
-                    };
+                        };
 
-                    if let Ok(()) = game.validate_action(action, game.next_state()) {
-                        process(&mut game, action);
+                        if let Ok(()) = game.validate_action(action, game.next_state()) {
+                            process(&mut game, action);
+                        }
                     }
+
+                    ui.selected = None;
                 }
 
-                ui.selected = None;
-            }
-
-            for (i, pos) in ui.get_hand(&game) {
-                if in_tile(mouse_logical, pos) {
-                    ui.selected = Some(i);
-                    break;
+                for (i, pos) in ui.get_hand(&game) {
+                    if in_tile(mouse_logical, pos) {
+                        ui.selected = Some(i);
+                        break;
+                    }
                 }
             }
         }
 
         // if we are holding a tile
-        if human_turn {
+        if human_turn && !swap_mode {
             if let Some(holding_type) = ui.selected {
                 // if clicked in the grid
                 let pos = if in_grid(mouse_logical) {
@@ -691,7 +875,43 @@ async fn run(
             }
         }
 
-        // finish drawing
+        draw_conflict(&game, human_seat);
+        ui.draw_monument_choice(&game);
+        if human_turn {
+            if let PlayerAction::AddSupport(colour) = game.next_action() {
+                let have = game.players.get(game.next_player()).get_hand(colour);
+                let msg = match pending_support {
+                    Some(n) => format!(
+                        "Commit {n} {} tile(s) — ENTER to confirm, another number to change",
+                        colour_name(colour)
+                    ),
+                    None => format!(
+                        "How many {} tiles? press 0-{have}, then ENTER",
+                        colour_name(colour)
+                    ),
+                };
+                draw_banner(&msg);
+            }
+        }
+        let hint = if swap_mode {
+            Some(format!(
+                "SWAP  R{} B{} G{} K{}  — Enter to swap, Esc to cancel, click a tile to change",
+                swap_counts.red, swap_counts.blue, swap_counts.green, swap_counts.black,
+            ))
+        } else if let Some(n) = pending_support {
+            Some(format!(
+                "WAR — committing {n}; press Enter to confirm or another digit to change"
+            ))
+        } else {
+            None
+        };
+        draw_status(&game, human_seat, pending.is_some(), hint.as_deref());
+
+        // Present the frame only once every overlay is queued. Drawing these
+        // after `next_frame` put them in the *next* frame's command list, where
+        // the `clear_background` at the top of the loop erased them before they
+        // were ever shown — so the conflict panel, monument choices and score
+        // bar were invisible. Only `ui.draw` (the board and circles) appeared.
         next_frame().await;
 
         if is_key_pressed(KeyCode::S) {
@@ -701,18 +921,26 @@ async fn run(
 // The human takes `human_seat`; every other seat is played by the agent.
         let should_ai_play = self_play || game.next_player() != human_seat;
 
-        if !should_ai_play && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::U)) {
+        if my_turn && human_turn && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::U)) {
             if let Some(prev) = undo.pop() {
                 game = prev;
                 ui.selected = None;
+                swap_mode = false;
+                swap_counts = Tiles {
+                    red: 0,
+                    black: 0,
+                    green: 0,
+                    blue: 0,
+                };
+                pending_support = None;
+                // The restored state is the start of this turn, which is already
+                // on the stack's terms: don't immediately snapshot it again.
+                turn_open = true;
                 for a in agents.iter_mut() {
                     a.reset_tree();
                 }
             }
         }
-
-        draw_conflict(&game, human_seat);
-        draw_status(&game, human_seat, pending.is_some());
 
         if should_ai_play {
             // In self-play mode, stop after MAX_MOVES
@@ -741,9 +969,6 @@ async fn run(
                     pending = None;
                     match agents[seat].search(&game).map(|r| r.action) {
                         Some(m) => {
-                            if !self_play {
-                                undo.push(game.clone());
-                            }
                             process(&mut game, m);
                             move_count += 1;
                         }
@@ -837,35 +1062,53 @@ fn draw_conflict(game: &TnEGame, human: Player) {
     }
     let sw = screen_width();
     let sh = screen_height();
-    let top = sh - 76.0;
-    draw_rectangle(0.0, top, sw, 40.0, Color::new(0.10, 0.07, 0.05, 0.94));
+    let h = 18.0 + 18.0 * lines.len() as f32;
+    let top = sh - BAR_H - h;
+    draw_rectangle(0.0, top, sw, h, Color::new(0.10, 0.07, 0.05, 0.95));
     draw_line(0.0, top, sw, top, 1.5, Color::new(0.85, 0.72, 0.35, 0.9));
-    for (i, (head, detail)) in lines.iter().enumerate() {
-        let y = top + 6.0 + i as f32 * 18.0;
-        draw_text(head, 16.0, y + 10.0, 16.0, Color::new(0.95, 0.82, 0.45, 1.0));
-        draw_text(detail, 210.0, y + 10.0, 16.0, WHITE);
+    for (i, l) in lines.iter().enumerate() {
+        draw_text(l, 12.0, top + 15.0 + i as f32 * 18.0, 15.0, WHITE);
     }
 }
 
-/// The conflict panel's text, split from the drawing so it can be tested.
-fn conflict_lines(game: &TnEGame, human: Player) -> Vec<(String, String)> {
+/// A centred banner for a decision that is waiting on a confirmation key.
+///
+/// The war's tile amount is chosen with the number keys and confirmed with
+/// Enter; without a loud prompt the keys look like they do nothing.
+fn draw_banner(msg: &str) {
+    let sw = screen_width();
+    let sh = screen_height();
+    let w = measure_text(msg, None, 22, 1.0).width + 40.0;
+    let x = (sw - w) / 2.0;
+    let y = sh * 0.42;
+    draw_rectangle(x, y, w, 44.0, Color::new(0.05, 0.04, 0.03, 0.92));
+    draw_rectangle_lines(x, y, w, 44.0, 2.0, Color::new(0.85, 0.72, 0.35, 1.0));
+    draw_text(msg, x + 20.0, y + 29.0, 22.0, YELLOW);
+}
+
+/// One line per live conflict, naming both sides and the running arithmetic.
+///
+/// Every conflict is listed, not just the first: a tile can join two kingdoms
+/// that share leaders of several colours, and the player is asked to choose the
+/// order. Showing one line while offering four choices is how a player ends up
+/// believing the game asked about a colour that is not in conflict.
+fn conflict_lines(game: &TnEGame, human: Player) -> Vec<String> {
     if game.next_action() == PlayerAction::Normal {
         return Vec::new();
     }
     game.conflict_standings()
         .iter()
-        .take(2)
         .map(|c| {
             let kind = if c.is_internal { "REVOLT" } else { "WAR" };
-            let head = format!("{kind} over {} ({})", colour_name(c.colour), colour_hint(c.colour));
             let winner = c.leader();
             let outcome = if c.attacker_total() == c.defender_total() {
                 "tie -> defender"
             } else {
-                "wins"
+                "winning"
             };
-            let detail = format!(
-                "attacker {}: {} + {} = {}   |   defender {}: {} + {} = {}   -> {} {}",
+            format!(
+                "{kind} over {}: attacker {} {}+{}={}   defender {} {}+{}={}   -> {} {}",
+                colour_name(c.colour),
                 seat_tag(c.attacker, human),
                 c.attacker_base,
                 c.attacker_support,
@@ -876,10 +1119,46 @@ fn conflict_lines(game: &TnEGame, human: Player) -> Vec<(String, String)> {
                 c.defender_total(),
                 seat_tag(winner, human),
                 outcome,
-            );
-            (head, detail)
+            )
         })
         .collect()
+}
+
+/// Every leader square involved in a live conflict — both sides, every colour.
+///
+/// The circle overlay used to be built from `PlayerAction::SelectLeader`, which
+/// only knows the active player's options, so a conflict between two other
+/// seats drew nothing at all. These positions come from the conflict records
+/// themselves, so both participants are always marked.
+fn conflict_leader_positions(game: &TnEGame) -> Vec<Pos> {
+    let mut positions = Vec::new();
+    if let Some(c) = game.internal_conflict.as_ref() {
+        positions.push(c.attacker_pos);
+        positions.push(c.defender_pos);
+    }
+    if let Some(ec) = game.external_conflict.as_ref() {
+        for c in ec.conflicts.iter() {
+            positions.push(c.attacker_pos);
+            positions.push(c.defender_pos);
+        }
+    }
+    positions
+}
+
+/// The monument swatches a player is choosing between, as (label, type).
+///
+/// The keyboard numbers a choice but does not show what the choice *is* — six
+/// two-colour monuments are not distinguishable from "K+B" alone, and there is
+/// no artwork on the board for a monument that has not been built yet.
+fn monument_options(game: &TnEGame) -> Vec<(String, MonumentType)> {
+    match game.next_action() {
+        PlayerAction::BuildMonument(_, avail) => avail
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (format!("{} {}", i + 1, monument_name(*m)), *m))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What the game is currently waiting for, in words.
@@ -950,53 +1229,140 @@ fn monument_name(m: MonumentType) -> &'static str {
 
 /// Bottom status bar: whose turn it is, every seat's live score, and whether an
 /// opponent is thinking.
-fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool) {
+/// Height of the bottom bar. The panels above it (conflict, monument choice)
+/// are laid out relative to this so they cannot overlap it.
+const BAR_H: f32 = 58.0;
+const MONUMENT_PANEL_H: f32 = 76.0;
+
+/// One player's cubes, and the score they add up to.
+///
+/// The bar used to show only `calculate_score` — the weakest colour — which is
+/// the number that decides the game but tells you nothing about *why* it is
+/// that number, and in particular hides how many of each colour you still need.
+/// This shows the four colour totals, the wild treasures, the final (weakest)
+/// score, and names the colour(s) still holding the score down.
+fn cube_line(ps: &crate::game::PlayerState) -> String {
+    let need: String = ps
+        .needed_colours()
+        .iter()
+        .map(|c| colour_letter(*c).to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!(
+        "R{} B{} G{} K{}{} = {}  need {}",
+        ps.score_red,
+        ps.score_blue,
+        ps.score_green,
+        ps.score_black,
+        if ps.score_treasure > 0 {
+            format!("  +{} wild", ps.score_treasure)
+        } else {
+            String::new()
+        },
+        ps.calculate_score(),
+        need,
+    )
+}
+
+fn colour_letter(c: TileType) -> char {
+    match c {
+        TileType::Red => 'R',
+        TileType::Blue => 'B',
+        TileType::Green => 'G',
+        TileType::Black => 'K',
+        TileType::Empty => '?',
+    }
+}
+
+fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool, extra: Option<&str>) {
     let sw = screen_width();
     let sh = screen_height();
-    draw_rectangle(0.0, sh - 34.0, sw, 34.0, Color::new(0.08, 0.07, 0.06, 0.93));
+    draw_rectangle(
+        0.0,
+        sh - BAR_H,
+        sw,
+        BAR_H,
+        Color::new(0.08, 0.07, 0.06, 0.95),
+    );
+    draw_line(
+        0.0,
+        sh - BAR_H,
+        sw,
+        sh - BAR_H,
+        1.5,
+        Color::new(0.85, 0.72, 0.35, 0.9),
+    );
+
     let to_move = game.next_player();
-    let mut x = 14.0;
     let seats = [
         (Player::Player1, DARKBLUE),
         (Player::Player2, GREEN),
         (Player::Player3, RED),
         (Player::Player4, YELLOW),
     ];
+    let mut x = 12.0;
     for (p, c) in seats.iter() {
         if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
             continue;
         }
         let ps = game.players.get(*p);
         let active = *p == to_move;
-        let label = format!(
-            "{}{} {}",
-            if active { "> " } else { "  " },
-            if *p == human_seat { "YOU" } else { "AI " },
-            ps.calculate_score()
+        let mine = *p == human_seat;
+        draw_rectangle(x, sh - 46.0, 10.0, 10.0, *c);
+        let head = format!(
+            "{}{}",
+            if mine { "YOU " } else { "" },
+            if active { "<" } else { " " }
         );
-        draw_rectangle(x - 6.0, sh - 28.0, 8.0, 8.0, *c);
-        draw_text(&label, x + 6.0, sh - 26.0, 17.0, if active { YELLOW } else { WHITE });
-        x += 96.0;
+        draw_text(
+            &head,
+            x + 16.0,
+            sh - 36.0,
+            15.0,
+            if active { YELLOW } else { LIGHTGRAY },
+        );
+        draw_text(
+            &cube_line(ps),
+            x + 16.0,
+            sh - 18.0,
+            15.0,
+            if active {
+                WHITE
+            } else {
+                Color::new(0.8, 0.8, 0.8, 1.0)
+            },
+        );
+        x += sw / game.num_players as f32 - 4.0;
     }
+
     let status = if thinking {
         "opponent thinking...".to_string()
     } else if game.state.is_empty() {
         "game over".to_string()
+    } else if let Some(e) = extra {
+        e.to_string()
     } else if game.next_player() == human_seat {
         match prompt(game) {
             Some(p) => p,
             None => "your turn — click a piece on the right, then a square".to_string(),
         }
     } else {
-        "U undo   P pass   S screenshot".to_string()
+        "your opponent is playing".to_string()
     };
     let colour = if thinking || game.next_player() != human_seat {
         LIGHTGRAY
     } else {
         YELLOW
     };
+    draw_text(
+        "X swap   U undo   P pass   S screenshot",
+        12.0,
+        sh - 4.0,
+        13.0,
+        LIGHTGRAY,
+    );
     let w = measure_text(&status, None, 15, 1.0).width;
-    draw_text(&status, (sw - w - 12.0).max(400.0), sh - 26.0, 15.0, colour);
+    draw_text(&status, (sw - w - 12.0).max(320.0), sh - 4.0, 15.0, colour);
 }
 
 fn screenshot(filename: &str) {
@@ -1195,5 +1561,110 @@ mod prompt_tests {
             }
         }
         assert!(seen_support && seen_monument, "phases not reached");
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// The conflict panel and the circle overlay must agree with the game: one
+    /// line per live conflict, both leaders of every conflict circled.
+    ///
+    /// The panel used to `.take(2)` (so a multi-colour war hid conflicts) and
+    /// the overlay only circled the *active* player's leaders, so a war between
+    /// two other seats drew nothing. Both were display bugs that made a colour
+    /// look like it was not in conflict when it was.
+    #[test]
+    fn every_conflict_is_listed_and_circled() {
+        let mut checked = 0;
+        for seed in [20261u64, 7, 99, 1234] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig {
+                    sims: 40,
+                    ..Default::default()
+                },
+                seed,
+            );
+            for _ in 0..4000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                let standings = game.conflict_standings();
+                let lines = conflict_lines(&game, Player::Player1);
+                assert_eq!(
+                    lines.len(),
+                    standings.len(),
+                    "the panel dropped a live conflict (seed {seed})"
+                );
+                let positions = conflict_leader_positions(&game);
+                assert_eq!(
+                    positions.len(),
+                    standings.len() * 2,
+                    "a conflict side was left uncircled (seed {seed})"
+                );
+                for c in &standings {
+                    assert!(
+                        lines.iter().any(|l| l.contains(colour_name(c.colour))),
+                        "no panel line names the {:?} conflict (seed {seed})",
+                        c.colour
+                    );
+                }
+                if !standings.is_empty() {
+                    checked += 1;
+                }
+
+                if let PlayerAction::BuildMonument(_, avail) = game.next_action() {
+                    let opts = monument_options(&game);
+                    assert_eq!(opts.len(), avail.len(), "monument options dropped a choice");
+                    for (i, (label, m)) in opts.iter().enumerate() {
+                        assert_eq!(*m, avail[i]);
+                        assert!(
+                            label.starts_with(&(i + 1).to_string()),
+                            "monument option {i} does not show its number: {label:?}"
+                        );
+                    }
+                }
+
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "never reached a conflict");
+    }
+
+    /// The score line must show every colour, the wild treasures, and the
+    /// colour(s) still holding the score down.
+    #[test]
+    fn score_line_names_the_bottleneck_colour() {
+        let mut ps = crate::game::PlayerState::new();
+        ps.score_red = 3;
+        ps.score_blue = 1;
+        ps.score_green = 4;
+        ps.score_black = 2;
+        let line = cube_line(&ps);
+        assert!(
+            line.contains("R3")
+                && line.contains("B1")
+                && line.contains("G4")
+                && line.contains("K2")
+        );
+        assert!(line.contains("= 1"), "final score missing: {line:?}");
+        assert!(
+            line.contains("need B"),
+            "bottleneck colour not named: {line:?}"
+        );
+
+        // A treasure lifts the weakest colour, so blue and black are now tied low.
+        ps.score_treasure = 1;
+        let line = cube_line(&ps);
+        assert!(line.contains("+1 wild"));
+        assert!(line.contains("need B/K"), "{line:?}");
     }
 }

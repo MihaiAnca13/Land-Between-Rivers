@@ -825,12 +825,17 @@ impl TnEGame {
                     return Err(Error::CannotJoinThreeKingdoms);
                 }
             }
-            Action::PlaceLeader {
-                pos,
-                ..
-            } => {
+            Action::PlaceLeader { pos, leader } => {
                 if self.board.get_leader(pos) != Leader::None {
                     return Err(Error::CannotPlaceOverLeader);
+                }
+                // Moving an on-board leader may not split its kingdom and
+                // rejoin the pieces (rulebook L49). Placing from off the board
+                // has no existing kingdom to split.
+                if let Some(from) = curr_player_state.get_leader(leader) {
+                    if from != pos && self.board.move_would_split_and_rejoin(from, pos) {
+                        return Err(Error::CannotSplitAndRejoin);
+                    }
                 }
                 self.check_leader_placement(pos, kingdom_count)?;
             }
@@ -1761,6 +1766,16 @@ impl TnEGame {
         self.play_action_stack.last().map(|(p, _)| *p).unwrap()
     }
 
+    /// The seat whose turn it is.
+    ///
+    /// Unlike `next_player`, this does not move to every seat that answers a
+    /// war sub-action: it stays on the player who placed the joining tile until
+    /// the whole turn (war included) is over, so it is the right key for
+    /// "one undo snapshot per turn".
+    pub fn turn_player(&self) -> Player {
+        self.player_turn
+    }
+
     pub fn next(&self) -> (Player, PlayerAction) {
         self.play_action_stack.last().cloned().unwrap()
     }
@@ -2281,32 +2296,34 @@ impl PlayerState {
     /// which is the lowest score of the 4 colors
     /// treasure is the wildcard, add 1 treasure to lowest color, until we run out of treasure
     pub fn calculate_score(&self) -> u8 {
+        self.scores_after_treasures().into_iter().min().unwrap_or(0)
+    }
+
+    /// The four colour scores after every treasure has been assigned to the
+    /// currently-lowest colour — the final totals `calculate_score` minimises.
+    pub fn scores_after_treasures(&self) -> [u8; 4] {
         let mut treasures = self.score_treasure;
-        let mut current_lowest_color = TileType::Empty;
         let mut s = *self;
 
         while treasures > 0 {
-            if s.score_green <= s.score_red
+            let current_lowest_color = if s.score_green <= s.score_red
                 && s.score_green <= s.score_black
                 && s.score_green <= s.score_blue
             {
-                current_lowest_color = TileType::Green;
+                TileType::Green
             } else if s.score_black <= s.score_red
                 && s.score_black <= s.score_green
                 && s.score_black <= s.score_blue
             {
-                current_lowest_color = TileType::Black;
+                TileType::Black
             } else if s.score_red <= s.score_black
                 && s.score_red <= s.score_green
                 && s.score_red <= s.score_blue
             {
-                current_lowest_color = TileType::Red;
-            } else if s.score_blue <= s.score_black
-                && s.score_blue <= s.score_green
-                && s.score_blue <= s.score_red
-            {
-                current_lowest_color = TileType::Blue;
-            }
+                TileType::Red
+            } else {
+                TileType::Blue
+            };
 
             //assign 1 treasure to the lowest
             match current_lowest_color {
@@ -2320,10 +2337,26 @@ impl PlayerState {
             treasures -= 1;
         }
 
-        s.score_black
-            .min(s.score_red)
-            .min(s.score_green)
-            .min(s.score_blue)
+        [s.score_red, s.score_blue, s.score_green, s.score_black]
+    }
+
+    /// The colour(s) left at the minimum after treasures are assigned — the
+    /// bottleneck the player still needs to raise. Ties are all reported.
+    pub fn needed_colours(&self) -> Vec<TileType> {
+        let scores = self.scores_after_treasures();
+        let min = scores.iter().copied().min().unwrap_or(0);
+        let colours = [
+            TileType::Red,
+            TileType::Blue,
+            TileType::Green,
+            TileType::Black,
+        ];
+        scores
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s == min)
+            .map(|(i, _)| colours[i])
+            .collect()
     }
 
     pub fn hand_sum(&self) -> u8 {
@@ -2928,6 +2961,45 @@ impl Board {
         self.find_kingdom_with(pos, self.connectable_bitboard(), visited)
     }
 
+    /// Would moving the leader at `from` to `to` split its kingdom and then
+    /// rejoin the pieces?
+    ///
+    /// Rulebook L49: *"A leader may not be removed to form two separate
+    /// kingdoms and placed to rejoin them in a single move."* `to` is already
+    /// known to be a legal empty space; the only question is whether the
+    /// leader's withdrawal cuts its kingdom in two and the placement stitches
+    /// them back together.
+    ///
+    /// Computed on the live board: the kingdom containing `from` is flooded
+    /// first, then `from` is removed and the remainder is counted into
+    /// components. A move is forbidden only when withdrawal yields two or more
+    /// components *and* `to` neighbours two or more of them.
+    pub fn move_would_split_and_rejoin(&self, from: Pos, to: Pos) -> bool {
+        let current = self.connectable_bitboard();
+        let kingdom = self.find_kingdom_map_fast(from, current);
+
+        let mut rest = kingdom;
+        rest.reset(from);
+        if rest.count_ones() == 0 {
+            return false;
+        }
+
+        let to_neighbors = to.neighbors();
+        let mut remaining = rest;
+        let mut components = 0u8;
+        let mut touched = 0u8;
+        while let Some(start) = remaining.first_set_pos() {
+            let component = self.find_kingdom_map_fast(start, rest);
+            components += 1;
+            if (component & to_neighbors).count_ones() > 0 {
+                touched += 1;
+            }
+            remaining &= !component;
+        }
+
+        components >= 2 && touched >= 2
+    }
+
     /// The kingdom containing `pos`, computed as though `ignore` were empty.
     ///
     /// While a war is pending, the unification tile counts as connectable, so
@@ -3456,6 +3528,8 @@ pub enum Error {
     CannotPlaceCatastropheOnMonument,
     CannotWithdrawLeader,
     OutOfBounds,
+    /// Moving a leader would split its kingdom and rejoin the pieces (L49).
+    CannotSplitAndRejoin,
 }
 
 #[cfg(test)]
@@ -5526,6 +5600,97 @@ mod war_strength_tests {
 }
 
 #[cfg(test)]
+mod conflict_offer_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// Every colour the game offers as `WarSelectLeader` must be a colour that
+    /// is genuinely in conflict, and no colour in conflict may be hidden.
+    ///
+    /// A player reported being asked to choose a colour when the board appeared
+    /// to show a conflict between a different colour's leaders. The offer set is
+    /// built from `external_conflict`, so this pins the two together: if the
+    /// display ever disagrees with the offer, the display is the bug, not this.
+    #[test]
+    fn offered_conflict_colours_match_the_real_conflicts() {
+        let mut checked = 0;
+        for seed in [20261u64, 7, 99, 1234, 5, 4242, 77] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig {
+                    sims: 40,
+                    ..Default::default()
+                },
+                seed,
+            );
+            for _ in 0..4000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                if let PlayerAction::SelectLeader {
+                    red,
+                    blue,
+                    green,
+                    black,
+                } = game.next_action()
+                {
+                    let ec = game
+                        .external_conflict
+                        .as_ref()
+                        .expect("SelectLeader without a war");
+                    let offered = [
+                        (Leader::Red, red),
+                        (Leader::Blue, blue),
+                        (Leader::Green, green),
+                        (Leader::Black, black),
+                    ];
+                    for (colour, flag) in offered {
+                        let real = ec.conflicts.iter().any(|c| c.conflict_leader == colour);
+                        assert_eq!(
+                            flag, real,
+                            "offered {colour:?}={flag} but the conflict set says {real} (seed {seed})"
+                        );
+                    }
+                    // Every conflict must be between two different players —
+                    // a leader never fights itself.
+                    for c in ec.conflicts.iter() {
+                        assert_ne!(
+                            c.attacker,
+                            c.defender,
+                            "a {colour:?} conflict has the same player on both sides (seed {seed})",
+                            colour = c.conflict_leader
+                        );
+                    }
+                    // And exactly one action per conflicting colour is legal.
+                    let legal: Vec<Leader> = crate::puct::legal_actions(&game)
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            Action::WarSelectLeader(l) => Some(l),
+                            _ => None,
+                        })
+                        .collect();
+                    for c in ec.conflicts.iter() {
+                        assert!(
+                            legal.contains(&c.conflict_leader),
+                            "conflict over {:?} offered no legal action (seed {seed})",
+                            c.conflict_leader
+                        );
+                    }
+                    checked += 1;
+                }
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "never reached a colour choice");
+    }
+}
+
+#[cfg(test)]
 mod seed_semantics_tests {
     use super::*;
     use crate::maps::MapSpec;
@@ -5850,6 +6015,56 @@ mod identity_hash_tests {
             n += 1;
         }
         assert!(n > 20, "test did not traverse far enough: {n}");
+    }
+}
+
+#[cfg(test)]
+mod split_rejoin_tests {
+    use super::*;
+
+    /// Rulebook L49: "A leader may not be removed to form two separate kingdoms
+    /// and placed to rejoin them in a single move."
+    ///
+    /// Built on the real board layout: two red tiles sit on either side of a
+    /// bridge square, with a leader on the bridge. Withdrawing the leader cuts
+    /// the group in two.
+    #[test]
+    fn leader_move_that_splits_and_rejoins_is_detected() {
+        let mut board = Board::new();
+        // Row 4 is open (no river) from column 0 to 12; row 3 is open from 4.
+        // A=(4,4), bridge=(4,5), B=(3,5). A and B are not adjacent.
+        board.set_tile_type(pos!(4, 4), TileType::Red);
+        board.set_tile_type(pos!(3, 5), TileType::Red);
+        board.set_leader(pos!(4, 5), Leader::Black);
+
+        // (3,4) is adjacent to both halves, so placing there rejoins them.
+        assert!(
+            board.move_would_split_and_rejoin(pos!(4, 5), pos!(3, 4)),
+            "a move that stitches the split halves back together must be caught"
+        );
+        // (4,3) touches only the left half: an ordinary relocation.
+        assert!(
+            !board.move_would_split_and_rejoin(pos!(4, 5), pos!(4, 3)),
+            "moving away without rejoining is legal"
+        );
+    }
+
+    /// A leader that is not the sole bridge can always be moved: removing it
+    /// leaves its kingdom connected, so L49 cannot apply.
+    #[test]
+    fn moving_a_non_bridge_leader_is_allowed() {
+        let mut board = Board::new();
+        // A ring of tiles around the leader square keeps the kingdom connected
+        // once the leader is lifted.
+        for p in [pos!(3, 4), pos!(3, 5), pos!(3, 6), pos!(4, 4), pos!(4, 6)] {
+            board.set_tile_type(p, TileType::Red);
+        }
+        board.set_leader(pos!(4, 5), Leader::Black);
+
+        assert!(
+            !board.move_would_split_and_rejoin(pos!(4, 5), pos!(5, 5)),
+            "removing a leader from a well-connected square cannot split anything"
+        );
     }
 }
 
