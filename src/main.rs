@@ -658,6 +658,7 @@ fn cmd_gen(args: &[String]) {
         learner,
         opponents,
         learner_seats,
+        record_stride: arg_u64(args, "--record-stride", 1) as u32,
     };
     let workers = if threads > 0 { threads } else { arena::worker_threads(games) };
     let pool_desc: Vec<String> = cfg

@@ -86,6 +86,13 @@ pub struct GenConfig {
     pub opponents: Vec<AgentSpec>,
     /// How many of the seats the learner takes (1..=players).
     pub learner_seats: u8,
+    /// Record 1 in every `record_stride` learner plies as a training row. Default
+    /// 1 = record every ply (the original behaviour). Larger strides give more
+    /// distinct positions per gradient step at the cost of breaking the
+    /// immediate value-target signal between adjacent plies. Empirical sweet
+    /// spot is 3–5 for AlphaZero-style games; we default to 1 to preserve the
+    /// existing data distribution.
+    pub record_stride: u32,
 }
 
 impl Default for GenConfig {
@@ -100,6 +107,7 @@ impl Default for GenConfig {
             learner: AgentSpec::heur(),
             opponents: vec![AgentSpec::heur()],
             learner_seats: 2,
+            record_stride: 1,
         }
     }
 }
@@ -185,7 +193,9 @@ fn play_game(
     }
     let mut samples: Vec<Sample> = Vec::new();
     let mut plies = 0u32;
+    let mut learner_plies = 0u32;
     let mut sv_sum = 0f64;
+    let stride = cfg.record_stride.max(1);
 
     while !state.state.is_empty() && plies < cfg.max_moves {
         let seat = match state.next_player().index() {
@@ -199,36 +209,44 @@ fn play_game(
         };
 
         if learner_seats[seat] {
-            features::extract(&state, &mut f);
-            // Keep the highest-visit moves; the tail carries no training signal.
-            let mut order: Vec<usize> = (0..r.root_actions.len()).collect();
-            order.sort_by(|&a, &b| {
-                r.target[b]
-                    .partial_cmp(&r.target[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let take = order.len().min(NACT);
-            let mut slots = Vec::with_capacity(take);
-            let mut pol = Vec::with_capacity(take);
-            for &i in order.iter().take(take) {
-                let idx = features::slot_indices(&features::slot_of(&r.root_actions[i]));
-                slots.push([idx.kind, idx.poscol, idx.kindcol, idx.mag]);
-                pol.push(r.target[i]);
-            }
-            let sum: f32 = pol.iter().sum();
-            if sum > 0.0 {
-                for p in pol.iter_mut() {
-                    *p /= sum;
+            // Record this position only every `record_stride` learner plies.
+            // Stride == 1 is the original behaviour (record every ply). Larger
+            // strides drop adjacent near-duplicate states; the first learner ply
+            // is always kept so the value-head TD bootstrap has a starting row.
+            let is_learner_record = learner_plies == 0 || learner_plies % stride == 0;
+            if is_learner_record {
+                features::extract(&state, &mut f);
+                // Keep the highest-visit moves; the tail carries no training signal.
+                let mut order: Vec<usize> = (0..r.root_actions.len()).collect();
+                order.sort_by(|&a, &b| {
+                    r.target[b]
+                        .partial_cmp(&r.target[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let take = order.len().min(NACT);
+                let mut slots = Vec::with_capacity(take);
+                let mut pol = Vec::with_capacity(take);
+                for &i in order.iter().take(take) {
+                    let idx = features::slot_indices(&features::slot_of(&r.root_actions[i]));
+                    slots.push([idx.kind, idx.poscol, idx.kindcol, idx.mag]);
+                    pol.push(r.target[i]);
                 }
+                let sum: f32 = pol.iter().sum();
+                if sum > 0.0 {
+                    for p in pol.iter_mut() {
+                        *p /= sum;
+                    }
+                }
+                sv_sum += r.value[seat] as f64;
+                samples.push(Sample {
+                    feats: f,
+                    slots,
+                    pol,
+                    search_value: r.value,
+                    to_play: seat as u8,
+                });
             }
-            sv_sum += r.value[seat] as f64;
-            samples.push(Sample {
-                feats: f,
-                slots,
-                pol,
-                search_value: r.value,
-                to_play: seat as u8,
-            });
+            learner_plies += 1;
         }
 
         if state.process(r.action).is_err() {

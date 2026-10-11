@@ -288,7 +288,8 @@ impl Textures {
         }
     }
 
-    fn draw(&self, game: &TnEGame, pos: Pos) {
+    /// The tile / monument / treasure art on a square, without any leader.
+    fn draw_tile(&self, game: &TnEGame, pos: Pos) {
         let texture = if game.board.get_monument(pos) {
             let m = game
                 .monuments
@@ -339,8 +340,14 @@ impl Textures {
         if let Some(t) = texture {
             self.draw_texture_at_grid(t, pos);
         }
-        // A leader's seat mark (bull/urn/lion/bow) identifies its owner, so the
-        // piece needs no separate seat badge. Draw it over any tile beneath.
+    }
+
+    /// The leader standing on a square, if any.
+    ///
+    /// Drawn separately from the tiles so the conflict warning can sit between
+    /// the two: the warning tile is opaque (it replaces the square's colour), so
+    /// it must go *under* the piece, while the war ring goes *over* it.
+    fn draw_leader(&self, game: &TnEGame, pos: Pos) {
         if game.board.get_leader(pos) != Leader::None {
             self.draw_leader_at_grid(game.board.get_leader(pos), game.board.get_player(pos), pos);
         }
@@ -413,15 +420,7 @@ impl GameUIState {
     fn draw(&self, game: &TnEGame) {
         self.draw_map();
 
-        // draw internal conflict, behind tiles
-        if let Some(conflict) = game.internal_conflict.as_ref() {
-            self.textures
-                .draw_texture_at_grid(self.textures.warning, conflict.attacker_pos);
-            self.textures
-                .draw_texture_at_grid(self.textures.warning, conflict.defender_pos);
-        }
-
-        // draw unification tile
+        // draw unification tile (under the pieces)
         if let Some(unification_tile_pos) = game
             .external_conflict
             .as_ref()
@@ -431,23 +430,41 @@ impl GameUIState {
                 .draw_texture_at_grid(self.textures.unification, unification_tile_pos);
         }
 
-        // draw external conflict, a black circle surrounding leaders
+        // draw the tiles (no leaders yet)
+        for x in 0..H {
+            for y in 0..W {
+                self.textures.draw_tile(game, pos!(x as u8, y as u8));
+            }
+        }
+
+        // Internal-conflict warnings sit between the tiles and the pieces: the
+        // warning is an opaque tile that replaces the square's colour, so it
+        // must be drawn over the tile but under the leader standing on it.
+        if let Some(conflict) = game.internal_conflict.as_ref() {
+            self.textures
+                .draw_texture_at_grid(self.textures.warning, conflict.attacker_pos);
+            self.textures
+                .draw_texture_at_grid(self.textures.warning, conflict.defender_pos);
+        }
+
+        // draw the leaders on top of the tiles and warnings
+        for x in 0..H {
+            for y in 0..W {
+                self.textures.draw_leader(game, pos!(x as u8, y as u8));
+            }
+        }
+
+        // draw external conflict, a ring around leaders
         //
         // Every leader in every live conflict is circled, not just the active
         // player's. A war is between two *other* seats often enough — the active
         // player places the joining tile — and circling only the seated
-        // player's leaders made those conflicts invisible on the board.
+        // player's leaders made those conflicts invisible on the board. The ring
+        // goes over the pieces: the leader disks are opaque, so a ring drawn
+        // first would be hidden.
         for pos in conflict_leader_positions(game) {
             self.textures
                 .draw_texture_at_grid(self.textures.circle, pos);
-        }
-
-        // draw the tiles
-
-        for x in 0..H {
-            for y in 0..W {
-                self.textures.draw(game, pos!(x as u8, y as u8));
-            }
         }
 
         // if we can take treasure, draw treasure tiles

@@ -472,6 +472,14 @@ Found while playing 4-player games. All display/interaction, no rules impact,
 except that the missing swap UI made a legal action unreachable and the missing
 leader-move UI exposed B15.
 
+- **Leaders already on the board could not be moved.** The hand offered only
+  leaders still off the board (`player.get_leader(leader).is_none()`), and no
+  click path picked a placed leader up, so after B15 made the *engine* able to
+  move a leader the human still could not — the other of the two "unreachable
+  action" gaps. Clicking one of your own placed leaders now picks it up
+  (ringed, with a status hint) and clicking a legal empty square next to a red
+  temple relocates it through the same `PlaceLeader` action the engine lifts.
+  Covered by `display_tests::clicking_your_own_placed_leader_picks_it_up_to_move`.
 - **Conflict panel showed only the first conflict**, and the circle overlay
   marked only the *active* player's leaders, so a war between two other seats
   was invisible and a colour that was in conflict looked as if it were not.
