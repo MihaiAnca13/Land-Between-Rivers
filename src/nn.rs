@@ -347,4 +347,32 @@ mod tests {
         assert!(o.policy.iter().all(|v| v.is_finite()));
         assert!(o.utility.iter().all(|v| (0.0..=1.0).contains(v)));
     }
+
+    /// Microbenchmark. Not a correctness test — prints how many ns each
+    /// single-sample forward costs so we can see whether `forward_batch` is
+    /// worth wiring up.
+    #[test]
+    #[ignore]
+    fn bench_single_forward() {
+        let n = Net::random(42);
+        let feat = [0.1f32; NFEAT];
+        let mut s = Scratch::default();
+        // Warmup
+        for _ in 0..1000 {
+            let _ = n.forward(&feat, &mut s);
+        }
+        let n_iters = 100_000;
+        let start = std::time::Instant::now();
+        for _ in 0..n_iters {
+            std::hint::black_box(n.forward(&feat, &mut s));
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "single forward: {} iters in {:?} = {:.0} ns/iter ({:.2} us)",
+            n_iters,
+            elapsed,
+            elapsed.as_nanos() as f64 / n_iters as f64,
+            elapsed.as_nanos() as f64 / n_iters as f64 / 1000.0,
+        );
+    }
 }
