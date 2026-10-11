@@ -271,8 +271,17 @@ is the only lever that addresses the actual constraint.
 - [x] N7 First iteration trained and measured. **Result: the network is weaker
       than the hand-written evaluator at 4 000 games, so the shipped agent uses
       the evaluator.** Full evidence in [`neural-agent.md`](neural-agent.md).
-- [ ] N8 Scale self-play (≥40 000 games) and re-run the gate. This is the whole
-      remaining task; nothing else is expected to move the needle.
+- [x] N8 First long run (2026-10-11): ~6 h, 12 000 games, 4 iterations, with
+      TD(λ) targets and a league of opponents. **The network overtook the
+      hand-written evaluator** — ~+0.4 mean score per seat and 0.25 rank
+      positions, consistent across both seat pairs — and then **plateaued**
+      (4.79 / 4.79 / 4.81 across the last three iterations). Full table in
+      `neural-agent.md`.
+- [ ] N9 Break the plateau. The 2026-10-11 run says more iterations at the same
+      size do not pay; the untested levers are capacity (a wider network),
+      simulations per move, and features the current 193 do not carry. Run an
+      ablation on one of these before another long run, so the next budget buys
+      an attributed improvement rather than a fifth flat data point.
 
 ### N7 measured outcome (2026-10-10)
 

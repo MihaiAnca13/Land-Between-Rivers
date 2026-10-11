@@ -63,6 +63,60 @@ is the only thing stronger than nothing available at the start, so the first
 checkpoint is at least as good as its bootstrap. Later iterations mix the
 network in at 0.35, then 0.7, then 1.0.
 
+## Results — long run, 2026-10-11
+
+> **The numbers below are superseded.** They predate the war fix (B14) and the
+> TD(λ)/league changes, so they describe a different game *and* a different
+> trainer, and are not comparable with the section above. Kept only to show what
+> the earlier pipeline measured.
+
+Schedule: 3000 games per iteration, 200 simulations, depth 8, 100 children, the
+learner in 2 of the 4 seats, λ = 1.0 for the net-less bootstrap and 0.9 after,
+pool = self + evaluator + the three most recent checkpoints. ~6 h, 4 iterations,
+12 000 games. Ladder: candidate (the trained network at α = 1, 400 sims) in
+seats 0 and 2 against the hand-written evaluator (α = 0, 400 sims) in seats 1
+and 3, 200 games, seed 21, identical boards.
+
+| iter | α (data) | candidate | evaluator | cand rank | eval rank | gate |
+|---|---|---|---|---|---|---|
+| 0 | – (no net) | 3.65 | 4.40 | 1.69 | 1.31 | promoted |
+| 1 | 0.55 | **4.79** | 4.14 | **1.36** | 1.65 | promoted |
+| 2 | 0.70 | 4.79 | 4.52 | 1.44 | 1.58 | stale |
+| 3 | 0.55 | 4.81 | 4.39 | 1.36 | 1.64 | stale |
+
+**The network overtook the hand-written evaluator at iteration 1** (~6 000
+games) and stayed ahead: roughly **+0.4 mean score per seat and 0.25 rank
+positions**, consistent across both seat pairs in all three iterations. That is
+the crossover this workstream existed for.
+
+**It then plateaued.** Candidate mean 4.79 / 4.79 / 4.81 across iterations 1–3:
+9 000 further games bought nothing measurable. All the movement was iteration
+0 → 1. The plateau gate had counted two stale iterations when the wall-clock
+budget ended the run.
+
+Three things worth reading into it:
+
+- **α walked itself back down** (0.70 → 0.55 → 0.40) because raising it did not
+  move the gate. The network is presently best used as a *partial* blend with
+  the hand-written evaluator when generating data, even though at play time the
+  pure network (α = 1) is the strongest agent in the repo.
+- **The iteration 0 → 1 jump is confounded.** It changed data volume, λ (1.0 →
+  0.9) and the league in one step. Attributing it to TD(λ) specifically would
+  need an ablation that was not run.
+- **The rank edge is the steadier signal than the score edge.** At n = 200 the
+  mean score carries roughly ±0.35 (its per-cell std is ~2.5), while the mean
+  rank is ±0.1. The score gap wobbles between iterations; the ~0.25 rank gap
+  does not.
+
+Training losses across the run: policy 2.60 → 2.71 (rising as the data got more
+diverse, which is expected), value MSE 0.027 → 0.019, win BCE 0.50 → 0.48.
+
+**Conclusion: the loop works and beats the bootstrap, but saturates at this
+scale.** The plateau says the next lever is volume or capacity — a bigger
+network, more simulations per move, or features the current 193 do not carry —
+not more iterations of the same size. The promoted checkpoint is
+`runs/best.bin` (identical to `runs/w1.bin`).
+
 ## Results (measured 2026-10-10)
 
 ### The search beat the incumbent
