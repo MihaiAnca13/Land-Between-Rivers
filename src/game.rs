@@ -385,6 +385,264 @@ impl TnEGame {
     }
 }
 
+/// A conflict as it stands right now, for display.
+///
+/// The stored `Conflict` keeps base strengths snapshotted when the war opened,
+/// which is not what the verdict uses — the resolution recounts the tiles of the
+/// conflict colour in each leader's kingdom at the moment it fights, because an
+/// earlier colour's discard can have split a kingdom (rulebook L76). A UI that
+/// showed the snapshot would sometimes show a different winner from the one the
+/// game picks, so the strengths here are recomputed the same way the resolution
+/// recomputes them.
+#[derive(Clone, Copy, Debug)]
+pub struct ConflictStanding {
+    pub colour: TileType,
+    pub is_internal: bool,
+    pub attacker: Player,
+    pub attacker_base: u8,
+    pub attacker_support: u8,
+    pub attacker_sent: bool,
+    pub defender: Player,
+    pub defender_base: u8,
+    pub defender_support: u8,
+    pub defender_sent: bool,
+}
+
+impl ConflictStanding {
+    pub fn attacker_total(&self) -> u8 {
+        self.attacker_base + self.attacker_support
+    }
+    pub fn defender_total(&self) -> u8 {
+        self.defender_base + self.defender_support
+    }
+
+    /// Who wins if the war ended now. The attacker must strictly exceed; a tie
+    /// goes to the defender (rulebook L71, "exceeds").
+    pub fn leader(&self) -> Player {
+        if self.attacker_total() > self.defender_total() {
+            self.attacker
+        } else {
+            self.defender
+        }
+    }
+}
+
+impl TnEGame {
+    /// Every conflict currently on the board, in resolution order.
+    pub fn conflict_standings(&self) -> Vec<ConflictStanding> {
+        let mut out = Vec::new();
+
+        let count_in_kingdom = |at: Pos, t: TileType| -> u8 {
+            // As in the resolution: measure each leader's own kingdom, not the
+            // one produced by treating the pending unification tile as a tile.
+            let k = self
+                .board
+                .find_kingdom_excluding(at, self.board.unification_tile);
+            let bb = match t {
+                TileType::Red => k.map & self.board.red_tiles,
+                TileType::Blue => k.map & self.board.blue_tiles,
+                TileType::Green => k.map & self.board.green_tiles,
+                TileType::Black => k.map & self.board.black_tiles,
+                TileType::Empty => Bitboard::new(),
+            };
+            bb.count_ones()
+        };
+        // A revolt is fought with temples next to the leader (L50-54).
+        let adjacent_temples = |at: Pos| -> u8 { (at.neighbors() & self.board.red_tiles).count_ones() };
+
+        let mut push = |c: &Conflict, internal: bool| {
+            let (ab, db) = if internal {
+                (adjacent_temples(c.attacker_pos), adjacent_temples(c.defender_pos))
+            } else {
+                let col = c.conflict_leader.as_tile_type();
+                (count_in_kingdom(c.attacker_pos, col), count_in_kingdom(c.defender_pos, col))
+            };
+            out.push(ConflictStanding {
+                colour: c.conflict_leader.as_tile_type(),
+                is_internal: internal,
+                attacker: c.attacker,
+                attacker_base: ab,
+                attacker_support: c.attacker_support,
+                attacker_sent: c.attacker_sent_support,
+                defender: c.defender,
+                defender_base: db,
+                defender_support: c.defender_support,
+                defender_sent: c.defender_sent_support,
+            });
+        };
+
+        if let Some(c) = self.internal_conflict.as_ref() {
+            push(c, true);
+        }
+        if let Some(ec) = self.external_conflict.as_ref() {
+            for c in ec.conflicts.iter() {
+                push(c, false);
+            }
+        }
+        out
+    }
+}
+
+impl TnEGame {
+    /// A hash covering *every* field that can affect future play.
+    ///
+    /// Distinct from `compute_zobrist_hash`, which is tuned for search and skips
+    /// some rarely-changing state (treasure positions, monument list, the RNG
+    /// stream). Both are 64-bit, so neither is collision-free — but a search
+    /// that reuses a node keyed on identity cannot tolerate a collision in the
+    /// fields it omits, so the tree-reuse path gets its own complete hash.
+    /// Verified against a full structural comparison in `identity_matches`.
+    pub fn identity_hash(&self) -> u64 {
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut mix = |v: u64| {
+            h ^= v.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_add(h << 6).wrapping_add(h >> 2);
+            h = h.wrapping_mul(0x100000001B3);
+        };
+        for bb in [
+            &self.board.red_tiles,
+            &self.board.blue_tiles,
+            &self.board.green_tiles,
+            &self.board.black_tiles,
+            &self.board.catastrophes,
+            &self.board.monuments,
+            &self.board.treasures,
+            &self.board.river,
+            &self.board.leader_red,
+            &self.board.leader_blue,
+            &self.board.leader_green,
+            &self.board.leader_black,
+            &self.board.players[0],
+            &self.board.players[1],
+            &self.board.players[2],
+            &self.board.players[3],
+        ] {
+            for &w in bb.0 .0.iter() {
+                mix(w);
+            }
+        }
+        mix(self.board.width as u64);
+        mix(self.board.height as u64);
+        mix(match self.board.unification_tile {
+            Some(p) => (p.x as u64) << 8 | p.y as u64,
+            None => u64::MAX,
+        });
+        mix(self.num_players as u64);
+        for i in 0..self.num_players as usize {
+            let ps = &self.players.0[i];
+            for l in [
+                ps.placed_red_leader,
+                ps.placed_blue_leader,
+                ps.placed_green_leader,
+                ps.placed_black_leader,
+            ] {
+                mix(match l {
+                    Some(p) => (p.x as u64) << 8 | p.y as u64,
+                    None => u64::MAX,
+                });
+            }
+            mix(ps.hand_red as u64);
+            mix(ps.hand_blue as u64);
+            mix(ps.hand_green as u64);
+            mix(ps.hand_black as u64);
+            mix(ps.score_red as u64);
+            mix(ps.score_blue as u64);
+            mix(ps.score_green as u64);
+            mix(ps.score_black as u64);
+            mix(ps.score_treasure as u64);
+            mix(ps.num_catastrophes as u64);
+        }
+        for m in &self.monuments {
+            mix(m.monument_type as u64);
+            mix((m.pos_top_left.x as u64) << 8 | m.pos_top_left.y as u64);
+        }
+        for m in &self.available_monuments {
+            mix(*m as u64);
+        }
+        mix(self.bag.red as u64);
+        mix(self.bag.blue as u64);
+        mix(self.bag.green as u64);
+        mix(self.bag.black as u64);
+        for (i, s) in self.state.iter().enumerate() {
+            mix((*s as u64) << 8 | i as u64);
+        }
+        for (i, (p, a)) in self.play_action_stack.iter().enumerate() {
+            mix((p.index().map(|x| x as u64 + 1).unwrap_or(0)) << 16 | i as u64);
+            match a {
+                PlayerAction::AddSupport(t) => mix(1 << 32 | *t as u64),
+                PlayerAction::SelectLeader {
+                    red,
+                    blue,
+                    green,
+                    black,
+                } => {
+                    mix(2 << 32
+                        | (*red as u64)
+                        | ((*blue as u64) << 1)
+                        | ((*green as u64) << 2)
+                        | ((*black as u64) << 3))
+                }
+                PlayerAction::Normal => mix(3 << 32),
+                PlayerAction::TakeTreasure(v) => {
+                    mix(4 << 32 | v.len() as u64);
+                    for p in v {
+                        mix((p.x as u64) << 8 | p.y as u64);
+                    }
+                }
+                PlayerAction::BuildMonument(p, v) => {
+                    mix(5 << 32 | ((p.x as u64) << 8 | p.y as u64));
+                    for m in v {
+                        mix(*m as u64);
+                    }
+                }
+            }
+        }
+        mix(self.player_turn.index().map(|i| i as u64 + 1).unwrap_or(0));
+        mix(self.last_player.index().map(|i| i as u64 + 1).unwrap_or(0));
+        mix(self.last_player_normal_action.index().map(|i| i as u64 + 1).unwrap_or(0));
+        mix(self.last_action_player.index().map(|i| i as u64 + 1).unwrap_or(0));
+        mix(self.start_player.index().map(|i| i as u64 + 1).unwrap_or(0));
+        if let Some(c) = &self.internal_conflict {
+            mix(c.conflict_leader as u64);
+            mix(c.attacker.index().map(|i| i as u64 + 1).unwrap_or(0));
+            mix(c.defender.index().map(|i| i as u64 + 1).unwrap_or(0));
+            mix(c.attacker_support as u64);
+            mix(c.defender_support as u64);
+            mix(c.attacker_sent_support as u64);
+            mix(c.defender_sent_support as u64);
+            mix((c.attacker_pos.x as u64) << 8 | c.attacker_pos.y as u64);
+            mix((c.defender_pos.x as u64) << 8 | c.defender_pos.y as u64);
+            mix(c.attacker_base_strength as u64);
+            mix(c.defender_base_strength as u64);
+            mix(c.is_internal as u64);
+        } else {
+            mix(0xDEAD);
+        }
+        if let Some(e) = &self.external_conflict {
+            mix(e.unification_tile_type as u64);
+            mix((e.unification_tile_pos.x as u64) << 8 | e.unification_tile_pos.y as u64);
+            mix(e.conflicts.len() as u64);
+            for c in e.conflicts.iter() {
+                mix(c.conflict_leader as u64);
+                mix(c.attacker.index().map(|i| i as u64 + 1).unwrap_or(0));
+                mix(c.defender.index().map(|i| i as u64 + 1).unwrap_or(0));
+                mix(c.attacker_support as u64);
+                mix(c.defender_support as u64);
+                mix(c.attacker_sent_support as u64);
+                mix(c.defender_sent_support as u64);
+                mix((c.attacker_pos.x as u64) << 8 | c.attacker_pos.y as u64);
+                mix((c.defender_pos.x as u64) << 8 | c.defender_pos.y as u64);
+                mix(c.attacker_base_strength as u64);
+                mix(c.defender_base_strength as u64);
+                mix(c.is_internal as u64);
+            }
+        } else {
+            mix(0xBEEF);
+        }
+        mix(self.rng.0);
+        h
+    }
+}
+
 impl TnEGame {
     /// Validate a single action, computing the kingdom count for it.
     ///
@@ -793,7 +1051,10 @@ impl TnEGame {
                         // is now.
                         let colour = c.conflict_leader.as_tile_type();
                         let count_in_kingdom = |board: &Board, at: Pos, t: TileType| -> u8 {
-                            let k = board.find_kingdom(at, &mut Bitboard::new());
+                            // Exclude the unification tile: it is connectable while
+                            // the war is pending, which would make both leaders share
+                            // one kingdom and both counts identical.
+                            let k = board.find_kingdom_excluding(at, board.unification_tile);
                             let bb = match t {
                                 TileType::Red => k.map & board.red_tiles,
                                 TileType::Blue => k.map & board.blue_tiles,
@@ -2664,16 +2925,34 @@ impl Board {
     }
 
     pub fn find_kingdom(&self, pos: Pos, visited: &mut Bitboard) -> Kingdom {
+        self.find_kingdom_with(pos, self.connectable_bitboard(), visited)
+    }
+
+    /// The kingdom containing `pos`, computed as though `ignore` were empty.
+    ///
+    /// While a war is pending, the unification tile counts as connectable, so
+    /// every other query sees the two kingdoms as one. The strength comparison
+    /// (rulebook L70-71) must measure each leader's *own* kingdom, before the
+    /// join — counting the joined kingdom makes both sides identical and leaves
+    /// wars decided by support tiles alone.
+    pub fn find_kingdom_excluding(&self, pos: Pos, ignore: Option<Pos>) -> Kingdom {
+        let mut connectable = self.connectable_bitboard();
+        if let Some(p) = ignore {
+            connectable.reset(p);
+        }
+        self.find_kingdom_with(pos, connectable, &mut Bitboard::new())
+    }
+
+    fn find_kingdom_with(&self, pos: Pos, connectable: Bitboard, visited: &mut Bitboard) -> Kingdom {
         let mut kingdom = Kingdom::default();
 
         // Use fast bitboard flood-fill instead of stack-based approach
-        let connectable = self.connectable_bitboard();
         let start = pos.mask() & connectable;
-        
+
         if start.0.is_zero() {
             return kingdom;
         }
-        
+
         let mut map = start;
         loop {
             let expanded = map.dilate() & connectable;
@@ -2683,7 +2962,7 @@ impl Board {
             }
             map = new_map;
         }
-        
+
         *visited |= map;
         kingdom.map = map;
 
@@ -5050,6 +5329,375 @@ mod tests {
     }
 }
 #[cfg(test)]
+mod interactive_input_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// The answers the desktop UI can send for the two decision phases that are
+    /// not "click a piece on the board": committing tiles in a war, and building
+    /// or declining a monument.
+    ///
+    /// Both were previously unreachable from the UI — the monument decision had
+    /// no handler at all and tile commitment was an undocumented number key — so
+    /// this asserts the engine accepts exactly the range the UI offers, and
+    /// rejects what it must not offer. A war in T&E is decided by tile counts,
+    /// so an off-by-one here silently hands games away.
+    #[test]
+    fn war_and_monument_decisions_accept_what_the_ui_can_send() {
+        let mut saw_support = 0;
+        let mut saw_monument = 0;
+
+        // Driven by the real agent rather than arbitrary moves: conflicts are the
+        // interesting states and a random walk mostly avoids them.
+        'seeds: for seed in [20261u64, 7, 99, 1234] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig {
+                    sims: 40,
+                    ..Default::default()
+                },
+                seed,
+            );
+            for _ in 0..3000 {
+                if game.state.is_empty() {
+                    continue 'seeds;
+                }
+                let state = game.next_state();
+                match game.next_action() {
+                    PlayerAction::AddSupport(colour) => {
+                        saw_support += 1;
+                        let have = game.players.get(game.next_player()).get_hand(colour);
+                        // Every count from 0 to what you hold must be legal...
+                        for n in 0..=have {
+                            assert!(
+                                game.validate_action(Action::AddSupport(n), state).is_ok(),
+                                "AddSupport({n}) rejected while holding {have} {colour:?}"
+                            );
+                        }
+                        // ...and one more than you hold must not be.
+                        assert!(
+                            game.validate_action(Action::AddSupport(have + 1), state).is_err(),
+                            "AddSupport({}) accepted while holding only {have}",
+                            have + 1
+                        );
+                    }
+                    PlayerAction::BuildMonument(_, avail) => {
+                        saw_monument += 1;
+                        assert!(!avail.is_empty(), "monument decision with no options");
+                        for m in avail.iter() {
+                            assert!(
+                                game.validate_action(Action::BuildMonument(*m), state).is_ok(),
+                                "offered {m:?} but the engine rejects it"
+                            );
+                        }
+                        assert!(
+                            game.validate_action(Action::DeclineMonument, state).is_ok(),
+                            "declining a monument must always be legal"
+                        );
+                    }
+                    _ => {}
+                }
+
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    continue 'seeds;
+                };
+                if game.process(pick).is_err() {
+                    continue 'seeds;
+                }
+            }
+        }
+
+        assert!(saw_support > 0, "never reached a tile-commitment decision");
+        assert!(saw_monument > 0, "never reached a monument decision");
+    }
+}
+
+#[cfg(test)]
+mod war_strength_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// Each side of a war is measured by the tiles of the conflict colour **in
+    /// its own kingdom** (rulebook L70-71). While a war is pending the
+    /// unification tile is connectable, so a plain kingdom lookup merges the two
+    /// and both counts come out identical — which silently made every war a
+    /// base-strength tie decided by support tiles alone.
+    ///
+    /// Before the first support is committed nothing has resolved, so the live
+    /// count must equal the strength recorded when the war opened (which was
+    /// taken from the two separate kingdoms). This is exactly the assertion that
+    /// fails if the unification tile is counted.
+    #[test]
+    fn live_war_strength_equals_the_opening_snapshot() {
+        let mut checked = 0;
+        for seed in [20261u64, 7, 99, 1234, 5, 4242] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig { sims: 40, ..Default::default() },
+                seed,
+            );
+            for _ in 0..4000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                if let (PlayerAction::AddSupport(colour), Some(ec)) =
+                    (game.next_action(), game.external_conflict.as_ref())
+                {
+                    if let Some(c) = ec
+                        .conflicts
+                        .iter()
+                        .find(|c| c.conflict_leader.as_tile_type() == colour)
+                    {
+                        // Only meaningful before anything resolves.
+                        if !c.attacker_sent_support && !c.defender_sent_support {
+                            let s = game
+                                .conflict_standings()
+                                .into_iter()
+                                .find(|s| !s.is_internal && s.colour == colour)
+                                .expect("the war being fought must be reported");
+                            assert_eq!(
+                                s.attacker_base, c.attacker_base_strength,
+                                "attacker strength disagrees with the opening snapshot (seed {seed})"
+                            );
+                            assert_eq!(
+                                s.defender_base, c.defender_base_strength,
+                                "defender strength disagrees with the opening snapshot (seed {seed})"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "never observed a war opening");
+    }
+
+    /// And the two leaders must genuinely be in different kingdoms, otherwise
+    /// the counts above agreeing proves nothing.
+    #[test]
+    fn the_two_sides_of_a_war_are_different_kingdoms() {
+        let mut checked = 0;
+        for seed in [20261u64, 7, 99, 1234] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig { sims: 40, ..Default::default() },
+                seed,
+            );
+            for _ in 0..4000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                if let Some(ec) = game.external_conflict.as_ref() {
+                    let exclude = game.board.unification_tile;
+                    for c in ec.conflicts.iter() {
+                        let a = game.board.find_kingdom_excluding(c.attacker_pos, exclude).map;
+                        let d = game.board.find_kingdom_excluding(c.defender_pos, exclude).map;
+                        assert!(
+                            (a.0 & d.0).is_zero(),
+                            "the two sides of a war share a kingdom (seed {seed})"
+                        );
+                        // ...and they *do* share one if the unification tile is
+                        // counted, which is the bug this guards.
+                        let am = game.board.find_kingdom(c.attacker_pos, &mut Bitboard::new()).map;
+                        let dm = game.board.find_kingdom(c.defender_pos, &mut Bitboard::new()).map;
+                        assert!(
+                            !(am.0 & dm.0).is_zero(),
+                            "expected the pending unification tile to merge the kingdoms"
+                        );
+                        checked += 1;
+                    }
+                }
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "never observed a war");
+    }
+}
+
+#[cfg(test)]
+mod seed_semantics_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    fn opening_hand(g: &TnEGame) -> [u8; 8] {
+        let p = &g.players.0[0];
+        [
+            p.hand_red,
+            p.hand_black,
+            p.hand_green,
+            p.hand_blue,
+            p.score_red,
+            p.score_black,
+            p.hand_sum(),
+            g.bag().sum(),
+        ]
+    }
+
+    /// `(map, players, seed)` fully determines a game — that is the engine's
+    /// contract and the reason every harness is reproducible.
+    ///
+    /// It is also why the interactive commands must not pass a constant seed:
+    /// `play` used to default `--seed` to 7, so every launch dealt the identical
+    /// game. Determinism is a feature for a test and a bug for a player.
+    #[test]
+    fn the_seed_is_the_only_thing_that_decides_the_deal() {
+        let a = MapSpec::default_map().start_game(4, 7);
+        let b = MapSpec::default_map().start_game(4, 7);
+        let c = MapSpec::default_map().start_game(4, 8);
+        assert_eq!(opening_hand(&a), opening_hand(&b), "same seed must deal the same game");
+        assert_ne!(opening_hand(&a), opening_hand(&c), "a different seed must deal a different game");
+    }
+}
+
+#[cfg(test)]
+mod conflict_display_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// The tie rule is what decides close wars and the whole reason a defender
+    /// can "lose with equal strength". The attacker must strictly exceed.
+    #[test]
+    fn attacker_must_exceed_a_tie_goes_to_the_defender() {
+        let base = ConflictStanding {
+            colour: TileType::Green,
+            is_internal: false,
+            attacker: Player::Player1,
+            attacker_base: 2,
+            attacker_support: 0,
+            attacker_sent: true,
+            defender: Player::Player2,
+            defender_base: 1,
+            defender_support: 1,
+            defender_sent: true,
+        };
+        assert_eq!(base.attacker_total(), 2);
+        assert_eq!(base.defender_total(), 2);
+        assert_eq!(base.leader(), Player::Player2, "2 vs 2 must go to the defender");
+
+        let ahead = ConflictStanding {
+            attacker_support: 1,
+            ..base
+        };
+        assert_eq!(ahead.leader(), Player::Player1, "3 vs 2 must go to the attacker");
+    }
+
+    /// Which leaders are on the board, indexed `[seat][leader]`.
+    fn leader_snapshot(g: &TnEGame) -> Vec<Option<Pos>> {
+        let mut v = Vec::with_capacity(16);
+        for i in 0..4 {
+            let p = Player::from_index(i);
+            for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
+                v.push(g.players.get(p).get_leader(l));
+            }
+        }
+        v
+    }
+
+    /// Index into `leader_snapshot`'s per-seat order [Red, Blue, Green, Black].
+    fn leader_slot(colour: TileType) -> usize {
+        match colour {
+            TileType::Red => 0,
+            TileType::Blue => 1,
+            TileType::Green => 2,
+            _ => 3,
+        }
+    }
+
+    /// The conflict panel is only useful if it agrees with the game. Every war
+    /// is decided by the final support commitment, so this reads that
+    /// commitment, computes the verdict from `conflict_standings` exactly as the
+    /// panel would, and checks the leader the game removes is the one the panel
+    /// called the loser.
+    #[test]
+    fn standings_agree_with_the_resolved_war() {
+        let mut checked = 0;
+        for seed in [20261u64, 7, 99, 1234] {
+            let mut game = MapSpec::default_map().start_game(4, seed);
+            let mut agent = crate::puct::Puct::new(
+                crate::puct::PuctConfig { sims: 40, ..Default::default() },
+                seed,
+            );
+            for _ in 0..4000 {
+                if game.state.is_empty() {
+                    break;
+                }
+                let pending = game.next_player();
+                let pending_action = game.next_action();
+
+                // What the panel says, but only when this action is the one that
+                // decides it: a war resolves when the *second* side commits, so
+                // the attacker's first commitment must not be treated as a verdict.
+                let call = match (&pending_action, game.conflict_standings().as_slice()) {
+                    (PlayerAction::AddSupport(colour), cs) => cs
+                        .iter()
+                        .find(|c| !c.is_internal && c.colour == *colour)
+                        .copied()
+                        .filter(|c| {
+                            if pending == c.attacker {
+                                c.defender_sent
+                            } else {
+                                c.attacker_sent
+                            }
+                        }),
+                    _ => None,
+                };
+
+                let before = leader_snapshot(&game);
+                let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
+                    break;
+                };
+                if game.process(pick).is_err() {
+                    break;
+                }
+                let after = leader_snapshot(&game);
+
+                if let (Some(c), Action::AddSupport(n)) = (call, pick) {
+                    let committer = if pending == c.attacker {
+                        (c.attacker_base + c.attacker_support + n, c.defender_base + c.defender_support)
+                    } else {
+                        (c.attacker_base + c.attacker_support, c.defender_base + c.defender_support + n)
+                    };
+                    let (ap, dp) = committer;
+                    // Attacker must strictly exceed; equal goes to the defender.
+                    let predicted = if ap > dp { c.attacker } else { c.defender };
+                    let loser = if predicted == c.attacker { c.defender } else { c.attacker };
+
+                    let idx = loser.index().unwrap() as usize * 4 + leader_slot(c.colour);
+                    assert!(
+                        before[idx].is_some() && after[idx].is_none(),
+                        "panel implied {:?} loses ({ap} vs {dp} for {:?}), but that leader \
+                         is still on the board",
+                        loser,
+                        c.colour,
+                    );
+                    // And the winner's leader must survive.
+                    let widx = predicted.index().unwrap() as usize * 4 + leader_slot(c.colour);
+                    assert!(
+                        after[widx].is_some(),
+                        "panel implied {:?} wins but its {:?} leader left the board",
+                        predicted,
+                        c.colour,
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "never observed a resolved war");
+    }
+}
+
+#[cfg(test)]
 mod multiplayer_tests {
     use super::*;
 
@@ -5173,3 +5821,35 @@ mod multiplayer_tests {
         assert_eq!(c.defender, Player::Player1);
     }
 }
+
+#[cfg(test)]
+mod identity_hash_tests {
+    use super::*;
+    use crate::maps::MapSpec;
+
+    /// The tree-reuse path keys on this hash, so a collision between two
+    /// different positions is not a performance bug — it makes the search
+    /// continue from a subtree describing a game that is no longer being played.
+    #[test]
+    fn identity_hash_separates_reachable_states() {
+        let mut g = MapSpec::default_map().start_game(4, 99);
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0;
+        for _ in 0..60 {
+            if g.state.is_empty() {
+                break;
+            }
+            let h = g.identity_hash();
+            assert!(seen.insert(h), "identity_hash collided after {n} plies");
+            let actions = crate::puct::legal_actions(&g);
+            if actions.is_empty() {
+                break;
+            }
+            let pick = actions[n % actions.len()];
+            g.process(pick).expect("legal action failed");
+            n += 1;
+        }
+        assert!(n > 20, "test did not traverse far enough: {n}");
+    }
+}
+

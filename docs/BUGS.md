@@ -378,6 +378,54 @@ both halves reverted.
 
 ---
 
+## B14 — wars were decided by support tiles alone **[FIXED]**
+
+Violates rulebook L70-71:
+> The attacker wins if the number of tiles of that color **in their kingdom**
+> and that they added beside the board exceeds the number of tiles of that
+> color in the defender's kingdom and that the defender added.
+
+**The defect.** While a war is pending, `Board::is_connectable` and
+`connectable_bitboard` treat the unification tile's square as connectable
+(`src/game.rs`). That is correct for geometry — the tile is about to join the
+two kingdoms — but the strength comparison asks for *each leader's own kingdom*,
+and by then a plain `find_kingdom` walks through the unification square and
+returns **one merged kingdom for both leaders**. Both sides therefore counted
+every tile of the conflict colour on the board, the base strengths were always
+equal, and every war came down to the committed support tiles.
+
+Measured before the fix, via `conflict_standings` on real wars:
+
+```
+colour=Black  attacker=Player4(base 12) defender=Player2(base 12)
+colour=Green  attacker=Player1(base 21) defender=Player2(base 21)
+colour=Green  attacker=Player4(base 23) defender=Player1(base 23)
+```
+
+Equal in every case. A defender with a large kingdom who committed nothing could
+lose to an attacker who committed a single tile — which is what a player
+reported, and the reason the bug was found at all.
+
+**The fix.** `Board::find_kingdom_excluding(pos, ignore)` computes the kingdom
+as though a square were empty, and both the resolution's strength count and
+`TnEGame::conflict_standings` pass the unification tile. Disintegration (L73)
+still uses the merged kingdom, which is what L73 means.
+
+Regression tests, both confirmed to fail with the fix reverted:
+`live_war_strength_equals_the_opening_snapshot` (live count must equal the
+strength recorded from the two separate kingdoms when the war opened) and
+`the_two_sides_of_a_war_are_different_kingdoms` (which asserts *both* that they
+are separate when the unification tile is excluded and that they are merged when
+it is not — so the bug cannot come back quietly).
+
+**Consequence for the record.** Every strength measurement in
+`PRD-AI-STRENGTH.md` and `neural-agent.md` was taken on the buggy game, where
+wars are a pure support-tile race. They are not comparable with anything
+measured after this fix, in the same way the earlier rules-bug campaign
+invalidated its predecessors. Re-measure before quoting any ladder number.
+
+---
+
 ## Deliberately not changing (recorded so it is a decision)
 
 - **`expected_final_score` / `modern_value`** (`src/eval.rs`): the bag-aware
