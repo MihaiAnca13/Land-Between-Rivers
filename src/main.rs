@@ -6,6 +6,7 @@ use game::Leader;
 use game::Movement;
 use game::Pos;
 use game::TileType;
+use history::GameDump;
 use history::HistoryBuffer;
 use minimax::perft;
 use minimax::Game;
@@ -139,6 +140,10 @@ fn main() {
         }
         #[cfg(feature = "game")]
         "view_custom" => view_custom(),
+        "inspect" => {
+            let path = args.get(2).cloned().expect("usage: inspect <dump.json>");
+            inspect_dump(&path);
+        }
         "test" => test_play(),
         "perft" => test_perft(),
         _ => {
@@ -148,6 +153,7 @@ fn main() {
                  \x20         head-to-head [--games G --sims K --depth D --seed S --time-ms MS --max-depth D --max-children K --scale X --shallow-depth N --opponent negamax|random]\n\
                  \x20         eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
                  \x20         play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
+                 \x20         inspect FILE (diagnose a dump written with the D key)\n\
                  \x20         test | perft | view"
             );
             std::process::exit(2);
@@ -1100,6 +1106,162 @@ pub fn view_custom() {
 pub fn view_history_json(path: &str) {
     let buf = HistoryBuffer::load(path).unwrap();
     visualizer::history_viewer(buf.history);
+}
+
+/// Headless diagnosis of a snapshot written by the in-game `D` key.
+///
+/// Prints whose decision the engine is waiting on, every legal action for that
+/// seat, and the board itself. The decisive line is the legal-action count: a
+/// non-Normal pending state whose generator yields nothing, or a Normal state
+/// with no placement, is a stuck position and the dump says so outright.
+fn inspect_dump(path: &str) {
+    let dump = GameDump::load(path).unwrap_or_else(|e| {
+        eprintln!("could not load dump {path}: {e}");
+        std::process::exit(1);
+    });
+    let game = &dump.game;
+
+    println!("dump: {path}");
+    if !dump.note.is_empty() {
+        println!("note: {}", dump.note);
+    }
+    println!(
+        "seats: {}   human: {:?}   self_play: {}",
+        game.num_players, dump.human_seat, dump.self_play
+    );
+    println!(
+        "state: {:?}   turn_player: {:?}   next_player: {:?}",
+        game.next_state(),
+        game.turn_player(),
+        game.next_player()
+    );
+    println!("next_action: {:?}", game.next_action());
+    println!(
+        "ui: swap_mode={} catastrophe_mode={} pending_support={:?} selected={:?}",
+        dump.swap_mode, dump.catastrophe_mode, dump.pending_support, dump.selected
+    );
+    println!("action_stack: {:?}", game.play_action_stack);
+    println!("game state stack: {:?}", game.state);
+
+    let actions = puct::legal_actions(game);
+    println!(
+        "\nlegal actions for {:?} ({}):",
+        game.next_player(),
+        actions.len()
+    );
+    for a in actions.iter().take(60) {
+        println!("  {a:?}");
+    }
+    if actions.is_empty() {
+        println!("  *** NO LEGAL ACTION — the position is stuck ***");
+    }
+
+    let standings = game.conflict_standings();
+    if !standings.is_empty() {
+        println!("\nconflicts:");
+        for c in standings.iter() {
+            println!("  {c:?}");
+        }
+    }
+    println!(
+        "internal_conflict: {:?}\nexternal_conflict: {:?}",
+        game.internal_conflict, game.external_conflict
+    );
+
+    println!("\nhands / scores:");
+    for p in [
+        Player::Player1,
+        Player::Player2,
+        Player::Player3,
+        Player::Player4,
+    ] {
+        if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
+            continue;
+        }
+        let ps = game.players.get(p);
+        println!(
+            "  {:?}: hand R{} B{} G{} K{}   score R{} B{} G{} K{} +{} = {}   catastrophes {}",
+            p,
+            ps.get_hand(TileType::Red),
+            ps.get_hand(TileType::Blue),
+            ps.get_hand(TileType::Green),
+            ps.get_hand(TileType::Black),
+            ps.score_red,
+            ps.score_blue,
+            ps.score_green,
+            ps.score_black,
+            ps.score_treasure,
+            ps.calculate_score(),
+            ps.num_catastrophes,
+        );
+    }
+
+    println!("\nboard (tile then leader; .=empty ~=river):");
+    println!("{}", render_board(game));
+}
+
+/// A compact text rendering of the board, one character per tile and one per
+/// leader, so a snapshot is readable without the window.
+fn render_board(game: &TnEGame) -> String {
+    let w = game.board.width as usize;
+    let h = game.board.height as usize;
+    let mut out = String::new();
+
+    out.push_str("   ");
+    for y in 0..w {
+        out.push_str(&format!("{:>2}", (b'A' + y as u8) as char));
+    }
+    out.push('\n');
+
+    for x in 0..h {
+        out.push_str(&format!("{:>2} ", x + 1));
+        for y in 0..w {
+            let pos = Pos {
+                x: x as u8,
+                y: y as u8,
+            };
+            let tile = match game.board.get_tile_type(pos) {
+                TileType::Red => 'R',
+                TileType::Blue => 'B',
+                TileType::Green => 'G',
+                TileType::Black => 'K',
+                TileType::Empty => {
+                    if game.board.river.get(pos) {
+                        '~'
+                    } else {
+                        '.'
+                    }
+                }
+            };
+            let leader = match game.board.get_leader(pos) {
+                Leader::Red => 'r',
+                Leader::Blue => 'b',
+                Leader::Green => 'g',
+                Leader::Black => 'k',
+                Leader::None => ' ',
+            };
+            out.push(tile);
+            out.push(leader);
+        }
+        out.push('\n');
+    }
+
+    let treasures: Vec<String> = game.board.treasures.iter().map(|p| p.to_string()).collect();
+    let monuments: Vec<String> = game
+        .monuments
+        .iter()
+        .map(|m| format!("{:?}@{}", m.monument_type, m.pos_top_left))
+        .collect();
+    let catastrophes: Vec<String> = game
+        .board
+        .catastrophes
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    out.push_str(&format!("treasures: {}\n", treasures.join(" ")));
+    out.push_str(&format!("monuments: {}\n", monuments.join(" ")));
+    out.push_str(&format!("catastrophes: {}\n", catastrophes.join(" ")));
+    out
 }
 
 fn test_play() {

@@ -1,4 +1,5 @@
 use crate::az::{AzAgent, AzConfig};
+use crate::history::GameDump;
 use crate::nn::Net;
 use macroquad::{miniquad::conf::Icon, prelude::*};
 use std::time::Instant;
@@ -30,17 +31,22 @@ const LOGICAL_H: f32 = 160. * SCALE;
 const HAND_X: f32 = 226. * SCALE;
 const HAND_Y: f32 = 10. * SCALE;
 
+/// Scale from logical canvas units (720x480) to physical pixels.
+///
+/// The board occupies the window *above* the status bar, so vertical mapping is
+/// measured against that region rather than the full window height. The window
+/// is sized so both ratios match, keeping x and y at one scale.
 fn physical_to_logical(v2: Vec2) -> Vec2 {
     Vec2 {
-        y: v2.y * LOGICAL_H / screen_height(),
         x: v2.x * LOGICAL_W / screen_width(),
+        y: v2.y * LOGICAL_H / (screen_height() - BAR_H),
     }
 }
 
 fn logical_to_physical(v2: Vec2) -> Vec2 {
     Vec2 {
-        x: v2.x * screen_height() / LOGICAL_H,
-        y: v2.y * screen_width() / LOGICAL_W,
+        x: v2.x * screen_width() / LOGICAL_W,
+        y: v2.y * (screen_height() - BAR_H) / LOGICAL_H,
     }
 }
 
@@ -411,7 +417,7 @@ impl GameUIState {
             0.,
             WHITE,
             DrawTextureParams {
-                dest_size: Some(vec2(screen_width(), screen_height())),
+                dest_size: Some(vec2(screen_width(), screen_height() - BAR_H)),
                 ..Default::default()
             },
         );
@@ -984,6 +990,34 @@ async fn run(
             screenshot("screenshot.png");
         }
 
+        // D writes the whole position — engine and UI mode — so a stuck game can
+        // be reloaded and diagnosed offline with `inspect dump.json`.
+        if is_key_pressed(KeyCode::D) {
+            let selected = match ui.selected {
+                Some(Ok(t)) => Some(format!("tile {t:?}")),
+                Some(Err(l)) => Some(format!("leader {l:?}")),
+                None => None,
+            };
+            let dump = GameDump {
+                game: game.clone(),
+                human_seat,
+                self_play,
+                swap_mode,
+                catastrophe_mode,
+                pending_support,
+                selected,
+                note: String::new(),
+            };
+            match dump.save("dump.json") {
+                Ok(()) => println!(
+                    "dumped state to dump.json (next {:?}: {:?})",
+                    game.next_player(),
+                    game.next_action()
+                ),
+                Err(e) => println!("could not dump state: {e}"),
+            }
+        }
+
 // The human takes `human_seat`; every other seat is played by the agent.
         let should_ai_play = self_play || game.next_player() != human_seat;
 
@@ -1391,10 +1425,10 @@ fn colour_letter(c: TileType) -> char {
 fn key_help(game: &TnEGame, human_seat: Player) -> String {
     match human_seat.index() {
         Some(i) => format!(
-            "C catastrophe ({})   X swap   U undo   P pass   S screenshot",
+            "C catastrophe ({})   X swap   U undo   P pass   S screenshot   D dump",
             game.players.0[i].num_catastrophes
         ),
-        None => "X swap   U undo   P pass   S screenshot".to_string(),
+        None => "X swap   U undo   P pass   S screenshot   D dump".to_string(),
     }
 }
 
@@ -1511,7 +1545,7 @@ pub fn history_viewer(games: Vec<TnEGame>) {
         Conf {
             window_title: "Tigris and Euphrates".to_string(),
             window_width: 240 * 5,
-            window_height: 160 * 5,
+            window_height: 160 * 5 + BAR_H as i32,
             high_dpi: false,
             window_resizable: false,
             ..Default::default()
@@ -1588,7 +1622,7 @@ fn play_with_options(
         Conf {
             window_title: "Tigris and Euphrates".to_string(),
             window_width: 240 * 5,
-            window_height: 160 * 5,
+            window_height: 160 * 5 + BAR_H as i32,
             high_dpi: false,
             window_resizable: false,
             icon: Some(icon),
