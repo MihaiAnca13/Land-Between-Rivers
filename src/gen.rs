@@ -24,7 +24,7 @@
 
 use crate::az::{AzAgent, AzConfig, SharedNet};
 use crate::features::{self, NFEAT};
-use crate::game::Rng;
+use crate::game::{Action, Rng};
 use crate::maps::MapSpec;
 use crate::replay::{off, ReplayWriter, NACT, REC_FLOATS};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +121,12 @@ pub struct GenStats {
     pub bytes: u64,
     /// Mean search value of the learner's positions, as a sanity signal.
     pub search_value: f64,
+    /// Total `Action::ReplaceTile` (R12: "swap tiles") across all games.
+    pub swaps: u64,
+    /// Total `Action::BuildMonument` (built, not declined).
+    pub monuments_built: u64,
+    /// Total `Action::TakeTreasure`.
+    pub treasures_taken: u64,
 }
 
 fn sample_opponent(opps: &[AgentSpec], r: f32) -> usize {
@@ -144,7 +150,7 @@ fn play_game(
     cfg: &GenConfig,
     seed: u64,
     game_index: u32,
-) -> Option<(Vec<u8>, u32, Vec<[f32; REC_FLOATS]>, f64)> {
+) -> Option<(Vec<u8>, u32, Vec<[f32; REC_FLOATS]>, f64, u64, u64, u64)> {
     let map = MapSpec::default_map();
     let mut state = map.start_game(cfg.players, seed);
 
@@ -182,6 +188,10 @@ fn play_game(
             )
         })
         .collect();
+
+    let mut swaps: u64 = 0;
+    let mut monuments_built: u64 = 0;
+    let mut treasures_taken: u64 = 0;
 
     let mut f = [0f32; NFEAT];
     struct Sample {
@@ -249,6 +259,12 @@ fn play_game(
             learner_plies += 1;
         }
 
+        match r.action {
+            Action::ReplaceTile(_) => swaps += 1,
+            Action::BuildMonument(_) => monuments_built += 1,
+            Action::TakeTreasure(_) => treasures_taken += 1,
+            _ => {}
+        }
         if state.process(r.action).is_err() {
             break;
         }
@@ -298,7 +314,7 @@ fn play_game(
     }
 
     let n = samples.len() as f64;
-    Some((scores, plies, recs, sv_sum / n))
+    Some((scores, plies, recs, sv_sum / n, swaps, monuments_built, treasures_taken))
 }
 
 /// Generate `games` games across all available cores, returning the merged
@@ -330,7 +346,9 @@ pub fn generate(
                         .seed
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         .wrapping_add(gi as u64);
-                    if let Some((scores, plies, recs, sv)) = play_game(cfg, seed, gi) {
+                    if let Some((scores, plies, recs, sv, swaps, monuments, treasures)) =
+                        play_game(cfg, seed, gi)
+                    {
                         for r in recs.iter() {
                             wtr.write(r).expect("replay write");
                         }
@@ -338,6 +356,9 @@ pub fn generate(
                         local.records += recs.len() as u64;
                         local.moves += plies as f64;
                         local.search_value += sv;
+                        local.swaps += swaps;
+                        local.monuments_built += monuments;
+                        local.treasures_taken += treasures;
                         for (i, s) in scores.iter().enumerate().take(4) {
                             local.scores[i] += *s as f64;
                         }
@@ -354,6 +375,9 @@ pub fn generate(
                 s.records += local.records;
                 s.moves += local.moves;
                 s.search_value += local.search_value;
+                s.swaps += local.swaps;
+                s.monuments_built += local.monuments_built;
+                s.treasures_taken += local.treasures_taken;
                 for i in 0..4 {
                     s.scores[i] += local.scores[i];
                 }

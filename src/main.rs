@@ -696,17 +696,25 @@ fn cmd_gen(args: &[String]) {
     );
     let t = std::time::Instant::now();
     let (path, st) = gen::generate(&cfg, workers, &out).expect("gen");
+    let g = st.games.max(1) as f64;
     println!(
         "wrote {path}\n  games={} records={} ({:.1} MB) avg_moves={:.1} mean_score={:?} \
-         learner_search_value={:.3}\n  in {:.1}s ({:.2}s/game)",
+         learner_search_value={:.3}\n  swaps={} monuments_built={} treasures_taken={} \
+         (per-game: swaps={:.1} monuments={:.2} treasures={:.1})\n  in {:.1}s ({:.2}s/game)",
         st.games,
         st.records,
         st.bytes as f64 / 1e6,
         st.moves,
         &st.scores,
         st.search_value,
+        st.swaps,
+        st.monuments_built,
+        st.treasures_taken,
+        st.swaps as f64 / g,
+        st.monuments_built as f64 / g,
+        st.treasures_taken as f64 / g,
         t.elapsed().as_secs_f64(),
-        t.elapsed().as_secs_f64() / st.games.max(1) as f64
+        t.elapsed().as_secs_f64() / g
     );
 }
 
