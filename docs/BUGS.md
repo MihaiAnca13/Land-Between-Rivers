@@ -490,9 +490,24 @@ assertion was left intact.
 ## UI defects — desktop visualizer ✅ [FIXED]
 
 Found while playing 4-player games. All display/interaction, no rules impact,
-except that the missing swap UI made a legal action unreachable and the missing
-leader-move UI exposed B15.
+except that the missing swap and catastrophe UIs made two legal actions
+unreachable and the missing leader-move UI exposed B15.
 
+- **Catastrophe placement had no UI at all.** The engine has
+  `Action::PlaceCatastrophe` and every player starts with two tiles (L26, R11),
+  but no key, hand item or click path existed, so the action was unreachable
+  exactly as the swap was. The mode `C` (rather than a hand piece) is deliberate:
+  the hand column is already full at six tiles plus four leaders when the game
+  opens. `C` arms it, a ghost shows each square the engine accepts, clicking
+  places and disarms, `Esc` cancels, and the key line shows the remaining count.
+  Covered by `display_tests::catastrophe_placement_is_reachable_from_the_ui`.
+- **A war's order choice was unanswerable when the chooser owned no leader in
+  the war.** The option belongs to the active player (L66-67), but the handler
+  looked each offered colour up among the *chooser's own* leaders: a tile joining
+  two other seats' kingdoms therefore highlighted nothing clickable and the game
+  stopped. Both sides of every live conflict are now clickable, each mapping to
+  its colour via `war_selectable_leaders`. Covered by
+  `display_tests::war_order_is_clickable_when_the_chooser_has_no_leader_in_it`.
 - **Leaders already on the board could not be moved.** The hand offered only
   leaders still off the board (`player.get_leader(leader).is_none()`), and no
   click path picked a placed leader up, so after B15 made the *engine* able to
@@ -522,6 +537,35 @@ leader-move UI exposed B15.
 - **Undo rewound the AI** — snapshots were taken before *AI* moves, so `U` popped
   the opponent's last move and the AI simply replayed it. Snapshots are now taken
   at the start of each human turn.
+
+---
+
+## Catastrophe on a leader — NOT A BUG, and unreachable [INVESTIGATED 2026-10-12]
+
+Reported from a played game: *"I saw an AI placing on top of another leader."*
+The engine cannot do it. `validate_action` rejects a catastrophe on a leader,
+monument or treasure (`Error::CannotPlaceOverLeader` and friends), `process`
+always validates before `process_action`, and the generator only offers
+`can_place_catastrophe` cells. `test_cannot_place_catastrophe_on_leader` pins
+the rejection. A probe over 40 seeded 4-player AI games — every cell checked
+after every applied action — found no cell holding both a catastrophe and a
+leader.
+
+What the report almost certainly was is L88 eviction:
+
+> If this leaves a leader no longer next to a red temple, move the leader off
+> the board.
+
+A catastrophe that removes a leader's last adjacent temple sends that leader
+off the board in the same state change, so the neighbouring square empties at
+the same instant the catastrophe appears. From the outside that reads as "the
+catastrophe was put on the leader".
+`test_catastrophe_evicts_leader_when_no_adjacent_temple` covers the behaviour,
+and the armed-mode hint now names the consequence.
+
+If it recurs, the terminal prints every applied action
+(`PlayerN: PlaceCatastrophe(Pos { x, y })`), so the square can be compared with
+the leader's before jumping to the engine.
 
 ---
 

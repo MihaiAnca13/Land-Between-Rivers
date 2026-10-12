@@ -594,6 +594,11 @@ async fn run(
         green: 0,
         blue: 0,
     };
+    // Catastrophe placement is the one action with no selectable hand piece:
+    // the hand column is already full at six tiles plus four leaders, so the
+    // mode itself is the selection. C arms it, a click on a legal square fires
+    // it, Esc disarms.
+    let mut catastrophe_mode = false;
     // Move counter for limiting self-play games
     let mut move_count = 0;
     const MAX_MOVES: usize = 20;
@@ -641,33 +646,30 @@ async fn run(
                 blue: 0,
             };
         }
+        // A catastrophe is a normal-turn action: leaving Normal, or the turn
+        // moving on, must not leave the mode armed waiting for someone's click.
+        if !human_turn || !matches!(game.next_action(), PlayerAction::Normal) {
+            catastrophe_mode = false;
+        }
 
         if human_turn {
             match game.next_action() {
-                PlayerAction::SelectLeader {
-                    red,
-                    blue,
-                    green,
-                    black,
-                } => {
-                    // External conflict: pick which of your leaders fights.
-                    for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-                        let in_conflict = match leader {
-                            Leader::Red => red,
-                            Leader::Blue => blue,
-                            Leader::Green => green,
-                            Leader::Black => black,
-                            _ => unreachable!(),
-                        };
-                        if !in_conflict {
-                            continue;
-                        }
-                        if let Some(pos) = game.players.get(game.next_player()).get_leader(leader) {
-                            if is_mouse_button_pressed(MouseButton::Left)
-                                && in_tile(mouse_logical, grid_to_logical(pos))
-                            {
-                                process(&mut game, Action::WarSelectLeader(leader));
-                            }
+                PlayerAction::SelectLeader { .. } => {
+                    // War: the active player chooses which colour resolves
+                    // first (L66-67). That is a choice of colour, not of
+                    // piece, and the chooser may own no leader in the war at
+                    // all — a tile joining two other seats' kingdoms makes
+                    // *them* fight. So the click targets are the conflicts'
+                    // own leader squares, both sides; looking the colour up
+                    // among the chooser's pieces (as this did) left those
+                    // wars with nothing clickable and the game stuck.
+                    let clickable = war_selectable_leaders(&game);
+                    for (leader, pos) in clickable {
+                        if is_mouse_button_pressed(MouseButton::Left)
+                            && in_tile(mouse_logical, grid_to_logical(pos))
+                        {
+                            process(&mut game, Action::WarSelectLeader(leader));
+                            break;
                         }
                     }
                 }
@@ -775,6 +777,7 @@ async fn run(
                     } else {
                         if is_key_pressed(KeyCode::X) {
                             swap_mode = true;
+                            catastrophe_mode = false;
                             swap_counts = Tiles {
                                 red: 0,
                                 black: 0,
@@ -782,6 +785,15 @@ async fn run(
                                 blue: 0,
                             };
                             ui.selected = None;
+                        }
+                        // C arms catastrophe placement; the board click below
+                        // fires it. Esc cancels, matching swap mode.
+                        if is_key_pressed(KeyCode::C) {
+                            catastrophe_mode = !catastrophe_mode;
+                            ui.selected = None;
+                        }
+                        if is_key_pressed(KeyCode::Escape) {
+                            catastrophe_mode = false;
                         }
                         if is_key_pressed(KeyCode::P) {
                             process(&mut game, Action::Pass);
@@ -813,6 +825,18 @@ async fn run(
                     }
                     break;
                 }
+            } else if catastrophe_mode && in_grid(mouse_logical) {
+                // A catastrophe is placed from the mode, not from a held piece:
+                // any square the engine accepts takes it, and the mode disarms
+                // either way, exactly as clicking an illegal square drops a
+                // held tile. The ghost below already showed whether this click
+                // would take.
+                let pos = logical_to_grid(mouse_logical);
+                let action = Action::PlaceCatastrophe(pos);
+                if game.validate_action(action, game.next_state()).is_ok() {
+                    process(&mut game, action);
+                }
+                catastrophe_mode = false;
             } else {
                 // if we are holding a tile
                 if let Some(holding_type) = ui.selected {
@@ -851,6 +875,7 @@ async fn run(
                 for (i, pos) in ui.get_hand(&game) {
                     if in_tile(mouse_logical, pos) {
                         ui.selected = Some(i);
+                        catastrophe_mode = false;
                         break;
                     }
                 }
@@ -897,6 +922,21 @@ async fn run(
             }
         }
 
+        // Armed catastrophe: the same ghost treatment as a held tile, but the
+        // piece is not in the hand. It only appears where the engine accepts
+        // the placement (R11.1: empty or tiled, no leader, treasure or
+        // monument), so hovering around answers "can it go here" without a
+        // separate highlight pass over the hundred-odd legal squares.
+        if human_turn && catastrophe_mode && in_grid(mouse_logical) {
+            let pos = logical_to_grid(mouse_logical);
+            if game
+                .validate_action(Action::PlaceCatastrophe(pos), game.next_state())
+                .is_ok()
+            {
+                ui.textures.draw_texture_at_grid(ui.textures.catastrophe, pos);
+            }
+        }
+
         draw_conflict(&game, human_seat);
         ui.draw_monument_choice(&game);
         if human_turn {
@@ -924,6 +964,10 @@ async fn run(
             Some(format!(
                 "WAR — committing {n}; press Enter to confirm or another digit to change"
             ))
+        } else if catastrophe_mode {
+            Some(catastrophe_hint(
+                game.players.get(game.next_player()).num_catastrophes,
+            ))
         } else {
             None
         };
@@ -948,6 +992,7 @@ async fn run(
                 game = prev;
                 ui.selected = None;
                 swap_mode = false;
+                catastrophe_mode = false;
                 swap_counts = Tiles {
                     red: 0,
                     black: 0,
@@ -1167,6 +1212,28 @@ fn conflict_leader_positions(game: &TnEGame) -> Vec<Pos> {
     positions
 }
 
+/// Every leader square of a live external conflict, paired with its colour.
+///
+/// The colour is what `WarSelectLeader` wants; the square is where the click
+/// lands. Both sides of every conflict are included, because the chooser is
+/// the active player and not necessarily a combatant — a tile joining two
+/// other seats' kingdoms makes them fight, and the ordering choice still
+/// belongs to the tile's player.
+fn war_selectable_leaders(game: &TnEGame) -> Vec<(Leader, Pos)> {
+    let Some(ex) = game.external_conflict.as_ref() else {
+        return Vec::new();
+    };
+    ex.conflicts
+        .iter()
+        .flat_map(|c| {
+            [
+                (c.conflict_leader, c.attacker_pos),
+                (c.conflict_leader, c.defender_pos),
+            ]
+        })
+        .collect()
+}
+
 /// The monument swatches a player is choosing between, as (label, type).
 ///
 /// The keyboard numbers a choice but does not show what the choice *is* — six
@@ -1196,7 +1263,7 @@ fn prompt(game: &TnEGame) -> Option<String> {
     Some(match game.next_action() {
         PlayerAction::Normal => return None,
         PlayerAction::SelectLeader { .. } => {
-            "WAR — click the flashing leader you want to fight with".to_string()
+            "WAR — click a circled leader to resolve that colour".to_string()
         }
         PlayerAction::AddSupport(colour) => {
             let have = hand.get_hand(colour);
@@ -1216,6 +1283,25 @@ fn prompt(game: &TnEGame) -> Option<String> {
             format!("2x2 formed — build [{}]  or press N to decline", opts.join("  "))
         }
     })
+}
+
+/// The status text while catastrophe mode is armed.
+///
+/// The mode exists because the hand column has no free row for a catastrophe
+/// (six tiles plus four leaders already fill it), so the C key is the only
+/// place the action appears. The text names the consequence players ask about
+/// most — a catastrophe can empty a leader's last temple and take the leader
+/// with it (L88) — because "the AI put it on my leader" is exactly how that
+/// eviction reads when both changes land between two frames.
+fn catastrophe_hint(left: u8) -> String {
+    if left == 0 {
+        "CATASTROPHE — no tiles left to place; Esc cancels".to_string()
+    } else {
+        format!(
+            "CATASTROPHE — click a space; leaders left without a temple are removed; \
+             {left} left, Esc"
+        )
+    }
 }
 
 fn colour_name(c: TileType) -> &'static str {
@@ -1293,6 +1379,22 @@ fn colour_letter(c: TileType) -> char {
         TileType::Green => 'G',
         TileType::Black => 'K',
         TileType::Empty => '?',
+    }
+}
+
+/// The always-visible key line in the bottom bar.
+///
+/// The catastrophe count rides here because it has no other surface: the hand
+/// shows the six tiles and the off-board leaders, and the two catastrophes are
+/// exactly what does not fit in that column. A human with no catastrophes left
+/// still gets the entry (at 0) so the key does not vanish mid-game.
+fn key_help(game: &TnEGame, human_seat: Player) -> String {
+    match human_seat.index() {
+        Some(i) => format!(
+            "C catastrophe ({})   X swap   U undo   P pass   S screenshot",
+            game.players.0[i].num_catastrophes
+        ),
+        None => "X swap   U undo   P pass   S screenshot".to_string(),
     }
 }
 
@@ -1377,7 +1479,7 @@ fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool, extra: Option
         YELLOW
     };
     draw_text(
-        "X swap   U undo   P pass   S screenshot",
+        &key_help(game, human_seat),
         12.0,
         sh - 4.0,
         13.0,
@@ -1688,5 +1790,126 @@ mod display_tests {
         let line = cube_line(&ps);
         assert!(line.contains("+1 wild"));
         assert!(line.contains("need B/K"), "{line:?}");
+    }
+
+    /// Catastrophe placement must be reachable from the UI.
+    ///
+    /// The engine has always accepted `PlaceCatastrophe`, but nothing in the
+    /// window offered it: the hand column shows six tiles and the off-board
+    /// leaders and has no row to spare, so the key line and the armed hint are
+    /// the action's whole surface. They were missing, which is why a human
+    /// could pass, swap, place and move but never drop a catastrophe.
+    #[test]
+    fn catastrophe_placement_is_reachable_from_the_ui() {
+        let game = MapSpec::default_map().start_game(4, 7);
+
+        let help = key_help(&game, Player::Player1);
+        assert!(help.contains("C catastrophe"), "{help:?}");
+        assert!(help.contains("(2)"), "remaining count missing: {help:?}");
+        // A seatless run (self-play) has no hand to spend catastrophes from.
+        let watching = key_help(&game, Player::None);
+        assert!(!watching.contains("catastrophe"), "{watching:?}");
+
+        assert!(catastrophe_hint(1).contains("1 left"));
+        assert!(catastrophe_hint(0).contains("no tiles left"));
+
+        // The gate the click uses — validate_action, then process — must find
+        // at least one square on a fresh board, or C would arm and never fire.
+        let mut spot = None;
+        for x in 0..H {
+            for y in 0..W {
+                let p = pos!(x as u8, y as u8);
+                if game
+                    .validate_action(Action::PlaceCatastrophe(p), game.next_state())
+                    .is_ok()
+                {
+                    spot = Some(p);
+                    break;
+                }
+            }
+            if spot.is_some() {
+                break;
+            }
+        }
+        let spot = spot.expect("no legal catastrophe square on the default map");
+        let mut game = game;
+        let placer = game.next_player();
+        game.process(Action::PlaceCatastrophe(spot)).unwrap();
+        assert!(game.board.get_catastrophe(spot));
+        assert_eq!(game.players.get(placer).num_catastrophes, 1);
+    }
+
+    /// The order of a war's colours is chosen by the active player (L66-67),
+    /// who may own no leader in it: a tile joining two other seats' kingdoms
+    /// makes *them* fight. The UI used to look each offered colour up among
+    /// the chooser's own leaders, so that war offered no clickable square at
+    /// all and the game stopped.
+    ///
+    /// Board copied from the engine's
+    /// `active_player_chooses_the_order_of_conflicting_colours`: P2's kingdom
+    /// on the left, P3's on the right, joined only by (3,8); P1 places the
+    /// joining tile and has no leader in the war.
+    #[test]
+    fn war_order_is_clickable_when_the_chooser_has_no_leader_in_it() {
+        let mut game = TnEGame::with_start(3, 4242, Player::Player1);
+        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_leader(pos!(3, 6), Leader::Red);
+        game.board.set_player(pos!(3, 6), Player::Player2);
+        game.board.set_leader(pos!(3, 7), Leader::Black);
+        game.board.set_player(pos!(3, 7), Player::Player2);
+        game.players.0[1].placed_red_leader = Some(pos!(3, 6));
+        game.players.0[1].placed_black_leader = Some(pos!(3, 7));
+
+        game.board.set_leader(pos!(3, 9), Leader::Black);
+        game.board.set_player(pos!(3, 9), Player::Player3);
+        game.board.set_leader(pos!(3, 10), Leader::Red);
+        game.board.set_player(pos!(3, 10), Player::Player3);
+        game.board.set_tile_type(pos!(3, 11), TileType::Red);
+        game.players.0[2].placed_black_leader = Some(pos!(3, 9));
+        game.players.0[2].placed_red_leader = Some(pos!(3, 10));
+
+        game.players.0[0].hand_red = 1;
+        game.process(Action::PlaceTile {
+            pos: pos!(3, 8),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+
+        assert_eq!(game.next_player(), Player::Player1);
+        assert!(matches!(
+            game.next_action(),
+            PlayerAction::SelectLeader { .. }
+        ));
+
+        let clickable = war_selectable_leaders(&game);
+        let colours: Vec<Leader> = clickable.iter().map(|(l, _)| *l).collect();
+        assert!(
+            colours.contains(&Leader::Red) && colours.contains(&Leader::Black),
+            "both conflicts must be clickable: {clickable:?}"
+        );
+        for (leader, pos) in clickable.iter().copied() {
+            assert_ne!(
+                game.board.get_player(pos),
+                Player::Player1,
+                "the chooser owns no side of this war"
+            );
+            assert!(
+                game.validate_action(Action::WarSelectLeader(leader), game.next_state())
+                    .is_ok(),
+                "clicking {pos:?} for {leader:?} must be accepted"
+            );
+        }
+
+        // Resolving red leaves the black conflict, still to P1's choice.
+        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+        assert_eq!(game.next_player(), Player::Player1);
+        let remaining = war_selectable_leaders(&game);
+        assert_eq!(
+            remaining.len(),
+            2,
+            "the black conflict's two sides must remain clickable: {remaining:?}"
+        );
     }
 }
