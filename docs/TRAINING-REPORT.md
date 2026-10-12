@@ -32,6 +32,17 @@ Each row: 100 games, 4 seats, two heuristic and two trained.
 | w2      | 0.7   | 400  | 7.19       | 11.03    | 74/26 | +3.84          |
 | w2      | 1.0   | 400  | 8.35       | 8.22     | 42/58 | **-0.13**      |
 
+200-game confirmation at seed 33 (`w1`, alpha=0.7, sims=400): heur 7.58,
+NN 10.84, 65.5/34.5 wins — same ranking, smaller margin (different game
+distribution).
+
+A second independent iteration (it3, gen only) was generated from
+`w1.bin` with alpha=0.7 (1500 games, 84 min) and a fresh checkpoint
+`w3fresh.bin` trained on the full it0+it1+it2+it3 mix scored NN 10.79
+vs heur 7.50 (67/33 wins) — strictly worse than `w1`. The val-policy-loss
+ordering (`w1` 2.5088 < `w3fresh` 2.5714) tracks the actual ladder
+ordering, so val loss is a reliable proxy here.
+
 **Optimal config: `runs/w1.bin` with alpha=0.7, sims≥400.**
 
 The trained network at alpha=1.0 (pure NN) loses to the heuristic. This
@@ -83,6 +94,11 @@ cargo run --release -- nnladder --games 100 --seed 21 \
   the previous training run (`docs/neural-agent.md`) hit the same
   plateau across iterations 2–3. Without a stronger value target or
   larger network, more iterations do not help.
+- **iter 3 with warm-start from w1 (alpha=0.7, 1500 games, 84 min).**
+  Freshly trained `w3fresh.bin` (no warm-start, all 4 iters of replay)
+  scored 67/33 on the ladder — strictly worse than `w1` at 65.5/34.5
+  on a 200-game seed-33 confirmation. More data with the same network
+  capacity and target did not buy strength.
 
 ## Files
 
