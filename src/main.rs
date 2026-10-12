@@ -52,8 +52,29 @@ fn main() {
             // available by passing --seed, which is what you want for a bug
             // report and never what you want for "deal me a new game".
             let seed = arg_u64_opt(&args, "--seed").unwrap_or_else(fresh_seed);
-            let net_path = arg_str(&args, "--net", "");
-            let alpha = arg_f32(&args, "--alpha", if net_path.is_empty() { 0.0 } else { 1.0 });
+            // Default the trained network to `runs/best.bin` if it exists and
+            // the user did not pass --net. Ladder data: alpha=0.7 with the
+            // trained net beats the heuristic at sims≥400; alpha=1.0 is too
+            // aggressive (the MSE-fit value head shrinks sibling differences
+            // and the search loses contrast). Pass --alpha to override.
+            let user_net = args.iter().any(|a| a == "--net");
+            let net_path = if user_net {
+                arg_str(&args, "--net", "")
+            } else {
+                let cand = "runs/best.bin".to_string();
+                if std::path::Path::new(&cand).exists() {
+                    cand
+                } else {
+                    String::new()
+                }
+            };
+            let alpha = if args.iter().any(|a| a == "--alpha") {
+                arg_f32(&args, "--alpha", 0.0)
+            } else if net_path.is_empty() {
+                0.0
+            } else {
+                0.7
+            };
             let net = load_net_or_die(&net_path).map(|n| (*n).clone());
             let priors = match arg_priors(&args, "--priors") {
                 Ok(p) => p,
