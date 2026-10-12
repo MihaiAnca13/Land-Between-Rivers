@@ -84,6 +84,11 @@ fn main() {
                 }
             };
             let mut cfg = visualizer::default_cfg(sims, alpha);
+            // Wire `--parallel` here too: in self-play we already pass it; in
+            // interactive play the original `play` path read only `sims`/`alpha`
+            // and ran single-threaded. With sims=4000 single-threaded is
+            // noticeably slow, so honour the flag when set.
+            cfg.parallel = arg_u64(&args, "--parallel", 1) as usize;
             if let Some(pw) = priors {
                 cfg.prior_weights = pw;
             }
