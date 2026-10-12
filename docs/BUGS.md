@@ -8,7 +8,7 @@ and how confident we are. Entries are worked in the order given.
 **[FIXED]** fixed with a regression test that fails without the fix.
 
 **Fixed so far: all seventeen rules/agent defects, plus B15 and the UI defects
-below.** B1–B13 and A1–A4 are closed; B15 (leaders could not be moved) and a
+below.** B1–B13 and A1–A5 are closed; B15 (leaders could not be moved) and a
 batch of desktop-visualizer defects were added later and are closed with tests.
 The original seventeen all shipped with a regression test, and B1, B3, B5, B6,
 B7 and B10 were
@@ -378,6 +378,27 @@ duplicates are removed. `sort_by_cached_key` is then safe.
 
 Covered by `distinct_swap_actions_survive_generation`, confirmed to fail with
 both halves reverted.
+
+---
+
+### A5. Catastrophe generation offered only tiled squares ✅ [FIXED]
+`src/game.rs` (`Board::can_place_catastrophe`) + `src/solver.rs`
+
+R11.1 / L86 allows a catastrophe on *any empty space, or on a tiled space*, but
+not on a leader, treasure or monument. `can_place_catastrophe` additionally
+required `get_tile_type(pos) != Empty`, so `find_catastrophe_positions` — the
+agent's only source of catastrophe moves, and the `CanPlaceCatastrophe` plane
+in `interop.rs` — silently excluded every empty square. `validate_action` never
+had that condition, so the human UI (which gates on validation) and the agent
+were playing the action by different rule sets.
+
+**Ruling (2026-10-12, user):** fix it — the rulebook includes empty spaces.
+Noted that the option is "never really taken", so no strength change is
+expected or claimed.
+
+**[FIXED]** the predicate is now exactly R11.1. Covered by
+`catastrophe_positions_include_empty_spaces`, which asserts the generator and
+validation agree on an empty space.
 
 ---
 

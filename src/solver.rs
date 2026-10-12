@@ -463,8 +463,9 @@ impl PlayerAction {
                     }
                 }
 
-                // Catastrophe placements: likewise all of them, for the same
-                // reason. The old `.take(5)` was the same arbitrary-prefix bug.
+                // Catastrophe placements: every legal square (R11.1 includes
+                // empty spaces, not only tiled ones), not the first five in
+                // row-major order.
                 if state.players.get(current_player).num_catastrophes > 0 {
                     for pos in state.board.find_catastrophe_positions().iter() {
                         moves.push(Action::PlaceCatastrophe(*pos));

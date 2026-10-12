@@ -2800,9 +2800,15 @@ impl Board {
         result
     }
 
+    /// R11.1 / L86: a catastrophe goes on any space that is empty or has a
+    /// tile, but not on a treasure or monument, and not on a leader.
+    ///
+    /// The empty-space half was missing (`get_tile_type(pos) != Empty`), so
+    /// `find_catastrophe_positions` — and with it the agent's move list and
+    /// the interop `CanPlaceCatastrophe` plane — offered only tiled spaces:
+    /// a strict subset of what `validate_action` and the human UI accept.
     pub fn can_place_catastrophe(&self, pos: Pos) -> bool {
         self.get_leader(pos) == Leader::None
-            && self.get_tile_type(pos) != TileType::Empty
             && !self.get_treasure(pos)
             && !self.get_monument(pos)
             && !self.get_catastrophe(pos)
@@ -4523,6 +4529,30 @@ mod tests {
         assert_eq!(ret.unwrap_err(), Error::CannotPlaceCatastropheOnMonument);
     }
 
+    /// R11.1: a catastrophe may be placed on an empty space as well as on a
+    /// tiled one. `find_catastrophe_positions` used to require a tile, so the
+    /// agent's move list (and the interop availability plane) offered a strict
+    /// subset of what `validate_action` and the human UI accept.
+    #[test]
+    fn catastrophe_positions_include_empty_spaces() {
+        let game = TnEGame::new();
+        let empty = pos!(0, 0);
+        assert_eq!(game.board.get_tile_type(empty), TileType::Empty);
+        assert!(
+            game.board.can_place_catastrophe(empty),
+            "an empty space is legal (L86)"
+        );
+        assert!(
+            game.board.find_catastrophe_positions().contains(&empty),
+            "the generator must offer the empty space"
+        );
+        assert!(
+            game.validate_action(Action::PlaceCatastrophe(empty), game.next_state())
+                .is_ok(),
+            "the generator and validation must agree"
+        );
+    }
+
     #[test]
     fn test_catastrophe_only_evicts_leader_without_adjacent_temple() {
         let mut game = TnEGame::new();
@@ -6074,4 +6104,3 @@ mod split_rejoin_tests {
         );
     }
 }
-
