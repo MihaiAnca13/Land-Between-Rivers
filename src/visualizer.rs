@@ -471,16 +471,24 @@ impl GameUIState {
         self.human_seat == Player::None || self.show_opponents
     }
 
-    fn get_hand(&self, game: &TnEGame) -> Vec<(Result<TileType, Leader>, Vec2)> {
+    fn get_hand(
+        &self,
+        game: &TnEGame,
+        include_tiles: bool,
+    ) -> Vec<(Result<TileType, Leader>, Vec2)> {
         let mut ret = vec![];
         let player = game.players.get(game.next_player());
         let hand = player.hand_to_vec();
         let mut i = 0;
-        for t in hand.iter() {
-            let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
-            ret.push((Ok(*t), pos));
-            i += 1;
+        if include_tiles {
+            for t in hand.iter() {
+                let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
+                ret.push((Ok(*t), pos));
+                i += 1;
+            }
         }
+        // Off-board leaders stay visible even when the seat's tiles are hidden:
+        // they are public information and are needed to plan a turn.
         for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black].iter() {
             if player.get_leader(*leader).is_none() {
                 let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
@@ -494,12 +502,10 @@ impl GameUIState {
 
     fn draw_hand(&self, game: &TnEGame) {
         let owner = game.next_player();
-        // Hide an opponent's hand while it is their turn, unless the player
-        // asked to see other seats' tiles.
-        if !self.opponents_visible() && owner != self.human_seat {
-            return;
-        }
-        for (ty, pos) in self.get_hand(game) {
+        // Hide an opponent's tiles while it is their turn, unless the player
+        // asked to see other seats' hands. Their off-board leaders stay.
+        let show_tiles = self.opponents_visible() || owner == self.human_seat;
+        for (ty, pos) in self.get_hand(game, show_tiles) {
             match ty {
                 Result::Ok(t) => self.textures.draw_tile_logical(t, pos),
                 Result::Err(l) => self.textures.draw_leader_logical(l, owner, pos),
@@ -747,17 +753,26 @@ async fn player_setup(ui: &mut GameUIState, human_seat: Player, num_players: u8)
         draw_text(prompt, (sw - pw) / 2., sh - 90., 18., LIGHTGRAY);
 
         // Typed characters belong to the name; `get_char_pressed` is a stack,
-        // so reverse a batch to keep the typing order.
+        // so reverse a batch to keep the typing order. Some X11/Wayland setups
+        // report Backspace as the control characters 0x08/0x7f rather than a
+        // key code, so those must erase too — otherwise Backspace types nothing
+        // and deletes nothing.
         let mut typed = Vec::new();
         while let Some(c) = get_char_pressed() {
             typed.push(c);
         }
+        let mut erased = false;
         for c in typed.into_iter().rev() {
-            if !c.is_control() && name.chars().count() < max_name {
-                name.push(c);
+            match c {
+                '\u{8}' | '\u{7f}' => {
+                    name.pop();
+                    erased = true;
+                }
+                _ if !c.is_control() && name.chars().count() < max_name => name.push(c),
+                _ => {}
             }
         }
-        if is_key_pressed(KeyCode::Backspace) {
+        if !erased && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::Delete)) {
             name.pop();
         }
         if is_key_pressed(KeyCode::Left) {
@@ -1067,7 +1082,7 @@ async fn run(
             if swap_mode {
                 // Clicking a hand tile cycles how many of that colour to
                 // discard: 0 → 1 → … → held → 0.
-                for (hand, pos) in ui.get_hand(&game) {
+                for (hand, pos) in ui.get_hand(&game, true) {
                     if !in_tile(mouse_logical, pos) {
                         continue;
                     }
@@ -1131,7 +1146,7 @@ async fn run(
                     }
                 }
 
-                for (i, pos) in ui.get_hand(&game) {
+                for (i, pos) in ui.get_hand(&game, true) {
                     if in_tile(mouse_logical, pos) {
                         ui.selected = Some(i);
                         catastrophe_mode = false;
