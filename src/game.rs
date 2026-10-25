@@ -383,6 +383,41 @@ impl TnEGame {
     pub fn bag(&self) -> &Tiles {
         &self.bag
     }
+
+    /// Re-deal every hand but `viewer`'s from the tiles `viewer` cannot see
+    /// (the bag plus those hands), keeping each hand's size. Turns the true
+    /// state into one consistent with what `viewer` knows.
+    pub fn redeal_hidden(&mut self, viewer: Player, rng: &mut Rng) {
+        let others: Vec<usize> = (0..self.num_players as usize)
+            .filter(|&i| Some(i) != viewer.index())
+            .collect();
+        let mut sizes = Vec::with_capacity(others.len());
+        for &i in &others {
+            let p = &mut self.players.0[i];
+            sizes.push(p.hand_sum());
+            self.bag.red += p.hand_red;
+            self.bag.blue += p.hand_blue;
+            self.bag.green += p.hand_green;
+            self.bag.black += p.hand_black;
+            (p.hand_red, p.hand_blue, p.hand_green, p.hand_black) = (0, 0, 0, 0);
+        }
+        for (&i, &n) in others.iter().zip(&sizes) {
+            self.bag.player_draw(&mut self.players.0[i], n, rng);
+        }
+    }
+
+    /// Copy everything `viewer` cannot see (other hands, bag, RNG) from `other`.
+    pub fn copy_hidden_from(&mut self, other: &TnEGame, viewer: Player) {
+        for i in 0..self.num_players as usize {
+            if Some(i) != viewer.index() {
+                let (o, p) = (&other.players.0[i], &mut self.players.0[i]);
+                (p.hand_red, p.hand_blue, p.hand_green, p.hand_black) =
+                    (o.hand_red, o.hand_blue, o.hand_green, o.hand_black);
+            }
+        }
+        self.bag = other.bag;
+        self.rng = other.rng;
+    }
 }
 
 /// A conflict as it stands right now, for display.
@@ -649,8 +684,9 @@ impl TnEGame {
     /// Fine for one-off checks; batch validation should use
     /// [`Self::validate_action_with`] instead.
     pub fn validate_action(&self, action: Action, state: GameState) -> Result<()> {
-        let kingdom_count = self.board.nearby_kingdom_count();
-        self.validate_action_with(action, state, &kingdom_count)
+        // One action needs the count at one cell: a few local flood fills,
+        // not the whole-board pass (which was ~15% of search time via `process`).
+        self.validate_inner(action, state, &|p| self.board.nearby_kingdoms_at(p))
     }
 
     /// Validate `action` against a caller-supplied kingdom count.
@@ -666,9 +702,12 @@ impl TnEGame {
         state: GameState,
         kingdom_count: &[[u8; W]; H],
     ) -> Result<()> {
+        self.validate_inner(action, state, &|p| kingdom_count[p.x as usize][p.y as usize])
+    }
+
+    fn validate_inner(&self, action: Action, state: GameState, kingdom_count: &dyn Fn(Pos) -> u8) -> Result<()> {
         let current_player = self.next_player();
         let curr_player_state = self.players.get(current_player);
-        let kingdom_count = *kingdom_count;
 
         let is_valid = match (state, action) {
             (GameState::Normal, Action::PlaceTile { .. })
@@ -821,7 +860,7 @@ impl TnEGame {
                 }
 
                 // cannot join three kingdoms
-                if kingdom_count[to.x as usize][to.y as usize] > 2 {
+                if kingdom_count(to) > 2 {
                     return Err(Error::CannotJoinThreeKingdoms);
                 }
             }
@@ -1679,7 +1718,7 @@ impl TnEGame {
         self.board.is_adjacent_to_temple(pos)
     }
 
-    fn check_leader_placement(&self, pos: Pos, kingdom_count: [[u8; W]; H]) -> Result<()> {
+    fn check_leader_placement(&self, pos: Pos, kingdom_count: &dyn Fn(Pos) -> u8) -> Result<()> {
         if self.board.get_leader(pos) != Leader::None {
             return Err(Error::CannotPlaceOverLeader);
         }
@@ -1707,7 +1746,7 @@ impl TnEGame {
         }
 
         // a leader cannot join two kingdoms
-        if kingdom_count[pos.x as usize][pos.y as usize] > 1 {
+        if kingdom_count(pos) > 1 {
             return Err(Error::CannotPlaceLeaderJoiningTwoKingdoms);
         }
 
@@ -2885,6 +2924,26 @@ impl Board {
         }
 
         ret
+    }
+
+    /// `nearby_kingdom_count()[pos]` for one cell: kingdoms with a leader that
+    /// border `pos` without containing it.
+    pub fn nearby_kingdoms_at(&self, pos: Pos) -> u8 {
+        let connectable = self.connectable_bitboard();
+        let leaders = self.leader_red | self.leader_blue | self.leader_green | self.leader_black;
+        let mut seen = Bitboard::new();
+        let mut n = 0;
+        for nb in pos.neighbors().iter() {
+            if !connectable.get(nb) || seen.get(nb) {
+                continue;
+            }
+            let k = self.find_kingdom_map_fast(nb, connectable);
+            seen = seen | k;
+            if (k & leaders).count_ones() > 0 && !k.get(pos) {
+                n += 1;
+            }
+        }
+        n
     }
 
     pub fn nearby_kingdom_count(&self) -> [[u8; 16]; 11] {
@@ -6102,5 +6161,62 @@ mod split_rejoin_tests {
             !board.move_would_split_and_rejoin(pos!(4, 5), pos!(5, 5)),
             "removing a leader from a well-connected square cannot split anything"
         );
+    }
+}
+
+#[cfg(test)]
+mod redeal_tests {
+    use super::*;
+
+    #[test]
+    fn redeal_keeps_sizes_totals_and_viewer_hand() {
+        let g = TnEGame::with_config(4, 42);
+        let mut r = g.clone();
+        r.redeal_hidden(Player::Player1, &mut Rng::new(9));
+        let total = |g: &TnEGame| {
+            let mut t = g.bag().sum() as u32;
+            for i in 0..4 {
+                t += g.players.0[i].hand_sum() as u32;
+            }
+            t
+        };
+        assert_eq!(total(&g), total(&r));
+        for i in 0..4 {
+            assert_eq!(g.players.0[i].hand_sum(), r.players.0[i].hand_sum());
+        }
+        let (a, b) = (&g.players.0[0], &r.players.0[0]);
+        assert_eq!((a.hand_red, a.hand_blue, a.hand_green, a.hand_black),
+                   (b.hand_red, b.hand_blue, b.hand_green, b.hand_black));
+    }
+}
+
+#[cfg(test)]
+mod nearby_kingdoms_tests {
+    use super::*;
+
+    /// The per-cell count must match the whole-board one along real games.
+    #[test]
+    fn per_cell_matches_full_board() {
+        for seed in [1u64, 2, 3] {
+            let mut g = TnEGame::with_config(4, seed);
+            let mut rng = Rng::new(seed);
+            for _ in 0..300 {
+                let full = g.board.nearby_kingdom_count();
+                for x in 0..H {
+                    for y in 0..W {
+                        assert_eq!(g.board.nearby_kingdoms_at(pos!(x as u8, y as u8)), full[x][y]);
+                    }
+                }
+                if g.state.is_empty() {
+                    break;
+                }
+                let acts = crate::puct::legal_actions(&g);
+                if acts.is_empty() {
+                    break;
+                }
+                let a = acts[rng.below(acts.len() as u64) as usize];
+                g.process(a).unwrap();
+            }
+        }
     }
 }

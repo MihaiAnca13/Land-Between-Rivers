@@ -109,6 +109,9 @@ pub struct AzConfig {
     /// main thread's arena is the one retained for tree reuse across plies;
     /// worker arenas are discarded.
     pub parallel: usize,
+    /// Search on a re-dealt copy of the opponents' hands instead of the true
+    /// ones, so the agent only uses what a human player could know.
+    pub hide_hands: bool,
 }
 
 impl Default for AzConfig {
@@ -132,6 +135,7 @@ impl Default for AzConfig {
             value_gain: 1.0,
             prior_weights: crate::eval::PriorWeights::default(),
             parallel: 1,
+            hide_hands: true,
         }
     }
 }
@@ -705,17 +709,49 @@ impl AzAgent {
             return None;
         }
         let start = Instant::now();
+        // Forced move: play it without a network call or a single simulation.
+        let legal = crate::puct::legal_actions(state);
+        if legal.len() == 1 {
+            self.tree = None;
+            return Some(SearchResult {
+                action: legal[0],
+                root_actions: legal,
+                visits: vec![0],
+                target: vec![1.0],
+                value: self.root_value,
+                sims: 0,
+                elapsed_ms: start.elapsed().as_millis(),
+            });
+        }
         let actor = state.next_player().index().unwrap_or(0);
         self.searches += 1;
         self.root_value = self.leaf_value(state);
 
-        let h = state.identity_hash();
+        // The real state carries the game's RNG, i.e. the true future bag
+        // draws. Searching on it lets every simulation see the tiles that will
+        // actually be drawn, so the root gets a private seed. A retained tree
+        // already has its own seed: compare with that one swapped in.
         let mut arena: Vec<AzNode> = match self.tree.take() {
-            Some(t) if self.tree_hash == h && !t.is_empty() && t[0].actor == actor => {
+            Some(t) if !t.is_empty() && t[0].actor == actor && {
+                let mut probe = state.clone();
+                if self.cfg.hide_hands {
+                    probe.copy_hidden_from(&t[0].state, state.next_player());
+                } else {
+                    probe.rng = t[0].state.rng;
+                }
+                probe.identity_hash() == self.tree_hash
+            } => {
                 self.reuse_hits += 1;
                 t
             }
-            _ => vec![AzNode::new(state.clone(), actor, 0)],
+            _ => {
+                let mut root = state.clone();
+                root.rng = Rng(self.rng.next_u64());
+                if self.cfg.hide_hands {
+                    root.redeal_hidden(state.next_player(), &mut self.rng);
+                }
+                vec![AzNode::new(root, actor, 0)]
+            }
         };
         self.expand(&mut arena, 0);
         if arena[0].actions.is_empty() {
@@ -768,8 +804,15 @@ impl AzAgent {
                     let rng_seed = self.rng.next_u64()
                         ^ 0x9E37_79B9_7F4A_7C15
                         ^ ((w as u64 + 1).wrapping_mul(0xA5A5_A5A5_A5A5_A5A5));
+                    // Each worker searches its own sample of what the actor
+                    // cannot see, so the merged root averages over several.
+                    let mut wstate = root_ctx.state.clone();
+                    wstate.rng = Rng(rng_seed ^ 0x5851_F42D_4C95_7F2D);
+                    if cfg.hide_hands {
+                        wstate.redeal_hidden(state.next_player(), &mut Rng(rng_seed));
+                    }
                     let worker_ctx = RootContext {
-                        state: root_ctx.state.clone(),
+                        state: wstate,
                         actor: root_ctx.actor,
                         actions: root_ctx.actions.clone(),
                         slots: root_ctx.slots.clone(),

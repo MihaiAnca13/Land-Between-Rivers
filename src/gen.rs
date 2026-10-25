@@ -93,6 +93,11 @@ pub struct GenConfig {
     /// spot is 3–5 for AlphaZero-style games; we default to 1 to preserve the
     /// existing data distribution.
     pub record_stride: u32,
+    /// Playout cap randomisation (KataGo): each ply gets the full `az.sims`
+    /// search with this probability and is recorded; otherwise it gets a cheap
+    /// `fast_sims` search with no noise and is not recorded. 1.0 = off.
+    pub full_search_prob: f32,
+    pub fast_sims: u32,
 }
 
 impl Default for GenConfig {
@@ -108,6 +113,8 @@ impl Default for GenConfig {
             opponents: vec![AgentSpec::heur()],
             learner_seats: 2,
             record_stride: 1,
+            full_search_prob: 0.25,
+            fast_sims: 50,
         }
     }
 }
@@ -213,12 +220,17 @@ fn play_game(
             None => break,
         };
         agents[seat].cfg.temperature = if plies < cfg.explore_plies { 1.0 } else { 0.0 };
+        let full = cfg.full_search_prob >= 1.0
+            || (pick_rng.below(1_000_000) as f32) < cfg.full_search_prob * 1_000_000.0;
+        agents[seat].cfg.sims = if full { cfg.az.sims } else { cfg.fast_sims.min(cfg.az.sims) };
+        agents[seat].cfg.dirichlet_eps = if full { cfg.az.dirichlet_eps } else { 0.0 };
         let r = match agents[seat].search(&state) {
             Some(r) => r,
             None => break,
         };
 
-        if learner_seats[seat] {
+        // Forced moves (one legal action) carry no policy signal.
+        if learner_seats[seat] && full && r.root_actions.len() > 1 {
             // Record this position only every `record_stride` learner plies.
             // Stride == 1 is the original behaviour (record every ply). Larger
             // strides drop adjacent near-duplicate states; the first learner ply

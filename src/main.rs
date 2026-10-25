@@ -692,6 +692,8 @@ fn cmd_gen(args: &[String]) {
         opponents,
         learner_seats,
         record_stride: arg_u64(args, "--record-stride", 1) as u32,
+        full_search_prob: arg_f32(args, "--full-search-prob", 0.25),
+        fast_sims: arg_u64(args, "--fast-sims", (sims / 8) as u64) as u32,
     };
     let workers = if threads > 0 { threads } else { arena::worker_threads(games) };
     let pool_desc: Vec<String> = cfg
@@ -797,7 +799,7 @@ fn cmd_nnladder(args: &[String]) {
                 // Optional fields, so one command can put a candidate and an
                 // incumbent on the board in the *same* games instead of two runs
                 // with different seat assignments:
-                //   az:<sims>:<ap>:<depth>:<children>:<descend>:<av>:<source>:<gain>
+                //   az:<sims>:<ap>:<depth>:<children>:<descend>:<av>:<source>:<gain>:<attack_odds>:<hide_hands>
                 // `source` is 0 = utility, 1 = win.
                 let f = |i: usize| s.split(':').nth(i).map(|v| v.trim().to_string());
                 let desc = f(5)
@@ -821,6 +823,12 @@ fn cmd_nnladder(args: &[String]) {
                 }
                 cfg.value_source = src;
                 cfg.value_gain = gain;
+                if let Some(x) = f(9).and_then(|v| v.parse::<f32>().ok()) {
+                    cfg.prior_weights.attack_odds = x;
+                }
+                if let Some(v) = f(10) {
+                    cfg.hide_hands = v != "0" && v != "no";
+                }
                 arena::Agent4p::Az {
                     cfg,
                     net: kind2.and_then(|o| o.clone()),

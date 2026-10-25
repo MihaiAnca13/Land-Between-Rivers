@@ -902,6 +902,10 @@ pub struct PriorWeights {
     // Catch-alls
     pub replace_tile: f32,          // 0.5
     pub pass_value: f32,            // -2.0
+
+    // Prior on moves that start a conflict, per point of expected margin
+    // (base + matching tiles in hand, mine minus theirs). 0 = off.
+    pub attack_odds: f32,           // 0.0
 }
 
 impl Default for PriorWeights {
@@ -930,6 +934,8 @@ impl Default for PriorWeights {
 
             replace_tile: 0.5,
             pass_value: -2.0,
+
+            attack_odds: 0.0,
         }
     }
 }
@@ -975,6 +981,7 @@ impl PriorWeights {
 
                 "replace_tile" => &mut out.replace_tile,
                 "pass" => &mut out.pass_value,
+                "attack_odds" => &mut out.attack_odds,
 
                 other => {
                     return Err(format!(
@@ -985,7 +992,7 @@ impl PriorWeights {
                          leader_red_nearby, leader_kingdom_size, withdraw, \
                          catastrophe_base, catastrophe_monument, \
                          take_treasure, build_monument, decline_monument, \
-                         replace_tile, pass"
+                         replace_tile, pass, attack_odds"
                     ));
                 }
             };
@@ -1066,12 +1073,14 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     if let Some(opp) = opponent_kingdom_touching(pos, neighbours) {
                         let _ = opp;
                         w += pw.tile_opp_denial;
+                        if pw.attack_odds != 0.0 { w += pw.attack_odds * attack_margin(state, *a, actor); }
                     }
                     if tile_type == TileType::Red {
                         w += pw.tile_red_bonus; // temple utility (leader support/defence)
                     }
                 }
                 Action::PlaceLeader { pos, leader } => {
+                    if pw.attack_odds != 0.0 { w += pw.attack_odds * attack_margin(state, *a, actor); }
                     if ps.get_leader(leader).is_some() {
                         w += pw.leader_already_placed;
                     } else {
@@ -1143,6 +1152,39 @@ fn conflict_prior(state: &TnEGame, actor: Player) -> f32 {
     };
     let swing = mine as f32 - theirs as f32;
     (2.0 + swing).max(0.0)
+}
+
+/// Expected margin of a conflict `a` would start, from `actor`'s side: base
+/// strength plus matching tiles in hand, mine minus theirs. Ties go to the
+/// defender, so an attacker's margin is shifted down by one. 0 if `a` starts
+/// no conflict involving `actor`. Clamped so one fight can't swamp the prior.
+fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
+    let mut child = state.clone();
+    if child.process(a).is_err() {
+        return 0.0;
+    }
+    let c = match (&child.internal_conflict, &child.external_conflict) {
+        (Some(c), _) => *c,
+        (None, Some(e)) => match e.conflicts.iter().find(|c| c.attacker == actor || c.defender == actor) {
+            Some(c) => *c,
+            None => return 0.0,
+        },
+        _ => return 0.0,
+    };
+    let hand = |p: Player| {
+        let ps = child.players.get(p);
+        (match (c.is_internal, c.conflict_leader) {
+            (true, _) | (false, Leader::Red) => ps.hand_red,
+            (false, Leader::Blue) => ps.hand_blue,
+            (false, Leader::Green) => ps.hand_green,
+            (false, Leader::Black) => ps.hand_black,
+            (false, Leader::None) => 0,
+        }) as f32
+    };
+    let att = c.attacker_base_strength as f32 + hand(c.attacker);
+    let def = c.defender_base_strength as f32 + hand(c.defender);
+    let m = if c.attacker == actor { att - def - 1.0 } else { def - att };
+    m.clamp(-4.0, 4.0)
 }
 
 /// True if any opponent leader's kingdom touches `pos`.

@@ -338,6 +338,15 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
 
     let bag = state.bag();
     let bag_total = bag.sum().max(1) as f32;
+    // Tiles `me` cannot see, in hand-feature order (red, blue, green, black).
+    let mut unseen = [bag.red as f32, bag.blue as f32, bag.green as f32, bag.black as f32];
+    for i in (0..n).filter(|&i| i != me_i) {
+        let p = &state.players.0[i];
+        for (u, h) in unseen.iter_mut().zip([p.hand_red, p.hand_blue, p.hand_green, p.hand_black]) {
+            *u += h as f32;
+        }
+    }
+    let unseen_total = unseen.iter().sum::<f32>().max(1.0);
 
     let mut k = 0usize;
     let push = |v: f32, out: &mut [f32; NFEAT], k: &mut usize| {
@@ -457,10 +466,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
         push(sc(ps.calculate_score() as f32, 20.0), out, &mut k);
         push(sc(ps.score_treasure as f32, 10.0), out, &mut k);
         push(sc(ps.num_catastrophes as f32, 2.0), out, &mut k);
-        push(sc(ps.hand_red as f32, 6.0), out, &mut k);
-        push(sc(ps.hand_blue as f32, 6.0), out, &mut k);
-        push(sc(ps.hand_green as f32, 6.0), out, &mut k);
-        push(sc(ps.hand_black as f32, 6.0), out, &mut k);
+        // Opponent hand colours are hidden: feed the expected count given the
+        // tiles `me` cannot see, so the net never learns to rely on them.
+        for c in unseen {
+            push(sc(ps.hand_sum() as f32 * c / unseen_total, 6.0), out, &mut k);
+        }
         push(sc(ps.hand_sum() as f32, 24.0), out, &mut k);
         let infos: [LeaderInfo; 4] = [
             leader_info_for(state, &cache, opp, Leader::Red),
