@@ -71,14 +71,91 @@ fn in_tile(pos: Vec2, tile: Vec2) -> bool {
     pos.x >= tile.x && pos.x <= tile.x + TILE_W && pos.y >= tile.y && pos.y <= tile.y + TILE_W
 }
 
+/// The four seat marks on the leader pieces (rows of `assets/leaders.png`).
+///
+/// A mark is cosmetic: it only selects which art a seat's leaders are drawn
+/// with, so the human may play any of the four without touching the rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeatMark {
+    Bull,
+    Vase,
+    Lion,
+    Bow,
+}
+
+impl SeatMark {
+    const ALL: [SeatMark; 4] = [
+        SeatMark::Bull,
+        SeatMark::Vase,
+        SeatMark::Lion,
+        SeatMark::Bow,
+    ];
+
+    fn row(self) -> usize {
+        match self {
+            SeatMark::Bull => 0,
+            SeatMark::Vase => 1,
+            SeatMark::Lion => 2,
+            SeatMark::Bow => 3,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            SeatMark::Bull => "bull",
+            SeatMark::Vase => "vase",
+            SeatMark::Lion => "lion",
+            SeatMark::Bow => "bow",
+        }
+    }
+}
+
+/// Which seat mark each chair uses.
+///
+/// The mark used to be fixed to the seat index, which is why changing it had
+/// no effect. Keeping the mapping here (rather than in `TnEGame`) leaves the
+/// engine, serialization and search untouched by a purely visual choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeatMarks([SeatMark; 4]);
+
+impl SeatMarks {
+    fn identity() -> Self {
+        Self(SeatMark::ALL)
+    }
+
+    /// Give `human_seat` the chosen mark and deal the rest to the other active
+    /// seats in canonical order, so every seat still has a distinct mark.
+    fn for_human(human_seat: Player, chosen: SeatMark, num_players: u8) -> Self {
+        let mut marks = Self::identity();
+        let Some(human) = human_seat.index() else {
+            return marks;
+        };
+        let mut rest = SeatMark::ALL.iter().copied().filter(|m| *m != chosen);
+        for i in 0..num_players as usize {
+            if i == human {
+                marks.0[i] = chosen;
+            } else if let Some(mark) = rest.next() {
+                marks.0[i] = mark;
+            }
+        }
+        marks
+    }
+
+    fn of(self, player: Player) -> Option<SeatMark> {
+        player.index().map(|i| self.0[i])
+    }
+}
+
 // holds all the textures
 pub struct Textures {
     unification: Texture2D,
     treasure_blue: Texture2D,
     /// The 16 leader pieces, indexed `dynasty * 4 + colour`. Dynasty is the
-    /// seat's mark (bull/urn/lion/bow); colour is the leader's type
+    /// seat's mark (bull/vase/lion/bow); colour is the leader's type
     /// (blue/green/red/black). Drawn from a high-resolution sheet.
     leaders: Vec<Texture2D>,
+    /// Which mark each seat draws; chosen by the human at start-up.
+    marks: SeatMarks,
     t_red: Texture2D,
     t_red_treasure: Texture2D,
     t_blue: Texture2D,
@@ -97,7 +174,7 @@ pub struct Textures {
 }
 
 impl Textures {
-    async fn new() -> Self {
+    async fn new(marks: SeatMarks) -> Self {
         let tiles = load_texture("assets/tiles.png")
             .await
             .unwrap()
@@ -180,6 +257,7 @@ impl Textures {
             unification,
             treasure_blue,
             leaders,
+            marks,
             t_red,
             t_red_treasure,
             t_blue,
@@ -192,16 +270,15 @@ impl Textures {
     }
 
     /// The leader piece for a seat's mark in a given colour, or `None` for an
-    /// empty seat / empty leader. Dynasty (seat mark) is the row, colour the
-    /// column, of `assets/leaders.png`.
+    /// empty seat / empty leader. The mark is the row and the colour the
+    /// column of `assets/leaders.png`.
     fn leader_texture(&self, leader: Leader, player: Player) -> Option<Texture2D> {
-        let dynasty = match player {
-            Player::Player1 => 0,
-            Player::Player2 => 1,
-            Player::Player3 => 2,
-            Player::Player4 => 3,
-            Player::None => return None,
-        };
+        self.mark_texture(self.marks.of(player)?, leader)
+    }
+
+    /// The leader art for an explicit mark, independent of the seat mapping.
+    /// Used by the start-up icon picker to show all four choices.
+    fn mark_texture(&self, mark: SeatMark, leader: Leader) -> Option<Texture2D> {
         let colour = match leader {
             Leader::Blue => 0,
             Leader::Green => 1,
@@ -209,7 +286,7 @@ impl Textures {
             Leader::Black => 3,
             Leader::None => return None,
         };
-        self.leaders.get(dynasty * 4 + colour).copied()
+        self.leaders.get(mark.row() * 4 + colour).copied()
     }
 
     fn draw_leader_logical(&self, leader: Leader, player: Player, pos: Vec2) {
@@ -364,18 +441,34 @@ struct GameUIState {
     textures: Textures,
     selected: Option<Result<TileType, Leader>>,
     map: Texture2D,
+    /// The human's chair, or `None` for self-play and history viewing.
+    human_seat: Player,
+    /// The name typed on the setup screen (empty means "you").
+    human_name: String,
+    /// Whether other seats' cube lines and the active player's hand are shown.
+    /// Off by default so a human cannot read an opponent's tiles or scores.
+    show_opponents: bool,
 }
 
 impl GameUIState {
     async fn new() -> Self {
-        let textures = Textures::new().await;
+        let textures = Textures::new(SeatMarks::identity()).await;
         let map = load_texture("assets/map.png").await.unwrap();
         map.set_filter(FilterMode::Nearest);
         Self {
             textures,
             map,
             selected: None,
+            human_seat: Player::None,
+            human_name: String::new(),
+            show_opponents: false,
         }
+    }
+
+    /// Whether hidden seats' information may be drawn. Self-play and history
+    /// have no hidden side, so they always show everything.
+    fn opponents_visible(&self) -> bool {
+        self.human_seat == Player::None || self.show_opponents
     }
 
     fn get_hand(&self, game: &TnEGame) -> Vec<(Result<TileType, Leader>, Vec2)> {
@@ -401,6 +494,11 @@ impl GameUIState {
 
     fn draw_hand(&self, game: &TnEGame) {
         let owner = game.next_player();
+        // Hide an opponent's hand while it is their turn, unless the player
+        // asked to see other seats' tiles.
+        if !self.opponents_visible() && owner != self.human_seat {
+            return;
+        }
         for (ty, pos) in self.get_hand(game) {
             match ty {
                 Result::Ok(t) => self.textures.draw_tile_logical(t, pos),
@@ -492,6 +590,7 @@ impl GameUIState {
         }
 
         self.draw_hand(game);
+        draw_bag_count(game);
     }
 
     /// The monument choice, drawn as a row of the actual monument tiles.
@@ -557,6 +656,126 @@ async fn run_history(history: Vec<TnEGame>) {
     }
 }
 
+/// Start-up setup: the human's name and player icon.
+///
+/// The mark is the emblem on every leader of a seat (bull/vase/lion/bow).
+/// It used to be fixed to the seat index, so there was no way to pick one.
+/// Typed name text owns the character keys, so the icon is chosen with the
+/// arrow keys or a click rather than numbered.
+async fn player_setup(ui: &mut GameUIState, human_seat: Player, num_players: u8) -> String {
+    let default = human_seat
+        .index()
+        .map(|i| SeatMark::ALL[i])
+        .unwrap_or(SeatMark::Bull);
+    let mut chosen = default;
+    let mut name = String::new();
+    let max_name = 16;
+
+    loop {
+        clear_background(LIGHTGRAY);
+        ui.draw_map();
+        let sw = screen_width();
+        let sh = screen_height();
+        let (mx, my) = mouse_position();
+        draw_rectangle(0., 0., sw, sh, Color::new(0.05, 0.04, 0.03, 0.72));
+
+        let title = "PLAYER SETUP";
+        let tw = measure_text(title, None, 26, 1.0).width;
+        draw_text(title, (sw - tw) / 2., 70., 26., YELLOW);
+
+        // Name field.
+        let box_w = 320.;
+        let box_h = 40.;
+        let box_x = (sw - box_w) / 2.;
+        let box_y = 105.;
+        draw_rectangle_lines(box_x, box_y, box_w, box_h, 2., Color::new(0.85, 0.72, 0.35, 0.9));
+        let cursor = if get_time() % 1.0 < 0.5 { "|" } else { " " };
+        let (shown, shown_colour) = if name.is_empty() {
+            (format!("name{cursor}"), LIGHTGRAY)
+        } else {
+            (format!("{name}{cursor}"), WHITE)
+        };
+        draw_text(&shown, box_x + 10., box_y + 27., 20., shown_colour);
+        if name.is_empty() {
+            draw_text("(empty = you)", box_x + box_w + 12., box_y + 27., 14., LIGHTGRAY);
+        }
+
+        // Icon choices: arrows or a click.
+        let icon = 80.;
+        let slot = 110.;
+        let x0 = (sw - slot * SeatMark::ALL.len() as f32) / 2.;
+        let y = 190.;
+        for (i, mark) in SeatMark::ALL.iter().enumerate() {
+            let x = x0 + slot * i as f32;
+            let selected = *mark == chosen;
+            if selected {
+                draw_rectangle_lines(x - 5., y - 5., icon + 10., icon + 10., 3., YELLOW);
+            }
+            if let Some(t) = ui.textures.mark_texture(*mark, Leader::Blue) {
+                draw_texture_ex(
+                    t,
+                    x,
+                    y,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(icon, icon)),
+                        ..Default::default()
+                    },
+                );
+            }
+            let label = mark.name();
+            let lw = measure_text(label, None, 20, 1.0).width;
+            draw_text(
+                label,
+                x + (icon - lw) / 2.,
+                y + icon + 26.,
+                20.,
+                if selected { YELLOW } else { WHITE },
+            );
+            if is_mouse_button_pressed(MouseButton::Left)
+                && mx >= x
+                && mx <= x + icon
+                && my >= y
+                && my <= y + icon
+            {
+                chosen = *mark;
+            }
+        }
+
+        let prompt = "type your name  ·  ←/→ or click an icon  ·  ENTER to start";
+        let pw = measure_text(prompt, None, 18, 1.0).width;
+        draw_text(prompt, (sw - pw) / 2., sh - 90., 18., LIGHTGRAY);
+
+        // Typed characters belong to the name; `get_char_pressed` is a stack,
+        // so reverse a batch to keep the typing order.
+        let mut typed = Vec::new();
+        while let Some(c) = get_char_pressed() {
+            typed.push(c);
+        }
+        for c in typed.into_iter().rev() {
+            if !c.is_control() && name.chars().count() < max_name {
+                name.push(c);
+            }
+        }
+        if is_key_pressed(KeyCode::Backspace) {
+            name.pop();
+        }
+        if is_key_pressed(KeyCode::Left) {
+            chosen = SeatMark::ALL[(chosen.row() + 3) % 4];
+        }
+        if is_key_pressed(KeyCode::Right) {
+            chosen = SeatMark::ALL[(chosen.row() + 1) % 4];
+        }
+        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+            break;
+        }
+        next_frame().await;
+    }
+
+    ui.textures.marks = SeatMarks::for_human(human_seat, chosen, num_players);
+    name.trim().to_string()
+}
+
 async fn run(
     mut game: TnEGame,
     self_play: bool,
@@ -565,6 +784,17 @@ async fn run(
     net: Option<Net>,
 ) {
     let mut ui = GameUIState::new().await;
+    ui.human_seat = human_seat;
+    if !self_play {
+        ui.human_name = player_setup(&mut ui, human_seat, game.num_players).await;
+        let mark = ui
+            .textures
+            .marks
+            .of(human_seat)
+            .map(|m| m.name())
+            .unwrap_or("?");
+        println!("you are {} ({mark})", human_label(&ui.human_name));
+    }
     // One agent per seat. Each keeps its own retained subtree, which survives
     // between the two actions of a seat's own turn and is discarded when an
     // opponent moves — exactly when it describes a position that no longer
@@ -614,6 +844,29 @@ async fn run(
         clear_background(LIGHTGRAY);
 
         ui.draw(&game);
+
+        // The game is over: the board freezes and the result stays up until
+        // the player quits, rather than the window vanishing on the last move.
+        if game.state.is_empty() {
+            draw_end_screen(&game, &ui);
+            next_frame().await;
+            if is_key_pressed(KeyCode::Q) || is_key_pressed(KeyCode::Escape) {
+                return;
+            }
+            if is_key_pressed(KeyCode::S) {
+                screenshot("gameover.png");
+            }
+            continue;
+        }
+
+        // Show/hide other seats' cube lines and the active player's hand.
+        // This is the on-screen button in the status bar as well as the H key.
+        if !self_play && toggle_opponents_clicked() {
+            ui.show_opponents = !ui.show_opponents;
+        }
+        if !self_play && is_key_pressed(KeyCode::H) {
+            ui.show_opponents = !ui.show_opponents;
+        }
 
         // Input is dispatched on the game's own pending action, because at any
         // moment exactly one sub-state is waiting and each wants a different
@@ -977,7 +1230,15 @@ async fn run(
         } else {
             None
         };
-        draw_status(&game, human_seat, pending.is_some(), hint.as_deref());
+        draw_status(
+            &game,
+            human_seat,
+            ui.textures.marks,
+            &ui.human_name,
+            ui.opponents_visible(),
+            pending.is_some(),
+            hint.as_deref(),
+        );
 
         // Present the frame only once every overlay is queued. Drawing these
         // after `next_frame` put them in the *next* frame's command list, where
@@ -1074,28 +1335,17 @@ async fn run(
                             move_count += 1;
                         }
                         None => {
-                            if game.state.is_empty() {
-                                break;
+                            if !game.state.is_empty() {
+                                println!("no legal move found; stopping");
+                                screenshot("no_move.png");
+                                return;
                             }
-                            println!("no legal move found; stopping");
-                            screenshot("no_move.png");
-                            return;
                         }
                     }
                 }
             }
         } else {
             pending = None;
-        }
-
-        if game.state.is_empty() {
-            let standings = game.standings();
-            println!("\n=== final standings ===");
-            for (p, s) in &standings {
-                println!("  {:?}: {}", p, s);
-            }
-            screenshot("gameover.png");
-            return;
         }
     }
 }
@@ -1432,7 +1682,40 @@ fn key_help(game: &TnEGame, human_seat: Player) -> String {
     }
 }
 
-fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool, extra: Option<&str>) {
+fn human_label(name: &str) -> &str {
+    if name.is_empty() {
+        "you"
+    } else {
+        name
+    }
+}
+
+/// Hit box of the "opponents" toggle in the status bar. The width is measured
+/// from the longest label so it does not move when the state changes.
+fn opponents_toggle_rect() -> (f32, f32, f32, f32) {
+    let w = measure_text("opponents: hidden [H]", None, 13, 1.0).width + 10.0;
+    (12.0, screen_height() - 19.0, w, 15.0)
+}
+
+fn toggle_opponents_clicked() -> bool {
+    let (x, y, w, h) = opponents_toggle_rect();
+    let (mx, my) = mouse_position();
+    is_mouse_button_pressed(MouseButton::Left)
+        && mx >= x
+        && mx <= x + w
+        && my >= y
+        && my <= y + h
+}
+
+fn draw_status(
+    game: &TnEGame,
+    human_seat: Player,
+    marks: SeatMarks,
+    human_name: &str,
+    show_opponents: bool,
+    thinking: bool,
+    extra: Option<&str>,
+) {
     let sw = screen_width();
     let sh = screen_height();
     draw_rectangle(
@@ -1452,44 +1735,45 @@ fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool, extra: Option
     );
 
     let to_move = game.next_player();
-    let seats = [
-        (Player::Player1, DARKBLUE),
-        (Player::Player2, GREEN),
-        (Player::Player3, RED),
-        (Player::Player4, YELLOW),
-    ];
     let mut x = 12.0;
-    for (p, c) in seats.iter() {
-        if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
-            continue;
-        }
-        let ps = game.players.get(*p);
-        let active = *p == to_move;
-        let mine = *p == human_seat;
-        draw_rectangle(x, sh - 46.0, 10.0, 10.0, *c);
-        let head = format!(
-            "{}{}",
-            if mine { "YOU " } else { "" },
-            if active { "<" } else { " " }
-        );
+    for p in Player::seats(game.num_players) {
+        let ps = game.players.get(p);
+        let active = p == to_move;
+        let mine = p == human_seat;
+        let reveal = show_opponents || mine || human_seat == Player::None;
+        let mark = marks.of(p).map(|m| m.name()).unwrap_or("");
+        let head = if mine {
+            format!(
+                "{} {}{}",
+                human_label(human_name),
+                if active { "< " } else { "" },
+                mark
+            )
+        } else if active {
+            format!("< {mark}")
+        } else {
+            mark.to_string()
+        };
         draw_text(
             &head,
-            x + 16.0,
+            x,
             sh - 36.0,
             15.0,
             if active { YELLOW } else { LIGHTGRAY },
         );
-        draw_text(
-            &cube_line(ps),
-            x + 16.0,
-            sh - 18.0,
-            15.0,
-            if active {
-                WHITE
-            } else {
-                Color::new(0.8, 0.8, 0.8, 1.0)
-            },
-        );
+        if reveal {
+            draw_text(
+                &cube_line(ps),
+                x,
+                sh - 18.0,
+                15.0,
+                if active {
+                    WHITE
+                } else {
+                    Color::new(0.8, 0.8, 0.8, 1.0)
+                },
+            );
+        }
         x += sw / game.num_players as f32 - 4.0;
     }
 
@@ -1512,15 +1796,134 @@ fn draw_status(game: &TnEGame, human_seat: Player, thinking: bool, extra: Option
     } else {
         YELLOW
     };
-    draw_text(
-        &key_help(game, human_seat),
-        12.0,
-        sh - 4.0,
-        13.0,
-        LIGHTGRAY,
-    );
+
+    // Status bar bottom line: the opponents toggle (a real click target, also
+    // bound to H), then the ordinary key help.
+    let (bx, by, bw, bh) = opponents_toggle_rect();
+    let help_x = if human_seat == Player::None {
+        12.0
+    } else {
+        let label = if show_opponents {
+            "opponents: shown [H]"
+        } else {
+            "opponents: hidden [H]"
+        };
+        draw_rectangle(bx, by, bw, bh, Color::new(0.14, 0.12, 0.10, 1.0));
+        draw_rectangle_lines(
+            bx,
+            by,
+            bw,
+            bh,
+            1.0,
+            Color::new(0.85, 0.72, 0.35, 0.9),
+        );
+        draw_text(
+            label,
+            bx + 5.0,
+            by + 12.0,
+            13.0,
+            if show_opponents { YELLOW } else { LIGHTGRAY },
+        );
+        bx + bw + 14.0
+    };
+    draw_text(&key_help(game, human_seat), help_x, sh - 7.0, 13.0, LIGHTGRAY);
     let w = measure_text(&status, None, 15, 1.0).width;
-    draw_text(&status, (sw - w - 12.0).max(320.0), sh - 4.0, 15.0, colour);
+    draw_text(&status, (sw - w - 12.0).max(320.0), sh - 6.0, 15.0, colour);
+}
+
+/// How a seat is named in the end screen.
+fn seat_label(p: Player, ui: &GameUIState) -> String {
+    let mark = ui.textures.marks.of(p).map(|m| m.name()).unwrap_or("?");
+    if p == ui.human_seat {
+        format!("{} ({mark})", human_label(&ui.human_name))
+    } else {
+        format!("AI {mark}")
+    }
+}
+
+/// Final-results overlay. Unlike the live bar this always shows everyone's
+/// cubes: the game is over, so there is nothing left to keep hidden.
+fn draw_end_screen(game: &TnEGame, ui: &GameUIState) {
+    let sw = screen_width();
+    let sh = screen_height();
+    draw_rectangle(0., 0., sw, sh, Color::new(0.03, 0.02, 0.02, 0.82));
+
+    let standings = game.standings();
+    let panel_w = (sw - 80.0).min(720.0);
+    let panel_h = 150.0 + 44.0 * standings.len() as f32;
+    let x = (sw - panel_w) / 2.;
+    let y = (sh - panel_h) / 2.;
+    draw_rectangle(x, y, panel_w, panel_h, Color::new(0.08, 0.07, 0.06, 0.97));
+    draw_rectangle_lines(
+        x,
+        y,
+        panel_w,
+        panel_h,
+        2.0,
+        Color::new(0.85, 0.72, 0.35, 1.0),
+    );
+
+    let title = "GAME OVER";
+    let tw = measure_text(title, None, 32, 1.0).width;
+    draw_text(title, (sw - tw) / 2., y + 48., 32.0, YELLOW);
+
+    let winner = game.winner();
+    let winner_text = if winner == Player::None {
+        "tie".to_string()
+    } else {
+        format!("winner: {}", seat_label(winner, ui))
+    };
+    let ww = measure_text(&winner_text, None, 20, 1.0).width;
+    draw_text(&winner_text, (sw - ww) / 2., y + 82., 20.0, WHITE);
+
+    for (i, (p, score)) in standings.iter().enumerate() {
+        let top = y + 112.0 + i as f32 * 44.0;
+        let label = seat_label(*p, ui);
+        let line = format!("{}.  {label}   —   score {score}", i + 1);
+        draw_text(
+            &line,
+            x + 34.0,
+            top,
+            19.0,
+            if *p == ui.human_seat {
+                YELLOW
+            } else {
+                WHITE
+            },
+        );
+        draw_text(
+            &cube_line(game.players.get(*p)),
+            x + 34.0,
+            top + 18.0,
+            13.0,
+            Color::new(0.78, 0.78, 0.78, 1.0),
+        );
+    }
+
+    let hint = "press Q to quit  ·  S for a screenshot";
+    let hw = measure_text(hint, None, 15, 1.0).width;
+    draw_text(hint, (sw - hw) / 2., y + panel_h - 16.0, 15.0, LIGHTGRAY);
+}
+
+/// Remaining tiles in the bag, pinned to the top-right corner above the hand.
+///
+/// The end of the game is "the bag runs dry" (R13.1), and the hand column gives
+/// no sign of how close that is. The count is the whole shared bag, not this
+/// seat's hand.
+fn draw_bag_count(game: &TnEGame) {
+    let text = format!("bag {}", game.bag().sum());
+    let size = 14.0;
+    let margin = 6.0;
+    let w = measure_text(&text, None, size as u16, 1.0).width;
+    let x = screen_width() - w - margin;
+    draw_rectangle(
+        x - 4.0,
+        margin - 2.0,
+        w + 8.0,
+        size + 4.0,
+        Color::new(0.05, 0.04, 0.03, 0.75),
+    );
+    draw_text(&text, x, margin + size, size, YELLOW);
 }
 
 fn screenshot(filename: &str) {
@@ -1824,6 +2227,27 @@ mod display_tests {
         let line = cube_line(&ps);
         assert!(line.contains("+1 wild"));
         assert!(line.contains("need B/K"), "{line:?}");
+    }
+
+    /// The chosen icon goes to the human's seat and every active seat still
+    /// gets a distinct mark, for every player count and every starting seat.
+    #[test]
+    fn chosen_icon_is_kept_and_unique() {
+        for n in 2..=4u8 {
+            for human in Player::seats(n) {
+                for chosen in SeatMark::ALL {
+                    let marks = SeatMarks::for_human(human, chosen, n);
+                    assert_eq!(marks.of(human), Some(chosen));
+                    let used: Vec<SeatMark> =
+                        Player::seats(n).iter().map(|p| marks.of(*p).unwrap()).collect();
+                    for (i, a) in used.iter().enumerate() {
+                        for b in &used[i + 1..] {
+                            assert_ne!(a, b, "{n}p {human:?} chose {chosen:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Catastrophe placement must be reachable from the UI.
