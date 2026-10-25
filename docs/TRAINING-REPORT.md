@@ -106,3 +106,41 @@ cargo run --release -- nnladder --games 100 --seed 21 \
 - `runs/best.bin` — copy of `w1.bin` (the strongest).
 - `runs/it{0,1,2}.bin` — replay buffers used for training.
 - `runs/iter0.log`, `runs/chain.log` — full stdout from the chain run.
+## 2026-10-25: honest search and retrain
+
+Search no longer sees what a player cannot: each search gets a private RNG
+seed (it used to replay the real future bag draws) and, with `hide_hands`
+(default on), opponents' hands are re-dealt from the unseen pool; parallel
+workers each draw their own sample. Net inputs carry the *expected* opponent
+hand colours. Old replay files (`runs/it*.bin`) contain the true hands, so the
+retrain used fresh data only.
+
+Gate: `nnladder --seats A,B` (two specs) plays each setup as A,B,A,B and
+B,A,B,A and reports A's per-game score edge with a 95% interval, one sample
+per setup. All runs below: 150 setups x2, 400 sims, alpha 0.7, honest agents.
+
+| A vs B | score edge | A win share |
+|---|---|---|
+| h1w (1 iter, 2000 games from best) vs old best | +0.05 ± 0.23 | 46.7% (inconclusive) |
+| attack_odds=2 vs 0 (old best net) | -0.28 ± 0.21 | 43.3% (worse; default stays 0) |
+| h2w (2nd iter, h1+h2 data, init h1w) vs old best | **+0.26 ± 0.25** | 51.0% (promoted) |
+
+Earlier, with the cheating search, attack_odds=2 vs 0 over 256 games was also
+slightly worse (4.50 vs 4.60 mean score).
+
+Self-play used playout caps (25% full 400-sim searches, recorded; the rest 50
+sims, unrecorded): 2000 games ≈ 51–69 min on 32 cores, ~37k rows. Reproduce:
+
+    gen --games 2000 --sims 400 --depth 8 --children 100 --alpha 0.7 \
+        --net runs/best.bin --threads 8 --parallel 4 --out runs/honest/hN.bin
+    train.py --replay runs/honest/h*.bin --init <prev> --out runs/honest/hNw.bin \
+        --epochs 12 --batch 4096 --lr 2e-3
+    nnladder --net runs/honest/hNw.bin --net-b runs/best.bin --games 150 \
+        --seats az:400:0.7,azb:400:0.7
+
+Profile of the arena at 400 sims (perf, 30 s): network forward 28–34%,
+`nearby_kingdom_count` 11–20% (now avoided in `validate_action`), kingdom
+flood fills ~8%, malloc/free ~6%.
+
+Known oddity, not investigated: low-sim heuristic agents (sims ≤ 30) score
+~0 against `random` seats, on the code before these changes too.
