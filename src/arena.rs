@@ -871,6 +871,51 @@ pub fn arena_4p(
     seed: u64,
     max_moves: u32,
 ) -> Vec<AgentStanding> {
+    let per_game = arena_4p_games(map, games, agents, seed, max_moves);
+    standings(agents, &per_game)
+}
+
+/// Paired A-vs-B gate. Seats alternate A,B,A,B; every setup is played again
+/// with the seats rotated by one, so each setup is one sample (seat rotations
+/// of one setup are not independent) and seat bias cancels.
+/// Returns (mean score edge of A per game, its 95% half-width, A's win share).
+pub fn paired_gate(
+    map: &crate::maps::MapSpec,
+    setups: u32,
+    a: &Agent4p,
+    b: &Agent4p,
+    seed: u64,
+    max_moves: u32,
+) -> (f64, f64, f64) {
+    let ab = [a.clone(), b.clone(), a.clone(), b.clone()];
+    let ba = [b.clone(), a.clone(), b.clone(), a.clone()];
+    let g1 = arena_4p_games(map, setups, &ab, seed, max_moves);
+    let g2 = arena_4p_games(map, setups, &ba, seed, max_moves);
+    let edge = |sc: &[u8], a_even: bool| {
+        let (e, o) = (sc[0] as f64 + sc[2] as f64, sc[1] as f64 + sc[3] as f64);
+        (if a_even { e - o } else { o - e }) / 2.0
+    };
+    let wins = |r: &[usize], a_even: bool| r.iter().enumerate()
+        .filter(|(i, &k)| k == 0 && (i % 2 == 0) == a_even).count() as f64;
+    let d: Vec<f64> = g1.iter().zip(&g2)
+        .map(|((s1, _), (s2, _))| (edge(s1, true) + edge(s2, false)) / 2.0)
+        .collect();
+    let n = d.len().max(2) as f64;
+    let mean = d.iter().sum::<f64>() / n;
+    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let wa: f64 = g1.iter().map(|(_, r)| wins(r, true)).sum::<f64>()
+        + g2.iter().map(|(_, r)| wins(r, false)).sum::<f64>();
+    let wall: f64 = g1.iter().chain(&g2).map(|(_, r)| r.iter().filter(|&&k| k == 0).count() as f64).sum();
+    (mean, 1.96 * (var / n).sqrt(), wa / wall.max(1.0))
+}
+
+fn arena_4p_games(
+    map: &crate::maps::MapSpec,
+    games: u32,
+    agents: &[Agent4p],
+    seed: u64,
+    max_moves: u32,
+) -> Vec<(Vec<u8>, Vec<usize>)> {
     assert!(
         (2..=4).contains(&agents.len()),
         "arena needs 2..=4 seats"
@@ -902,12 +947,17 @@ pub fn arena_4p(
             .flat_map(|h| h.join().unwrap())
             .collect()
     });
+    per_game
+}
+
+fn standings(agents: &[Agent4p], per_game: &[(Vec<u8>, Vec<usize>)]) -> Vec<AgentStanding> {
+    let n = agents.len();
 
     let mut score_tot = vec![0.0f64; n];
     let mut win_tot = vec![0.0f64; n];
     let mut rank_tot = vec![0.0f64; n];
     let mut counted = 0.0f64;
-    for (scores, ranks) in &per_game {
+    for (scores, ranks) in per_game {
         for seat in 0..n {
             score_tot[seat] += scores[seat] as f64;
             rank_tot[seat] += ranks[seat] as f64;

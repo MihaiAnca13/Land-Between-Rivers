@@ -849,6 +849,19 @@ fn cmd_nnladder(args: &[String]) {
             }
         })
         .collect();
+    if agents.len() == 2 {
+        // Two seat specs = paired gate: A,B,A,B and B,A,B,A on the same setups.
+        let t = std::time::Instant::now();
+        let (edge, hw, wshare) = arena::paired_gate(
+            &maps::MapSpec::default_map(), games, &agents[0], &agents[1], seed, max_moves);
+        println!(
+            "gate: {} setups x2  A-B score edge {:+.3} ± {:.3} (95%)  A win share {:.1}%  {}  ({:.1}s)",
+            games, edge, hw, 100.0 * wshare,
+            if edge - hw > 0.0 { "A BETTER" } else if edge + hw < 0.0 { "B BETTER" } else { "inconclusive" },
+            t.elapsed().as_secs_f64()
+        );
+        return;
+    }
     println!("nnladder: games={} seed={} net={}", games, seed, if net.is_some() { "yes" } else { "no" });
     let t = std::time::Instant::now();
     let res = arena::arena_4p(
