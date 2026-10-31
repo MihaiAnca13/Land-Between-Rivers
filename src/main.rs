@@ -31,6 +31,7 @@ pub mod az;
 pub mod eval;
 pub mod features;
 pub mod gen;
+pub mod lbr;
 pub mod maps;
 pub mod nn;
 pub mod puct;
@@ -133,6 +134,8 @@ fn main() {
         "gen" => cmd_gen(&args),
         "nnladder" => cmd_nnladder(&args),
         "nnbench" => cmd_nnbench(&args),
+        "lbr-move" => cmd_lbr_move(&args),
+        "lbr-serve" => cmd_lbr_serve(&args),
         #[cfg(feature = "game")]
         "view" => {
             let path = args.get(2).cloned().expect("no path");
@@ -154,6 +157,7 @@ fn main() {
                  \x20         eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
                  \x20         play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
                  \x20         inspect FILE (diagnose a dump written with the D key)\n\
+                 \x20         lbr-move (JSON request on stdin) | lbr-serve [--host H --port P --sims K --alpha A --net PATH]\n\
                  \x20         test | perft | view"
             );
             std::process::exit(2);
@@ -611,8 +615,57 @@ fn cmd_tune(args: &[String]) {
 // Neural-agent pipeline: self-play data, strength ladder, search benchmark
 // ---------------------------------------------------------------------------
 
-fn load_net_or_die(path: &str) -> Option<az::SharedNet> {
-    if path.is_empty() {
+/// Default network for the live LBR service, matching the interactive `play`
+/// path: `runs/best.bin` when it exists.
+fn default_lbr_net() -> String {
+    let candidate = "runs/best.bin".to_string();
+    if std::path::Path::new(&candidate).exists() {
+        candidate
+    } else {
+        String::new()
+    }
+}
+
+/// One LBR decision from a JSON request on stdin (used by tests and by hand).
+fn cmd_lbr_move(args: &[String]) {
+    use std::io::Read;
+
+    let sims = arg_u64(args, "--sims", 400) as u32;
+    let alpha = arg_f32(args, "--alpha", 0.7);
+    let net = load_net_or_die(&arg_str(args, "--net", &default_lbr_net()));
+
+    let mut input = String::new();
+    if let Err(error) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("cannot read stdin: {error}");
+        std::process::exit(2);
+    }
+    let request: serde_json::Value = match serde_json::from_str(&input) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("bad request JSON: {error}");
+            std::process::exit(2);
+        }
+    };
+    match lbr::choose_move_json(&request, sims, alpha, net.as_deref(), fresh_seed()) {
+        Ok(action) => println!("{}", serde_json::json!({"action": action})),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Long-running HTTP service: `POST /move` with `{state, seat}`.
+fn cmd_lbr_serve(args: &[String]) {
+    let host = arg_str(args, "--host", "127.0.0.1");
+    let port = arg_u64(args, "--port", 8731) as u16;
+    let sims = arg_u64(args, "--sims", 400) as u32;
+    let alpha = arg_f32(args, "--alpha", 0.7);
+    let net = lbr::load_net(&arg_str(args, "--net", &default_lbr_net()));
+    lbr::serve(&host, port, sims, alpha, net);
+}
+
+fn load_net_or_die(path: &str) -> Option<az::SharedNet> {    if path.is_empty() {
         return None;
     }
     match az::load_net(path) {

@@ -108,7 +108,7 @@ pub struct TnEGame {
     pub board: Board,
     pub players: Players,
     pub move_history: MoveHistory<6>,
-    bag: Tiles,
+    pub bag: Tiles,
 
     pub available_monuments: Vec<MonumentType>,
     pub monuments: Vec<Monument>,
@@ -116,7 +116,7 @@ pub struct TnEGame {
     pub state: Vec<GameState>,
 
     pub play_action_stack: Vec<(Player, PlayerAction)>,
-    player_turn: Player,
+    pub player_turn: Player,
 
     /// the last player who executed 2 actions
     pub last_player: Player,

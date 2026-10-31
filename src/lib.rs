@@ -5,6 +5,7 @@ pub mod features;
 pub mod game;
 pub mod gen;
 pub mod history;
+pub mod lbr;
 pub mod maps;
 pub mod nn;
 pub mod puct;
