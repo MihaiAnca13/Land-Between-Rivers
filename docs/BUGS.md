@@ -402,6 +402,31 @@ validation agree on an empty space.
 
 ---
 
+### A6. Catastrophe placements collapsed to the top-left square ✅ [FIXED]
+`src/eval.rs` (`prior_weights`) + `src/puct.rs` / `src/az.rs` (`expand`)
+
+Every catastrophe square received the same prior (`catastrophe_base`, plus a
+monument bonus that never applies in the opening). `legal_actions` orders ties
+row-major, and the child cap force-includes exactly one move per action kind
+using a strict `>` comparison, so the single catastrophe that survived the cap
+was always the first legal square in row-major order — `1A`, then `1B`, and so
+on. The agent never evaluated the other squares. At the opening, with 408 legal
+moves and `max_children` 150, the root kept exactly one catastrophe: `1A`.
+
+**[FIXED]** catastrophes now carry a positional prior:
+
+- `catastrophe_leader_kill` — breaks the only temple supporting a leader
+  (reward for an opponent's, penalty for our own);
+- `catastrophe_enemy_frontier` — removes a square an opposing kingdom could
+  still score on;
+- `catastrophe_own_frontier` — penalty for wasting our own scoring space.
+
+Covered by `catastrophe_prior_prefers_leader_kills_and_frontier_denial`.
+Note the residual case: with no leaders on the board yet there is no positional
+signal, so a catastrophe played that early still ties and resolves to `1A`.
+
+---
+
 ## B14 — wars were decided by support tiles alone **[FIXED]**
 
 Violates rulebook L70-71:
