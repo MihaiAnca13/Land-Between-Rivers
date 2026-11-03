@@ -2000,6 +2000,9 @@ pub fn default_cfg(sims: u32, alpha: f32) -> AzConfig {
         max_depth: 12,
         max_children: 100,
         descend_to_horizon: true,
+        // Average over eight hidden-hand deals instead of committing the whole
+        // budget to one sampled deal. `sims` is split across them.
+        determinizations: 8,
         alpha_policy: alpha,
         alpha_value: alpha,
         value_source: crate::az::ValueSource::Utility,

@@ -147,6 +147,10 @@ fn main() {
             let path = args.get(2).cloned().expect("usage: inspect <dump.json>");
             inspect_dump(&path);
         }
+        "why" => {
+            let path = args.get(2).cloned().expect("usage: why <dump.json>");
+            cmd_why(&path, &args);
+        }
         "test" => test_play(),
         "perft" => test_perft(),
         _ => {
@@ -157,6 +161,7 @@ fn main() {
                  \x20         eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
                  \x20         play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
                  \x20         inspect FILE (diagnose a dump written with the D key)\n\
+                 \x20         why FILE [--sims K --alpha A --parallel N] (run the az agent and explain its root)\n\
                  \x20         lbr-move (JSON request on stdin) | lbr-serve [--host H --port P --sims K --alpha A --net PATH]\n\
                  \x20         test | perft | view"
             );
@@ -1180,6 +1185,204 @@ pub fn view_custom() {
 pub fn view_history_json(path: &str) {
     let buf = HistoryBuffer::load(path).unwrap();
     visualizer::history_viewer(buf.history);
+}
+
+/// Run the shipped agent on a dumped position and explain the root: which
+/// actions survived the child cap, their blended priors and their visit counts.
+fn cmd_why(path: &str, args: &[String]) {
+    let dump = GameDump::load(path).unwrap_or_else(|e| {
+        eprintln!("could not load dump {path}: {e}");
+        std::process::exit(1);
+    });
+    let game = &dump.game;
+    let sims = arg_u64(args, "--sims", 4000) as u32;
+    let alpha = arg_f32(args, "--alpha", 0.7);
+    let alpha_policy = arg_f32(args, "--alpha-policy", alpha);
+    let alpha_value = arg_f32(args, "--alpha-value", alpha);
+    let children = arg_u64(args, "--children", 100) as usize;
+    let parallel = arg_u64(args, "--parallel", 1) as usize;
+    let hide_hands = !args.iter().any(|a| a == "--show-hands");
+    let determinizations = arg_u64(args, "--determinizations", 8) as usize;
+    let net_path = arg_str(args, "--net", "runs/best.bin");
+    let net = load_net_or_die(&net_path).map(|n| (*n).clone());
+    let seed = arg_u64(args, "--agent-seed", 0x5EED);
+
+    let cfg = az::AzConfig {
+        sims,
+        dirichlet_alpha: 0.0,
+        dirichlet_eps: 0.0,
+        temperature: 0.0,
+        max_depth: 12,
+        max_children: children,
+        parallel,
+        hide_hands,
+        determinizations,
+        descend_to_horizon: true,
+        alpha_policy,
+        alpha_value,
+        value_source: az::ValueSource::Utility,
+        ..az::AzConfig::default()
+    };
+
+    let legal = puct::legal_actions(game);
+    let actor = game.next_player();
+    println!(
+        "why: {path}   actor={actor:?}   legal={}   sims={sims} alpha={alpha_policy}/{alpha_value} children={children} deals={determinizations} net={net_path}",
+        legal.len()
+    );
+
+    // Heuristic-only ranking, before the network is blended in.
+    let weights = eval::prior_weights(game, &legal, &eval::PriorWeights::default());
+    let mut cats: Vec<(usize, f32)> = legal
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a, Action::PlaceCatastrophe(_)))
+        .map(|(i, _)| (i, weights[i]))
+        .collect();
+    cats.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    println!(
+        "\nheuristic catastrophe ranking ({} squares):",
+        cats.len()
+    );
+    for (i, w) in cats.iter() {
+        println!("  {w:8.3}  {:?}", legal[*i]);
+    }
+    let first_cat = cats.first().map(|(i, _)| *i);
+
+    let net_for_eval = net.clone();
+    let mut agent = az::AzAgent::new(cfg, net, seed);
+
+    // Show the hidden-hand deal the root search will use, next to the real
+    // hands, so a determinisation-driven choice is visible.
+    {
+        let mut probe = game.clone();
+        let mut rng = agent.rng;
+        probe.rng = game::Rng(rng.next_u64());
+        if cfg.hide_hands {
+            probe.redeal_hidden(actor, &mut rng);
+        }
+        println!("\nhidden-hand deal used by the search:");
+        for p in [Player::Player1, Player::Player2, Player::Player3, Player::Player4] {
+            if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
+                continue;
+            }
+            let sampled = probe.players.get(p);
+            let real = game.players.get(p);
+            println!(
+                "  {:?}: sampled R{} B{} G{} K{}   real R{} B{} G{} K{}",
+                p,
+                sampled.hand_red, sampled.hand_blue, sampled.hand_green, sampled.hand_black,
+                real.hand_red, real.hand_blue, real.hand_green, real.hand_black
+            );
+        }
+    }
+    let Some(res) = agent.search(game) else {
+        println!("search returned no move");
+        return;
+    };
+    println!("search chosen: {:?}", res.action);
+
+    let mut order: Vec<usize> = (0..res.root_actions.len()).collect();
+    order.sort_by(|&a, &b| res.visits[b].cmp(&res.visits[a]));
+    println!(
+        "\nroot children kept ({}), by visits:",
+        res.root_actions.len()
+    );
+    println!("  {:>6} {:>9} {:>7}  action", "visits", "prior", "Q");
+    for &i in order.iter().take(40) {
+        let n = res.visits[i];
+        let q = if n > 0 {
+            res.root_w[i][actor.index().unwrap_or(0)] / n as f32
+        } else {
+            f32::NAN
+        };
+        println!(
+            "  {n:6} {:9.5} {q:7.3}  {:?}",
+            res.root_priors[i], res.root_actions[i]
+        );
+    }
+
+    // Where did the heuristic's preferred catastrophe land?
+    if let Some(i) = first_cat {
+        let best_cat = legal[i];
+        println!(
+            "\nheuristic best catastrophe: {:?} (weight {:.3})",
+            best_cat, weights[i]
+        );
+        let kept = res
+            .root_actions
+            .iter()
+            .enumerate()
+            .find(|(_, a)| **a == best_cat)
+            .map(|(j, _)| j);
+        match kept {
+            Some(j) => println!(
+                "  survived the cap: prior {:.5}, visits {}",
+                res.root_priors[j], res.visits[j]
+            ),
+            None => println!("  did not survive the child cap"),
+        }
+    }
+    let kept_cats: Vec<(usize, f32)> = res
+        .root_actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a, Action::PlaceCatastrophe(_)))
+        .map(|(j, _)| (j, res.root_priors[j]))
+        .collect();
+    println!("\ncatastrophes kept in the root tree: {}", kept_cats.len());
+    for (j, p) in kept_cats {
+        let n = res.visits[j];
+        let q = if n > 0 {
+            res.root_w[j][actor.index().unwrap_or(0)] / n as f32
+        } else {
+            f32::NAN
+        };
+        println!(
+            "  prior {:.5} visits {} Q {:.3}  {:?}",
+            p, n, q, res.root_actions[j]
+        );
+    }
+
+    // Immediate leaf value of a few candidate successors, to separate "the
+    // position after this move already looks good" from "the search found a
+    // good line".
+    let evaluator = eval::DomainEvaluator::new();
+    let mut scratch = nn::Scratch::default();
+    let mut feats = [0.0f32; features::NFEAT];
+    let a = cfg.alpha_value.clamp(0.0, 1.0);
+    let mut sample: Vec<usize> = order.iter().take(8).copied().collect();
+    for (j, _) in res
+        .root_actions
+        .iter()
+        .enumerate()
+        .filter(|(_, act)| matches!(act, Action::PlaceCatastrophe(_)))
+    {
+        if !sample.contains(&j) {
+            sample.push(j);
+        }
+    }
+    println!("\nimmediate leaf value of candidate successors (P1):");
+    println!("  {:>7} {:>7} {:>7}  action", "blend", "heur", "net");
+    for &j in &sample {
+        let mut succ = game.clone();
+        if succ.process(res.root_actions[j]).is_err() {
+            continue;
+        }
+        let heur = evaluator.utility_vector(&succ)[actor.index().unwrap_or(0)];
+        let mut netv = f32::NAN;
+        if a > 0.0 {
+            if let Some(n) = net_for_eval.as_ref() {
+                features::extract(&succ, &mut feats);
+                let o = n.forward(&feats, &mut scratch);
+                netv = o.utility[actor.index().unwrap_or(0)];
+            }
+        }
+        let blend = if netv.is_nan() { heur } else { a * netv + (1.0 - a) * heur };
+        println!("  {blend:7.3} {heur:7.3} {netv:7.3}  {:?}", res.root_actions[j]);
+    }
+
+    assert!(res.visits.len() == res.root_actions.len());
 }
 
 /// Headless diagnosis of a snapshot written by the in-game `D` key.
