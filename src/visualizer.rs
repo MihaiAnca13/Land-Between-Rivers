@@ -5,7 +5,8 @@ use macroquad::{miniquad::conf::Icon, prelude::*};
 use std::time::Instant;
 
 use crate::game::{
-    Action, Leader, MonumentType, Player, PlayerAction, Pos, TileType, Tiles, TnEGame, H, W,
+    Action, Bitboard, Leader, MonumentType, Player, PlayerAction, Pos, TileType, Tiles, TnEGame, H,
+    W, RIVER,
 };
 use crate::pos;
 
@@ -437,10 +438,164 @@ impl Textures {
     }
 }
 
+/// The board background is 240x160, the original Gameboy canvas: a grid of
+/// 13px cells with one pixel of red rule between them, taken from
+/// `assets/map.png`.
+///
+/// That file bakes the rulebook river and its temple icons into the pixels, so
+/// drawing a generated board on top of it showed the rulebook river under the
+/// new temples. Any board other than the rulebook one is therefore painted from
+/// its own river bitboard.
+const BG_W: usize = 240;
+const BG_H: usize = 160;
+/// Top-left corner of the grid rule inside the background.
+const GRID_X: usize = 16;
+const GRID_Y: usize = 7;
+const GRID_CELL: usize = 13;
+
+const BG_COLOR: (u8, u8, u8) = (217, 160, 102);
+const LAND_COLOR: (u8, u8, u8) = (226, 169, 111);
+const GRID_COLOR: (u8, u8, u8) = (172, 50, 50);
+const WATER_COLOR: (u8, u8, u8) = (63, 63, 116);
+const WATER_EDGE: (u8, u8, u8) = (34, 32, 52);
+
+fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::from_rgba(c.0, c.1, c.2, 255)
+}
+
+/// Paint a board background for `river` on a `width` x `height` board, or
+/// `None` when the shipped rulebook art already matches the layout.
+fn board_image(base: &Image, river: &Bitboard, width: u8, height: u8) -> Option<Image> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == W && h == H && *river == *RIVER {
+        return None;
+    }
+
+    let mut img = Image::gen_image_color(BG_W as u16, BG_H as u16, rgb(BG_COLOR));
+
+    // Column letters and row numbers live in the margins of the shipped art.
+    // Copy the ones this board uses; the rest stay blank.
+    for j in 0..w {
+        for y in 0..GRID_Y {
+            for x in 0..GRID_CELL {
+                let px = (GRID_X + 1 + j * GRID_CELL + x) as u32;
+                img.set_pixel(px, y as u32, base.get_pixel(px, y as u32));
+            }
+        }
+    }
+    for i in 0..h {
+        for y in 0..GRID_CELL {
+            let py = (GRID_Y + 1 + i * GRID_CELL + y) as u32;
+            for x in 0..GRID_X {
+                img.set_pixel(x as u32, py, base.get_pixel(x as u32, py));
+            }
+        }
+    }
+
+    let grid_w = w * GRID_CELL;
+    let grid_h = h * GRID_CELL;
+    for y in 0..=grid_h {
+        for x in 0..=grid_w {
+            img.set_pixel((GRID_X + x) as u32, (GRID_Y + y) as u32, rgb(LAND_COLOR));
+        }
+    }
+    for j in 0..=w {
+        for y in 0..=grid_h {
+            img.set_pixel(
+                (GRID_X + j * GRID_CELL) as u32,
+                (GRID_Y + y) as u32,
+                rgb(GRID_COLOR),
+            );
+        }
+    }
+    for i in 0..=h {
+        for x in 0..=grid_w {
+            img.set_pixel(
+                (GRID_X + x) as u32,
+                (GRID_Y + i * GRID_CELL) as u32,
+                rgb(GRID_COLOR),
+            );
+        }
+    }
+
+    let is_water = |i: i32, j: i32| -> bool {
+        i >= 0
+            && j >= 0
+            && (i as usize) < h
+            && (j as usize) < w
+            && river.get(pos!(i as u8, j as u8))
+    };
+
+    for i in 0..h {
+        for j in 0..w {
+            if !river.get(pos!(i as u8, j as u8)) {
+                continue;
+            }
+            let x0 = GRID_X + j * GRID_CELL;
+            let y0 = GRID_Y + i * GRID_CELL;
+            // Paint over the rules too, so neighbouring water cells join up.
+            for dy in 0..=GRID_CELL {
+                for dx in 0..=GRID_CELL {
+                    let px = (x0 + dx).min(GRID_X + grid_w);
+                    let py = (y0 + dy).min(GRID_Y + grid_h);
+                    img.set_pixel(px as u32, py as u32, rgb(WATER_COLOR));
+                }
+            }
+        }
+    }
+
+    // A dark rim where the water meets land, like the hand-drawn rulebook
+    // river. A bank on the board edge stays open so the river runs off it.
+    for i in 0..h {
+        for j in 0..w {
+            if !river.get(pos!(i as u8, j as u8)) {
+                continue;
+            }
+            let x0 = GRID_X + j * GRID_CELL;
+            let y0 = GRID_Y + i * GRID_CELL;
+            let (ii, jj) = (i as i32, j as i32);
+            let edge = rgb(WATER_EDGE);
+            if ii > 0 && !is_water(ii - 1, jj) {
+                for dx in 0..=GRID_CELL {
+                    img.set_pixel((x0 + dx) as u32, y0 as u32, edge);
+                }
+            }
+            if (i + 1) < h && !is_water(ii + 1, jj) {
+                for dx in 0..=GRID_CELL {
+                    img.set_pixel((x0 + dx) as u32, (y0 + GRID_CELL) as u32, edge);
+                }
+            }
+            if jj > 0 && !is_water(ii, jj - 1) {
+                for dy in 0..=GRID_CELL {
+                    img.set_pixel(x0 as u32, (y0 + dy) as u32, edge);
+                }
+            }
+            if (j + 1) < w && !is_water(ii, jj + 1) {
+                for dy in 0..=GRID_CELL {
+                    img.set_pixel((x0 + GRID_CELL) as u32, (y0 + dy) as u32, edge);
+                }
+            }
+        }
+    }
+
+    Some(img)
+}
+
+/// The board background for a layout: the hand-drawn rulebook art, or a
+/// background painted from the river bitboard.
+fn board_texture(base: &Image, river: &Bitboard, width: u8, height: u8) -> Texture2D {
+    let img = board_image(base, river, width, height);
+    Texture2D::from_image(img.as_ref().unwrap_or(base))
+}
+
 struct GameUIState {
     textures: Textures,
     selected: Option<Result<TileType, Leader>>,
     map: Texture2D,
+    /// The shipped board art, kept so the background can be repainted when the
+    /// player picks another map.
+    map_base: Image,
     /// The human's chair, or `None` for self-play and history viewing.
     human_seat: Player,
     /// The name typed on the setup screen (empty means "you").
@@ -451,18 +606,35 @@ struct GameUIState {
 }
 
 impl GameUIState {
-    async fn new() -> Self {
+    async fn new(game: &TnEGame) -> Self {
         let textures = Textures::new(SeatMarks::identity()).await;
-        let map = load_texture("assets/map.png").await.unwrap();
+        let map_base = load_texture("assets/map.png")
+            .await
+            .unwrap()
+            .get_texture_data();
+        let mut map = board_texture(
+            &map_base,
+            &game.board.river,
+            game.board.width,
+            game.board.height,
+        );
         map.set_filter(FilterMode::Nearest);
         Self {
             textures,
             map,
+            map_base,
             selected: None,
             human_seat: Player::None,
             human_name: String::new(),
             show_opponents: false,
         }
+    }
+
+    /// Repaint the board background for another layout.
+    fn set_board(&mut self, river: &Bitboard, width: u8, height: u8) {
+        let mut map = board_texture(&self.map_base, river, width, height);
+        map.set_filter(FilterMode::Nearest);
+        self.map = map;
     }
 
     /// Whether hidden seats' information may be drawn. Self-play and history
@@ -646,7 +818,7 @@ impl GameUIState {
 }
 
 async fn run_history(history: Vec<TnEGame>) {
-    let ui = GameUIState::new().await;
+    let ui = GameUIState::new(&history[0]).await;
     let mut i = history.len() - 1;
     loop {
         let game = &history[i];
@@ -677,6 +849,7 @@ async fn player_setup(
 ) -> (String, bool, usize) {
     let maps = crate::maps::builtin_maps();
     let mut map_idx = maps.iter().position(|m| m.name == current_map).unwrap_or(0);
+    let mut shown_map = map_idx;
     let default = human_seat
         .index()
         .map(|i| SeatMark::ALL[i])
@@ -797,6 +970,11 @@ async fn player_setup(
             }
             mx0 += tw + 30.0;
         }
+        if map_idx != shown_map {
+            shown_map = map_idx;
+            let m = &maps[map_idx];
+            ui.set_board(&m.river, m.width, m.height);
+        }
         let picked = &maps[map_idx];
         draw_text(
             &format!(
@@ -889,7 +1067,7 @@ async fn run(
     seed: u64,
     map_name: String,
 ) {
-    let mut ui = GameUIState::new().await;
+    let mut ui = GameUIState::new(&game).await;
     ui.human_seat = human_seat;
     if !self_play {
         let (name, finish_round, map_idx) = player_setup(
@@ -904,6 +1082,7 @@ async fn run(
         let np = game.num_players;
         game = crate::maps::builtin_maps()[map_idx].start_game(np, seed);
         game.finish_round = finish_round;
+        ui.set_board(&game.board.river, game.board.width, game.board.height);
         let mark = ui
             .textures
             .marks
@@ -2193,6 +2372,28 @@ fn process(game: &mut TnEGame, action: Action) {
 mod prompt_tests {
     use super::*;
     use crate::maps::MapSpec;
+
+    /// The shipped background art bakes the rulebook river into its pixels.
+    /// A board with a different river must be painted from that river instead,
+    /// otherwise the old river shows under the new temples.
+    #[test]
+    fn board_background_is_painted_from_its_own_river() {
+        let base = Image::gen_image_color(BG_W as u16, BG_H as u16, rgb(BG_COLOR));
+        let mut river = Bitboard::new();
+        river.set(pos!(0, 0));
+
+        assert!(board_image(&base, &RIVER, W as u8, H as u8).is_none());
+
+        let img = board_image(&base, &river, 4, 3).expect("non-rulebook layout");
+        let at = |x: usize, y: usize| img.get_pixel(x as u32, y as u32);
+        // The top-left cell is water, painted over its top and left rules.
+        assert_eq!(at(GRID_X + 1, GRID_Y + 1), rgb(WATER_COLOR));
+        // The cell to its right is land, with the water's dark bank between.
+        assert_eq!(at(GRID_X + GRID_CELL, GRID_Y + 1), rgb(WATER_EDGE));
+        assert_eq!(at(GRID_X + GRID_CELL + 2, GRID_Y + 1), rgb(LAND_COLOR));
+        // Past the 4x3 board the canvas is blank.
+        assert_eq!(at(GRID_X + 4 * GRID_CELL + 2, GRID_Y + 2), rgb(BG_COLOR));
+    }
 
     /// The prompt is the only thing that tells the player which input is wanted.
     /// A war asks for a *number of tiles* and a formed 2x2 asks for a monument
