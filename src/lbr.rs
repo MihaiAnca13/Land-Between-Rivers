@@ -415,6 +415,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
         num_players: state.num_seats as u8,
         start_player: Player::Player1,
         rng: Rng::new(seed),
+        finish_round: false,
     };
 
     match &state.pending {

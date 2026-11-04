@@ -668,13 +668,19 @@ async fn run_history(history: Vec<TnEGame>) {
 /// It used to be fixed to the seat index, so there was no way to pick one.
 /// Typed name text owns the character keys, so the icon is chosen with the
 /// arrow keys or a click rather than numbered.
-async fn player_setup(ui: &mut GameUIState, human_seat: Player, num_players: u8) -> String {
+async fn player_setup(
+    ui: &mut GameUIState,
+    human_seat: Player,
+    num_players: u8,
+    finish_round: bool,
+) -> (String, bool) {
     let default = human_seat
         .index()
         .map(|i| SeatMark::ALL[i])
         .unwrap_or(SeatMark::Bull);
     let mut chosen = default;
     let mut name = String::new();
+    let mut finish_round = finish_round;
     let max_name = 16;
 
     loop {
@@ -748,6 +754,31 @@ async fn player_setup(ui: &mut GameUIState, human_seat: Player, num_players: u8)
             }
         }
 
+        // End-rule checkbox: play the current round out when the bag runs dry
+        // instead of stopping mid-round.
+        let cb = 24.;
+        let cb_x = (sw - 520.) / 2.;
+        let cb_y = 332.;
+        draw_rectangle_lines(cb_x, cb_y, cb, cb, 2., Color::new(0.85, 0.72, 0.35, 0.9));
+        if finish_round {
+            draw_rectangle(cb_x + 4., cb_y + 4., cb - 8., cb - 8., YELLOW);
+        }
+        draw_text(
+            "Finish the round when the bag runs out",
+            cb_x + cb + 12.,
+            cb_y + 19.,
+            18.,
+            WHITE,
+        );
+        if is_mouse_button_pressed(MouseButton::Left)
+            && mx >= cb_x - 4.
+            && mx <= cb_x + 520.
+            && my >= cb_y - 4.
+            && my <= cb_y + cb + 4.
+        {
+            finish_round = !finish_round;
+        }
+
         let prompt = "type your name  ·  ←/→ or click an icon  ·  ENTER to start";
         let pw = measure_text(prompt, None, 18, 1.0).width;
         draw_text(prompt, (sw - pw) / 2., sh - 90., 18., LIGHTGRAY);
@@ -788,7 +819,7 @@ async fn player_setup(ui: &mut GameUIState, human_seat: Player, num_players: u8)
     }
 
     ui.textures.marks = SeatMarks::for_human(human_seat, chosen, num_players);
-    name.trim().to_string()
+    (name.trim().to_string(), finish_round)
 }
 
 async fn run(
@@ -801,7 +832,10 @@ async fn run(
     let mut ui = GameUIState::new().await;
     ui.human_seat = human_seat;
     if !self_play {
-        ui.human_name = player_setup(&mut ui, human_seat, game.num_players).await;
+        let (name, finish_round) =
+            player_setup(&mut ui, human_seat, game.num_players, game.finish_round).await;
+        ui.human_name = name;
+        game.finish_round = finish_round;
         let mark = ui
             .textures
             .marks

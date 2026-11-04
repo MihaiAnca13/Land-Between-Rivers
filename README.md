@@ -50,16 +50,41 @@ cargo run --release -- gen --games 3000 --sims 300 --depth 8 --alpha 0 --out run
 # Play against it (4p, you are seat 1, ~4000 sims/move)
 cargo run --release --features game -- play --players 4 --seat 1 --sims 4000
 
+# Choose a board: the rulebook map or a generated one that passed the gate
+cargo run --release -- maps
+cargo run --release --features game -- play --map twin-bends
+cargo run --release --features game -- play --map the-fork --finish-round
+
 # Desktop game (macroquad window)
 cargo run --release --features game -- play
 cargo run --release --features game -- selfplay   # watch AI self-play
 ```
 
-### `eval-maps` stages
+### `eval-maps` and `search-maps`
 
-Progressive budgets (PRD 004 §5): `screening` (40), `evaluation` (200),
-`validation` (1000). Override with `--games`. `validation` mixes agent budgets
-and a regret-weighted agent to guard against shared AI weaknesses.
+`eval-maps` measures **turn-order fairness**, not absolute seat win rates: games
+are played in blocks of `players`, one tile-bag seed per block, with every
+starter forced once (`--single-start` disables this). The measuring agent is the
+shipped `az` agent with hidden hands on; `--show-hands`, `--seats`, `--net`,
+`--determinizations`, `--budgets` and `--finish-round` override it.
+
+```sh
+# Static sieve: MAP-Elites over geometry, no games played (seconds)
+cargo run --release -- search-maps --iters 20000 --seed 1 --top 12 --show --out elites.json
+
+# Controls: rulebook map, a symmetric generated map, a lopsided map
+cargo run --release -- eval-maps --maps 0 --include-controls \
+  --games 480 --sims 100 --net runs/best.bin --seed 42 --out control.json
+
+# Evaluate a MAP-Elites portfolio
+cargo run --release -- eval-maps --maps-file elites.json --games 480 --sims 100 \
+  --net runs/best.bin --out portfolio.json
+```
+
+Stages only change the default game count: `screening` (40), `evaluation` (200),
+`validation` (1000). At 4p, ~290 games/seat is the minimum that resolves a 5pp
+turn-order bias with a 95% Wilson interval; the gate uses a ±8pp equivalence
+band by default (`--gate-margin`).
 
 ## Architecture
 
@@ -72,8 +97,11 @@ and a regret-weighted agent to guard against shared AI weaknesses.
 - `src/features.rs` + `src/nn.rs` — 193-feature state encoding and the MLP.
 - `src/gen.rs` + `src/replay.rs` — 32-core self-play and the replay format.
 - `train/` — PyTorch trainer and the iteration driver.
-- `src/maps.rs` — `MapSpec`, procedural generation + playability constraints.
-- `src/arena.rs` — self-play harness, metrics, ranking, progressive evaluation.
+- `src/maps.rs` — `MapSpec`, procedural generation, locked playability
+  constraints, static `MapGeometry` score, and the built-in boards
+  (`default`, `twin-bends`, `long-bend`, `the-fork`).
+- `src/mapsearch.rs` — MAP-Elites over map geometry (portfolio, no games).
+- `src/arena.rs` — self-play harness, order-based fairness metrics, ranking.
 - `minimax-local/` — vendored search library (negamax, MCTS, interfaces).
 
 Current best agent and the evidence for it: [`docs/neural-agent.md`](docs/neural-agent.md).

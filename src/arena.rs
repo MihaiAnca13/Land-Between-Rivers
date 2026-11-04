@@ -1,50 +1,23 @@
 //! Self-play harness and procedural-map evaluation pipeline.
 //!
 //! PRD refs: 004 §3–§8 (E7–E18), 003 §8 (A28–A29).
+//!
+//! Measurement contract (PLAN Phase X1):
+//! - games are played in blocks of `num_players` that share one tile-bag seed
+//!   and force every possible starter exactly once (common random numbers);
+//! - fairness is reported by turn-order offset from the starter, never by
+//!   absolute seat — seat 0 is not necessarily the starter;
+//! - the measuring agent is the shipped `az` agent with hidden hands on by
+//!   default; see `hide_hands` in `AzConfig`.
 
-use crate::eval::EvalWeights;
+use crate::az::AzAgent;
 use crate::game::{Action, Player, Rng, TnEGame};
-use crate::maps::MapSpec;
+use crate::maps::{MapGeometry, MapSpec};
 use crate::puct::{Puct, PuctConfig};
 use crate::solver::{EngineEvaluator, EngineWeights, Evaluator, TigrisAndEuphrates};
 use minimax::{Game, IterativeOptions, IterativeSearch, Negamax, Strategy};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-
-/// Configuration for one agent "personality" (PRD 004 §7 mixes these).
-#[derive(Clone, Copy, Debug)]
-pub struct AgentConfig {
-    pub sims: u32,
-    pub depth_cap: u32,
-    pub regret_lambda: f32,
-    pub weights: EvalWeights,
-    pub max_time_ms: Option<u64>,
-}
-
-impl Default for AgentConfig {
-    fn default() -> Self {
-        AgentConfig {
-            sims: 200,
-            depth_cap: 0,
-            regret_lambda: 0.0,
-            weights: EvalWeights::default(),
-            max_time_ms: None,
-        }
-    }
-}
-
-impl AgentConfig {
-    fn make(&self, seed: u64) -> Puct {
-        let cfg = PuctConfig {
-            sims: self.sims,
-            depth_cap: self.depth_cap,
-            regret_lambda: self.regret_lambda,
-            max_time_ms: self.max_time_ms,
-            ..PuctConfig::default()
-        };
-        Puct::new(cfg, seed).with_evaluator(crate::eval::DomainEvaluator::with_weights(self.weights))
-    }
-}
 
 /// Statistical gate for map fairness (PRD 004 §5, E11–E12).
 ///
@@ -53,7 +26,8 @@ impl AgentConfig {
 /// from the band), or when cross-budget results are unstable.
 #[derive(Clone, Copy, Debug)]
 pub struct Gate {
-    /// Practical-equivalence half-width for seat win rates.
+    /// Practical-equivalence half-width, in absolute win-rate units.
+    /// `0.08` = ±8 percentage points around `1/np`.
     pub margin: f64,
     /// Minimum games before fairness gating applies.
     pub min_games: u32,
@@ -86,25 +60,51 @@ pub struct GameRecord {
     pub opening: Vec<u32>,
     pub finish_margin: i32,
     pub hit_cap: bool,
+    /// Seat leading at 25%, 50% and 75% of the game (-1 = none/tie).
+    pub leader_samples: [i8; 3],
+    /// Bucketed winning profile: `4·bottleneck_colour + min(treasures, 3)`.
+    pub winner_profile: u8,
+    pub winner_bottleneck: u8,
 }
 
-/// Play one complete game on `map` with one agent config per seat.
+/// Build the strategy object for one seat.
+fn seat_agent(agent: &Agent4p, seed: u64) -> Box<dyn Strategy<TigrisAndEuphrates>> {
+    match agent {
+        Agent4p::Puct(c) => Box::new(Puct::new(*c, seed)) as Box<dyn Strategy<TigrisAndEuphrates>>,
+        Agent4p::Az { cfg, net } => Box::new(AzAgent::new(
+            *cfg,
+            net.as_ref().map(|n| (**n).clone()),
+            seed,
+        )) as Box<dyn Strategy<TigrisAndEuphrates>>,
+        Agent4p::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(seed)),
+    }
+}
+
+/// Play one complete game on `map` with one agent per seat.
 ///
-/// Agents get *per-game, per-seat random* search seeds so a fixed seat never
-/// has a systematic RNG advantage (seat-bias control).
+/// Agents get per-game, per-seat random search seeds so a fixed seat never has
+/// a systematic RNG advantage. `forced_start` overrides the seed-chosen
+/// starter; this is what makes seat blocks comparable (same bag, different
+/// starter).
 pub fn play_game(
     map: &MapSpec,
-    configs: &[AgentConfig],
+    agents: &[Agent4p],
     num_players: u8,
     seed: u64,
     max_moves: u32,
+    forced_start: Option<Player>,
+    finish_round: bool,
 ) -> GameRecord {
-    let mut game = map.start_game(num_players, seed);
+    let mut game = match forced_start {
+        Some(p) => map.start_game_start(num_players, seed, p),
+        None => map.start_game(num_players, seed),
+    };
+    game.finish_round = finish_round;
 
     let mut srng = Rng::new(seed ^ 0xDEAD_BEEF_CAFE_F00D);
     let agent_seeds: Vec<u64> = (0..num_players).map(|_| srng.next_u64()).collect();
-    let mut agents: Vec<Puct> = (0..num_players as usize)
-        .map(|s| configs[s % configs.len()].make(agent_seeds[s]))
+    let mut seats: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = (0..num_players as usize)
+        .map(|s| seat_agent(&agents[s % agents.len()], agent_seeds[s]))
         .collect();
 
     let start_seat = game.next_player().index().unwrap_or(0);
@@ -112,13 +112,14 @@ pub fn play_game(
     let mut conflicts = 0u32;
     let mut monuments = 0u32;
     let mut opening: Vec<u32> = Vec::new();
+    let mut leader_trace: Vec<i8> = Vec::new();
 
     while !game.state.is_empty() && moves < max_moves {
         let seat = match game.next_player().index() {
             Some(s) => s,
             None => break,
         };
-        let Some(action) = agents[seat].choose_move(&game) else {
+        let Some(action) = seats[seat].choose_move(&game) else {
             break;
         };
 
@@ -141,10 +142,35 @@ pub fn play_game(
             monuments += 1;
         }
         moves += 1;
+        leader_trace.push(
+            game.standings()
+                .first()
+                .and_then(|(p, _)| p.index())
+                .map(|s| s as i8)
+                .unwrap_or(-1),
+        );
     }
 
+    let leader_samples = [0.25, 0.5, 0.75].map(|f| {
+        if leader_trace.is_empty() {
+            -1
+        } else {
+            let i = ((leader_trace.len() as f64 * f) as usize).min(leader_trace.len() - 1);
+            leader_trace[i]
+        }
+    });
+
     let hit_cap = moves >= max_moves && !game.state.is_empty();
-    finalize(&game, start_seat, moves, conflicts, monuments, opening, hit_cap)
+    finalize(
+        &game,
+        start_seat,
+        moves,
+        conflicts,
+        monuments,
+        opening,
+        hit_cap,
+        leader_samples,
+    )
 }
 
 fn finalize(
@@ -155,6 +181,7 @@ fn finalize(
     monuments: u32,
     opening: Vec<u32>,
     hit_cap: bool,
+    leader_samples: [i8; 3],
 ) -> GameRecord {
     let np = game.num_players as usize;
     let mut scores = [0u8; 4];
@@ -176,6 +203,15 @@ fn finalize(
     let best = standings.first().map(|(_, s)| *s as i32).unwrap_or(0);
     let second = standings.get(1).map(|(_, s)| *s as i32).unwrap_or(best);
 
+    // The colour that decided the winner's score (they are scored on their
+    // weakest colour) is the most compact description of how they won.
+    let wi = winner_seat.unwrap_or(0).min(3);
+    let rp = raw_points[wi];
+    let bottleneck = (0..4)
+        .min_by_key(|c| rp[*c])
+        .unwrap_or(0) as u8;
+    let winner_profile = bottleneck * 4 + treasures[wi].min(3);
+
     GameRecord {
         num_players: game.num_players,
         winner_seat,
@@ -189,6 +225,9 @@ fn finalize(
         opening,
         finish_margin: best - second,
         hit_cap,
+        leader_samples,
+        winner_profile,
+        winner_bottleneck: bottleneck,
     }
 }
 
@@ -197,23 +236,40 @@ fn finalize(
 pub struct Metrics {
     pub games: u32,
     pub num_players: u8,
+    /// Absolute seat (diagnostic only; seat 0 is not necessarily the starter).
     pub win_rate_by_seat: [f64; 4],
-    pub win_rate_ci_low: [f64; 4],
-    pub win_rate_ci_high: [f64; 4],
+    pub win_ci_low: [f64; 4],
+    pub win_ci_high: [f64; 4],
+    /// Turn-order offset from the starter: index 0 is the starter. This is the
+    /// fairness signal that actually means something.
+    pub win_rate_by_order: [f64; 4],
+    pub order_ci_low: [f64; 4],
+    pub order_ci_high: [f64; 4],
     pub avg_score_by_seat: [f64; 4],
     pub score_ci_low: [f64; 4],
     pub score_ci_high: [f64; 4],
-    pub first_player_advantage: f64,
+    /// Mean final score minus the mean of the other seats, by order offset.
+    pub avg_margin_by_order: [f64; 4],
+    pub score_spread: f64,
     pub starter_win_rate: f64,
+    pub starter_advantage: f64,
+    /// Alias kept for reports written before Phase X1.
+    pub first_player_advantage: f64,
     pub avg_moves: f64,
     pub cap_rate: f64,
     pub conflict_rate: f64,
     pub monument_rate: f64,
     pub runaway_rate: f64,
-    pub opening_diversity: f64,
-    pub scoring_diversity: f64,
+    /// Shannon entropy of the first `2·np` actions, in bits.
+    pub opening_entropy_bits: f64,
+    pub distinct_openings: u32,
+    /// Normalised entropy (0..1) over winning profiles.
+    pub strategy_entropy: f64,
+    pub lead_change_rate: f64,
+    pub comeback_rate: f64,
     pub scoring_histogram: [u32; 4],
     pub seat_chi2: f64,
+    pub order_chi2: f64,
     pub fairness_score: f64,
     pub quality_score: f64,
     pub total_score: f64,
@@ -256,20 +312,20 @@ fn bootstrap_mean_ci(values: &[f64], iters: u32, seed: u64) -> (f64, f64) {
     (means[lo_idx], means[hi_idx])
 }
 
-/// Shannon entropy (normalised to [0,1] over `bins` outcomes).
-fn normalised_entropy(counts: &[u32], bins: usize) -> f64 {
+/// Shannon entropy in bits (no artificial normalisation).
+fn entropy_bits(counts: &[u32]) -> f64 {
     let total: u32 = counts.iter().sum();
-    if total == 0 || bins <= 1 {
+    if total == 0 {
         return 0.0;
     }
     let mut h = 0.0;
     for &c in counts {
         if c > 0 {
             let p = c as f64 / total as f64;
-            h -= p * p.ln();
+            h -= p * p.log2();
         }
     }
-    h / (bins as f64).ln()
+    h
 }
 
 pub fn compute_metrics(records: &[GameRecord], num_players: u8) -> Metrics {
@@ -280,7 +336,9 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let n = records.len() as f64;
     let np = num_players as usize;
     let mut seat_wins = [0u32; 4];
+    let mut order_wins = [0u32; 4];
     let mut seat_score_sum = [0f64; 4];
+    let mut order_margin_sum = [0f64; 4];
     let mut seat_scores: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut total_moves = 0u32;
     let mut cap_hits = 0u32;
@@ -289,18 +347,33 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let mut opening_counts: std::collections::HashMap<Vec<u32>, u32> =
         std::collections::HashMap::new();
     let mut colour_counts = [0u32; 4];
+    let mut profile_counts = [0u32; 16];
+    let mut lead_changes = 0u32;
+    let mut comebacks = 0u32;
     let mut runaways = 0u32;
+    let mut spread_sum = 0f64;
 
     for r in records {
+        let start = r.start_seat % np;
         if let Some(w) = r.winner_seat {
             if w < 4 {
                 seat_wins[w] += 1;
+                let order = (w + np - start) % np;
+                order_wins[order] += 1;
             }
         }
+        let total: f64 = (0..np).map(|i| r.scores[i] as f64).sum();
+        let mean = total / np as f64;
         for i in 0..np {
             seat_score_sum[i] += r.scores[i] as f64;
             seat_scores[i].push(r.scores[i] as f64);
+            let order = (i + np - start) % np;
+            order_margin_sum[order] += r.scores[i] as f64 - mean;
         }
+        let hi = (0..np).map(|i| r.scores[i]).max().unwrap_or(0) as f64;
+        let lo = (0..np).map(|i| r.scores[i]).min().unwrap_or(0) as f64;
+        spread_sum += hi - lo;
+
         total_moves += r.moves;
         if r.hit_cap {
             cap_hits += 1;
@@ -308,6 +381,7 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         total_conflicts += r.conflicts;
         total_monuments += r.monuments;
         *opening_counts.entry(r.opening.clone()).or_insert(0) += 1;
+        profile_counts[(r.winner_profile as usize).min(15)] += 1;
         for i in 0..np {
             for c in 0..4 {
                 colour_counts[c] += r.raw_points[i][c];
@@ -316,28 +390,56 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         if r.finish_margin >= 4 {
             runaways += 1;
         }
+
+        // Leader trajectory: did the lead change, and did the winner have to
+        // come from behind?
+        let winner = r.winner_seat.map(|s| s as i8).unwrap_or(-1);
+        let mut seq: Vec<i8> = r.leader_samples.to_vec();
+        seq.push(winner);
+        let changes = seq
+            .windows(2)
+            .filter(|w| w[0] >= 0 && w[1] >= 0 && w[0] != w[1])
+            .count();
+        if changes > 0 {
+            lead_changes += 1;
+        }
+        if r.leader_samples[1] >= 0 && r.leader_samples[1] != winner {
+            comebacks += 1;
+        }
     }
 
     let mut win_rate = [0f64; 4];
-    let mut ci_low = [0f64; 4];
-    let mut ci_high = [0f64; 4];
+    let mut win_ci_low = [0f64; 4];
+    let mut win_ci_high = [0f64; 4];
+    let mut order_rate = [0f64; 4];
+    let mut order_ci_low = [0f64; 4];
+    let mut order_ci_high = [0f64; 4];
     let mut avg_score = [0f64; 4];
     let mut score_ci_low = [0f64; 4];
     let mut score_ci_high = [0f64; 4];
+    let mut avg_margin = [0f64; 4];
     for i in 0..np {
         win_rate[i] = seat_wins[i] as f64 / n.max(1.0);
         let (lo, hi) = wilson(seat_wins[i] as f64, n, 1.96);
-        ci_low[i] = lo;
-        ci_high[i] = hi;
+        win_ci_low[i] = lo;
+        win_ci_high[i] = hi;
+
+        order_rate[i] = order_wins[i] as f64 / n.max(1.0);
+        let (olo, ohi) = wilson(order_wins[i] as f64, n, 1.96);
+        order_ci_low[i] = olo;
+        order_ci_high[i] = ohi;
+
         avg_score[i] = seat_score_sum[i] / n.max(1.0);
         let (slo, shi) = bootstrap_mean_ci(&seat_scores[i], 500, 0xB007 ^ (i as u64));
         score_ci_low[i] = slo;
         score_ci_high[i] = shi;
+
+        avg_margin[i] = order_margin_sum[i] / n.max(1.0);
     }
 
     let expected = 1.0 / np.max(1) as f64;
     let max_dev = (0..np)
-        .map(|i| (win_rate[i] - expected).abs())
+        .map(|i| (order_rate[i] - expected).abs())
         .fold(0.0f64, f64::max);
     let fairness = (1.0 - max_dev / (1.0 - expected).max(1e-9)).clamp(0.0, 1.0);
 
@@ -352,33 +454,42 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
             }
         })
         .sum();
+    let order_chi2: f64 = (0..np)
+        .map(|i| {
+            let o = order_wins[i] as f64;
+            let e = n * expected;
+            if e > 0.0 {
+                (o - e).powi(2) / e
+            } else {
+                0.0
+            }
+        })
+        .sum();
 
-    let first_adv = win_rate[0] - expected;
-
-    // Fraction of games won by whoever started (first-player advantage).
-    let starter_wins = records
-        .iter()
-        .filter(|r| r.winner_seat == Some(r.start_seat))
-        .count() as f64;
-    let starter_win_rate = starter_wins / n.max(1.0);
+    let starter_win_rate = order_wins[0] as f64 / n.max(1.0);
+    let starter_advantage = starter_win_rate - expected;
 
     let conflict_rate = if n > 0.0 { total_conflicts as f64 / n } else { 0.0 };
     let monument_rate = if n > 0.0 { total_monuments as f64 / n } else { 0.0 };
     let runaway_rate = runaways as f64 / n.max(1.0);
     let cap_rate = cap_hits as f64 / n.max(1.0);
-    let opening_diversity = normalised_entropy(
+    let distinct_openings = opening_counts.len() as u32;
+    let opening_entropy_bits = entropy_bits(
         &opening_counts.values().copied().collect::<Vec<_>>(),
-        records.len().max(1),
     );
-    let scoring_diversity = normalised_entropy(&colour_counts, 4);
+    let strategy_entropy = (entropy_bits(&profile_counts) / 4.0).min(1.0);
 
-    let interaction = (conflict_rate / 3.0).min(1.0);
+    let interaction = 1.0 - (-conflict_rate / 2.0).exp();
     let build = monument_rate.min(1.0);
-    let quality = (0.35 * interaction
+    let lead_change_rate = lead_changes as f64 / n.max(1.0);
+    let comeback_rate = comebacks as f64 / n.max(1.0);
+    let drama = (0.5 * lead_change_rate + 0.5 * comeback_rate).min(1.0);
+    let close = 1.0 - runaway_rate;
+    let quality = (0.25 * interaction
         + 0.15 * build
-        + 0.2 * (1.0 - runaway_rate)
-        + 0.2 * opening_diversity
-        + 0.1 * scoring_diversity)
+        + 0.20 * drama
+        + 0.20 * close
+        + 0.20 * strategy_entropy)
         .clamp(0.0, 1.0);
 
     let total_score = 0.6 * fairness + 0.4 * quality;
@@ -387,25 +498,25 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let gate_games_ok = records.len() as u32 >= gate.min_games;
     let band_lo = expected - gate.margin;
     let band_hi = expected + gate.margin;
-    let seat_outside = (0..np).any(|i| ci_high[i] < band_lo || ci_low[i] > band_hi);
+    let seat_outside = (0..np).any(|i| order_ci_high[i] < band_lo || order_ci_low[i] > band_hi);
     let rejected = gate_games_ok && seat_outside;
     let reject_reason = if rejected {
         let worst = (0..np)
             .max_by(|&a, &b| {
-                (win_rate[a] - expected)
+                (order_rate[a] - expected)
                     .abs()
-                    .partial_cmp(&(win_rate[b] - expected).abs())
+                    .partial_cmp(&(order_rate[b] - expected).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap_or(0);
         Some(format!(
-            "seat {} win rate {:.2} outside {:.2}–{:.2} (95% CI [{:.2},{:.2}])",
+            "turn-order {} win rate {:.2} outside {:.2}–{:.2} (95% CI [{:.2},{:.2}])",
             worst,
-            win_rate[worst],
+            order_rate[worst],
             band_lo,
             band_hi,
-            ci_low[worst],
-            ci_high[worst]
+            order_ci_low[worst],
+            order_ci_high[worst]
         ))
     } else {
         None
@@ -415,22 +526,32 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         games: records.len() as u32,
         num_players,
         win_rate_by_seat: win_rate,
-        win_rate_ci_low: ci_low,
-        win_rate_ci_high: ci_high,
+        win_ci_low,
+        win_ci_high,
+        win_rate_by_order: order_rate,
+        order_ci_low,
+        order_ci_high,
         avg_score_by_seat: avg_score,
         score_ci_low,
         score_ci_high,
-        first_player_advantage: first_adv,
+        avg_margin_by_order: avg_margin,
+        score_spread: spread_sum / n.max(1.0),
         starter_win_rate,
+        starter_advantage,
+        first_player_advantage: starter_advantage,
         avg_moves: total_moves as f64 / n.max(1.0),
         cap_rate,
         conflict_rate,
         monument_rate,
         runaway_rate,
-        opening_diversity,
-        scoring_diversity,
+        opening_entropy_bits,
+        distinct_openings,
+        strategy_entropy,
+        lead_change_rate,
+        comeback_rate,
         scoring_histogram: colour_counts,
         seat_chi2: chi2,
+        order_chi2,
         fairness_score: fairness,
         quality_score: quality,
         total_score,
@@ -446,30 +567,78 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
 pub struct MapReport {
     pub name: String,
     pub map: MapSpec,
+    pub geometry: MapGeometry,
     pub metrics: Metrics,
     #[serde(default)]
     pub games_detail: Vec<GameRecord>,
 }
 
-/// Run `games` self-play games on one map, rotating agent configs through
-/// seats and varying seeds (E7–E10).
+/// Run `games` self-play games on one map.
+///
+/// Games come in blocks of `num_players`: one tile-bag seed per block, the
+/// starter forced to every offset once, and agent configs rotated by the same
+/// offset (E8). Identical bags across a block mean the only difference between
+/// the `np` games is who starts — exactly what the fairness gate needs.
 pub fn evaluate_map(
     map: &MapSpec,
-    configs: &[AgentConfig],
+    agents: &[Agent4p],
     num_players: u8,
     games: u32,
     seed: u64,
     max_moves: u32,
+    seat_blocks: bool,
+    finish_round: bool,
 ) -> Vec<GameRecord> {
-    let mut records = Vec::with_capacity(games as usize);
-    for g in 0..games {
-        let rotated: Vec<AgentConfig> = (0..num_players as usize)
-            .map(|s| configs[(s + g as usize) % configs.len()])
+    let n = games as usize;
+    let np = num_players as usize;
+    let nthreads = worker_threads(games);
+    let chunk = n.div_ceil(nthreads).max(1);
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..nthreads)
+            .map(|t| {
+                let map = map.clone();
+                let agents = agents.to_vec();
+                scope.spawn(move || {
+                    let start = t * chunk;
+                    let end = (start + chunk).min(n);
+                    (start..end)
+                        .map(|g| {
+                            let (block, offset) = if seat_blocks {
+                                (g / np, g % np)
+                            } else {
+                                (g, 0)
+                            };
+                            let game_seed = seed
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                .wrapping_add(block as u64 + 1);
+                            let rotated: Vec<Agent4p> = (0..np)
+                                .map(|s| agents[(s + offset) % agents.len()].clone())
+                                .collect();
+                            let forced = if seat_blocks {
+                                Some(Player::from_index(offset))
+                            } else {
+                                None
+                            };
+                            play_game(
+                                &map,
+                                &rotated,
+                                num_players,
+                                game_seed,
+                                max_moves,
+                                forced,
+                                finish_round,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
-        let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
-        records.push(play_game(map, &rotated, num_players, game_seed, max_moves));
-    }
-    records
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    })
 }
 
 /// Uniform-random self-play (diagnostic): all seats identical and unbiased, so
@@ -480,11 +649,22 @@ pub fn random_selfplay(
     games: u32,
     seed: u64,
     max_moves: u32,
+    finish_round: bool,
 ) -> Vec<GameRecord> {
+    let np = num_players as usize;
     let mut out = Vec::with_capacity(games as usize);
     for g in 0..games {
-        let gs = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
-        let mut game = map.start_game(num_players, gs);
+        let block = g as usize / np;
+        let offset = g as usize % np;
+        let gs = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(block as u64 + 1);
+        let mut game = map.start_game_start(
+            num_players,
+            gs,
+            Player::from_index(offset),
+        );
+        game.finish_round = finish_round;
         let mut rng = Rng::new(gs ^ 0x00C0_FFEE);
         let start = game.next_player().index().unwrap_or(0);
         let mut moves = 0u32;
@@ -501,9 +681,38 @@ pub fn random_selfplay(
             moves += 1;
         }
         let hit_cap = moves >= max_moves && !game.state.is_empty();
-        out.push(finalize(&game, start, moves, 0, 0, Vec::new(), hit_cap));
+        out.push(finalize(
+            &game,
+            start,
+            moves,
+            0,
+            0,
+            Vec::new(),
+            hit_cap,
+            [-1, -1, -1],
+        ));
     }
     out
+}
+
+/// Replace an agent's search budget (cross-budget validation, E16).
+fn with_sims(agent: &Agent4p, sims: u32) -> Agent4p {
+    match agent {
+        Agent4p::Az { cfg, net } => {
+            let mut c = *cfg;
+            c.sims = sims;
+            Agent4p::Az {
+                cfg: c,
+                net: net.clone(),
+            }
+        }
+        Agent4p::Puct(c) => {
+            let mut c = *c;
+            c.sims = sims;
+            Agent4p::Puct(c)
+        }
+        Agent4p::Random => Agent4p::Random,
+    }
 }
 
 /// Full pipeline: generate/evaluate maps, rank (E11–E16).
@@ -513,32 +722,35 @@ pub struct EvalConfig {
     pub seed: u64,
     pub game_seed: u64,
     pub max_moves: u32,
-    pub configs: Vec<AgentConfig>,
+    pub agents: Vec<Agent4p>,
     pub maps: Vec<MapSpec>,
     pub gate: Gate,
     /// Search-budget levels for cross-budget validation (empty = single).
     pub budgets: Vec<u32>,
+    /// Force every starter once per tile-bag seed (common random numbers).
+    pub seat_blocks: bool,
+    /// Optional rule: finish the round when the bag runs out (see `TnEGame`).
+    pub finish_round: bool,
 }
 
 pub fn evaluate(mut cfg: EvalConfig) -> Vec<MapReport> {
-    let base_configs = cfg.configs.clone();
+    let base_agents = cfg.agents.clone();
     let mut reports: Vec<MapReport> = Vec::new();
 
     for map in cfg.maps.drain(..) {
         let (records, mut metrics) = if cfg.budgets.len() > 1 {
             let mut per_budget: Vec<(Vec<GameRecord>, Metrics)> = Vec::new();
             for &b in &cfg.budgets {
-                let c = AgentConfig {
-                    sims: b,
-                    ..base_configs[0]
-                };
+                let agents: Vec<Agent4p> = base_agents.iter().map(|a| with_sims(a, b)).collect();
                 let recs = evaluate_map(
                     &map,
-                    &[c],
+                    &agents,
                     cfg.num_players,
                     cfg.games,
                     cfg.game_seed,
                     cfg.max_moves,
+                    cfg.seat_blocks,
+                    cfg.finish_round,
                 );
                 let m = compute_metrics_with(&recs, cfg.num_players, cfg.gate);
                 per_budget.push((recs, m));
@@ -560,11 +772,13 @@ pub fn evaluate(mut cfg: EvalConfig) -> Vec<MapReport> {
         } else {
             let recs = evaluate_map(
                 &map,
-                &base_configs,
+                &base_agents,
                 cfg.num_players,
                 cfg.games,
                 cfg.game_seed,
                 cfg.max_moves,
+                cfg.seat_blocks,
+                cfg.finish_round,
             );
             let m = compute_metrics_with(&recs, cfg.num_players, cfg.gate);
             (recs, m)
@@ -573,6 +787,7 @@ pub fn evaluate(mut cfg: EvalConfig) -> Vec<MapReport> {
         metrics.num_players = cfg.num_players;
         reports.push(MapReport {
             name: map.name.clone(),
+            geometry: map.geometry(),
             map,
             metrics,
             games_detail: records,
@@ -601,22 +816,31 @@ pub fn rank(reports: &mut [MapReport]) {
 /// Human-readable summary of the ranked reports.
 pub fn summary(reports: &[MapReport]) -> String {
     let mut s = String::new();
-    s.push_str("rank\tmap\tfairness\tquality\ttotal\twin-by-seat\tconflicts\tmoves\trejected\n");
+    s.push_str(
+        "rank\tmap\tfair\tqual\ttotal\torder-win\tstarter\tmargin(order0..)\tconf\tmoves\tgeo\trejected\n",
+    );
     for (i, r) in reports.iter().enumerate() {
         let m = &r.metrics;
-        let wins: Vec<String> = (0..m.num_players as usize)
-            .map(|k| format!("{:.2}", m.win_rate_by_seat[k]))
+        let np = m.num_players as usize;
+        let wins: Vec<String> = (0..np)
+            .map(|k| format!("{:.2}", m.win_rate_by_order[k]))
+            .collect();
+        let margins: Vec<String> = (0..np)
+            .map(|k| format!("{:+.1}", m.avg_margin_by_order[k]))
             .collect();
         s.push_str(&format!(
-            "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.1}\t{:.1}\t{}\n",
+            "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:+.2}\t{}\t{:.1}\t{:.1}\t{:.3}\t{}\n",
             i + 1,
             r.name,
             m.fairness_score,
             m.quality_score,
             m.total_score,
             wins.join("/"),
+            m.starter_advantage,
+            margins.join("/"),
             m.conflict_rate,
             m.avg_moves,
+            r.geometry.score(m.num_players),
             m.rejected,
         ));
     }
@@ -626,18 +850,6 @@ pub fn summary(reports: &[MapReport]) -> String {
 /// Convenience: number of seats for a player count.
 pub fn seats(num_players: u8) -> Vec<Player> {
     Player::seats(num_players)
-}
-
-/// Expose for callers that just want a single move's search report.
-pub fn search_report(
-    configs: &[AgentConfig],
-    state: &TnEGame,
-    seed: u64,
-) -> crate::puct::SearchReport {
-    let mut agent = configs[0].make(seed);
-    let action = agent.choose_move(state);
-    let _ = action;
-    agent.report()
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,13 +1542,11 @@ mod tests {
     use super::*;
     use crate::maps::generate_maps;
 
-    fn fast_cfg() -> AgentConfig {
-        AgentConfig {
+    fn fast_cfg() -> Agent4p {
+        Agent4p::Puct(PuctConfig {
             sims: 24,
-            depth_cap: 0,
-            regret_lambda: 0.0,
             ..Default::default()
-        }
+        })
     }
 
     #[test]
@@ -1366,19 +1576,19 @@ mod tests {
 
     #[test]
     fn selfplay_2p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 2, 7, 400);
+        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 2, 7, 400, None, false);
         assert!(rec.moves > 0);
     }
 
     #[test]
     fn selfplay_3p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 3, 11, 400);
+        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 3, 11, 400, None, false);
         assert!(rec.moves > 0);
     }
 
     #[test]
     fn selfplay_4p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 42, 600);
+        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 42, 600, None, false);
         assert!(rec.moves > 0);
     }
 
@@ -1386,12 +1596,12 @@ mod tests {
     fn rollout_search_runs() {
         // Exercises the completed-round rollout path (A5, gap 6).
         let mut game = MapSpec::default_map().start_game(4, 1);
-        let cfg = AgentConfig {
+        let cfg = PuctConfig {
             sims: 8,
             depth_cap: 4,
             ..Default::default()
         };
-        let mut agent = cfg.make(1);
+        let mut agent = Puct::new(cfg, 1);
         let action = agent.choose_move(&game);
         assert!(action.is_some());
         game.process(action.unwrap()).unwrap();
@@ -1443,7 +1653,7 @@ fn head_to_head_reports_a_confidence_interval() {
 #[test]
 fn gate_is_statistical() {
         // Too few games -> never rejected on fairness.
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 3, 200);
+        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 3, 200, None, false);
         let m = compute_metrics_with(&[rec], 4, Gate::default());
         assert!(!m.rejected, "gate must not reject below min games");
     }
@@ -1456,16 +1666,213 @@ fn gate_is_statistical() {
             seed: 99,
             game_seed: 99,
             max_moves: 300,
-            configs: vec![fast_cfg()],
+            agents: vec![fast_cfg()],
             maps: generate_maps(2, 4, 5),
             gate: Gate::default(),
             budgets: vec![],
+            seat_blocks: true,
+            finish_round: false,
         };
         let reports = evaluate(cfg);
         assert_eq!(reports.len(), 2);
         for r in &reports {
             assert_eq!(r.metrics.games, 3);
             assert_eq!(r.games_detail.len(), 3);
+        }
+    }
+
+    fn synthetic(start: usize, winner: usize) -> GameRecord {
+        GameRecord {
+            num_players: 4,
+            winner_seat: Some(winner),
+            scores: [5, 4, 3, 2],
+            treasures: [0; 4],
+            raw_points: [[0; 4]; 4],
+            moves: 100,
+            conflicts: 1,
+            monuments: 0,
+            start_seat: start,
+            opening: vec![1, 2, 3, 4],
+            finish_margin: 1,
+            hit_cap: false,
+            leader_samples: [winner as i8, winner as i8, winner as i8],
+            winner_profile: 0,
+            winner_bottleneck: 0,
+        }
+    }
+
+    /// Fairness is a turn-order question. Seat 3 winning every game is only a
+    /// seat bias if seat 3 is the starter; if seat 3 starts every game, the
+    /// same data is a starter advantage and must land in order 0.
+    #[test]
+    fn order_win_rate_tracks_the_starter_not_seat_zero() {
+        let recs: Vec<GameRecord> = (0..40).map(|_| synthetic(3, 3)).collect();
+        let m = compute_metrics_with(&recs, 4, Gate::default());
+        assert_eq!(m.win_rate_by_seat[3], 1.0);
+        assert_eq!(m.win_rate_by_order[0], 1.0);
+        assert_eq!(m.win_rate_by_order[1], 0.0);
+        assert!((m.starter_win_rate - 1.0).abs() < 1e-9);
+        assert!(m.starter_advantage > 0.7);
+        assert!(m.rejected, "a guaranteed starter win must be gated out");
+    }
+
+    #[test]
+    fn seat_blocks_force_every_starter_once() {
+        let recs = evaluate_map(&MapSpec::default_map(), &[fast_cfg()], 4, 4, 5, 400, true, false);
+        let starts: Vec<usize> = recs.iter().map(|r| r.start_seat).collect();
+        assert_eq!(starts, vec![0, 1, 2, 3]);
+    }
+
+    /// 1..=3 separate rivers, each a real watercourse; ponds are widenings of
+    /// a river, never floating.
+    #[test]
+    fn generated_rivers_are_real_watercourses() {
+        for m in generate_maps(8, 4, 321) {
+            let g = m.geometry();
+            assert!(
+                (1..=3).contains(&g.river_components),
+                "{}: {} rivers",
+                m.name,
+                g.river_components
+            );
+            assert!(
+                g.river_min_component >= 8,
+                "{}: smallest river {} cells",
+                m.name,
+                g.river_min_component
+            );
+            assert!(
+                (1..=2).contains(&g.pond_count),
+                "{}: {} ponds",
+                m.name,
+                g.pond_count
+            );
+            assert!(
+                g.river_min_edge_touches >= 2,
+                "{}: a river starts or stops mid-map",
+                m.name
+            );
+            assert_eq!(
+                g.river_inland_dead_ends, 0,
+                "{}: a branch ends in open land",
+                m.name
+            );
+        }
+    }
+
+    #[test]
+    fn map_sequence_does_not_depend_on_player_count() {
+        assert_eq!(generate_maps(4, 2, 77), generate_maps(4, 4, 77));
+    }
+
+    #[test]
+    fn default_map_satisfies_the_locked_geometry() {
+        let g = MapSpec::default_map().geometry();
+        assert_eq!(g.pond_count, 1);
+        assert_eq!(g.temple_count, 10);
+        assert!(g.min_temple_spacing >= 4);
+        assert!(g.leader_slots >= 16, "only {} slots", g.leader_slots);
+        assert!(MapSpec::default_map().geometry().score(4) > 0.5);
+    }
+
+    fn bare_game(finish_round: bool) -> TnEGame {
+        let mut g = MapSpec::default_map().start_game_start(4, 1, Player::Player1);
+        g.finish_round = finish_round;
+        g.bag = crate::game::Tiles {
+            red: 1,
+            black: 0,
+            green: 0,
+            blue: 0,
+        };
+        for i in 0..4 {
+            let p = &mut g.players.0[i];
+            p.hand_red = 0;
+            p.hand_black = 0;
+            p.hand_green = 0;
+            p.hand_blue = 0;
+        }
+        g
+    }
+
+    fn play_turns(g: &mut TnEGame, max_turns: u32) -> u32 {
+        let mut turns = 0;
+        while !g.state.is_empty() && turns < max_turns {
+            for _ in 0..2 {
+                if g.state.is_empty() {
+                    break;
+                }
+                let _ = g.process(Action::Pass);
+            }
+            turns += 1;
+        }
+        turns
+    }
+
+    /// The old rule truncates the round when the bag cannot fill a hand.
+    #[test]
+    fn empty_bag_ends_the_game_mid_round_by_default() {
+        let mut g = bare_game(false);
+        assert_eq!(play_turns(&mut g, 20), 1);
+    }
+
+    /// `finish_round` keeps playing until every seat has had the same number of
+    /// turns, with hands shrinking instead of the game stopping.
+    #[test]
+    fn finish_round_gives_every_seat_one_turn() {
+        let mut g = bare_game(true);
+        assert_eq!(play_turns(&mut g, 20), 4);
+        assert!(g.state.is_empty());
+        assert_eq!(g.player_turn, g.start_player);
+        assert_eq!(g.bag.sum(), 0);
+    }
+
+    fn treasure_game(finish_round: bool) -> TnEGame {
+        let mut g = MapSpec::default_map().start_game_start(4, 1, Player::Player1);
+        g.finish_round = finish_round;
+        g.bag = crate::game::Tiles {
+            red: 100,
+            black: 0,
+            green: 0,
+            blue: 0,
+        };
+        let treasures: Vec<_> = g.board.treasures.iter().collect();
+        for (i, p) in treasures.into_iter().enumerate() {
+            if i >= 2 {
+                g.board.treasures.reset(p);
+            }
+        }
+        g
+    }
+
+    /// The treasure end condition must obey `finish_round` too, otherwise it
+    /// truncates the round the same way the empty bag used to.
+    #[test]
+    fn two_treasures_end_the_game_mid_round_by_default() {
+        let mut g = treasure_game(false);
+        assert_eq!(play_turns(&mut g, 20), 1);
+    }
+
+    #[test]
+    fn finish_round_applies_to_the_treasure_end_condition() {
+        let mut g = treasure_game(true);
+        assert_eq!(play_turns(&mut g, 20), 4);
+        assert!(g.state.is_empty());
+        assert_eq!(g.player_turn, g.start_player);
+    }
+
+    #[test]
+    fn builtin_maps_are_playable() {
+        let names: Vec<String> = crate::maps::builtin_maps()
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["default", "twin-bends", "long-bend", "the-fork"]
+        );
+        for m in crate::maps::builtin_maps() {
+            assert!(m.is_playable(4).is_ok(), "{}: {:?}", m.name, m.is_playable(4));
+            assert_eq!(m.geometry().pond_count, 1, "{}", m.name);
         }
     }
 

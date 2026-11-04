@@ -32,6 +32,7 @@ pub mod eval;
 pub mod features;
 pub mod gen;
 pub mod lbr;
+pub mod mapsearch;
 pub mod maps;
 pub mod nn;
 pub mod puct;
@@ -94,14 +95,30 @@ fn main() {
             if let Some(pw) = priors {
                 cfg.prior_weights = pw;
             }
-            let game = maps::MapSpec::default_map().start_game(players, seed);
+            let map_name = arg_str(&args, "--map", "default");
+            let Some(map) = maps::builtin_map(&map_name) else {
+                eprintln!(
+                    "unknown map '{map_name}'. Available: {}",
+                    maps::builtin_maps()
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                std::process::exit(2);
+            };
+            let mut game = map.start_game(players, seed);
+            if args.iter().any(|a| a == "--finish-round") {
+                game.finish_round = true;
+            }
             // Print the seat's *name*, not the index: `--seat 1` is Player2, and
             // a banner reading "you are seat 1" while the board says Player2 is
             // how you end up in a war unsure which side you are on.
             let me = Player::from_index(seat as usize);
             println!(
-                "play: {players}p, you are {me:?} (--seat {seat} is a 0-based index), \
+                "play: {players}p on map '{}', you are {me:?} (--seat {seat} is a 0-based index), \
                  {sims} sims/agent, seed {seed}, alpha={alpha}, net={}",
+                map.name,
                 if net.is_some() { net_path.as_str() } else { "(none)" }
             );
             visualizer::play_against(game, me, cfg, net);
@@ -125,6 +142,22 @@ fn main() {
         }
         "arena" => cmd_selfplay(&args),
         "eval-maps" => cmd_eval_maps(&args),
+        "search-maps" => cmd_search_maps(&args),
+        "maps" => {
+            for m in maps::builtin_maps() {
+                let g = m.geometry();
+                println!(
+                    "{:<11} {}x{}  rivers {}  temples {}  slots {}  geometry {:.2}",
+                    m.name,
+                    m.width,
+                    m.height,
+                    g.river_components,
+                    g.temple_count,
+                    g.leader_slots,
+                    g.score(4)
+                );
+            }
+        }
         "head-to-head" => cmd_head_to_head(&args),
         "seat-bias" => cmd_seat_bias(&args),
         "diag" => cmd_diag(&args),
@@ -252,7 +285,23 @@ fn cmd_selfplay(args: &[String]) {
     let time_ms = arg_u64(args, "--time-ms", 0);
     let random_maps = args.iter().any(|a| a == "--random-maps");
 
-    let map = if random_maps {
+    let map_name = arg_str(args, "--map", "");
+    let map = if !map_name.is_empty() {
+        match maps::builtin_map(&map_name) {
+            Some(m) => m,
+            None => {
+                eprintln!(
+                    "unknown map '{map_name}'. Available: {}",
+                    maps::builtin_maps()
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                return;
+            }
+        }
+    } else if random_maps {
         maps::generate_maps(1, players, seed)
             .into_iter()
             .next()
@@ -266,13 +315,16 @@ fn cmd_selfplay(args: &[String]) {
         map.name, players, games, sims, seed
     );
 
-    let cfg = arena::AgentConfig {
+    let cfg = puct::PuctConfig {
         sims,
         depth_cap,
         max_time_ms: if time_ms > 0 { Some(time_ms) } else { None },
         ..Default::default()
     };
-    let records = arena::evaluate_map(&map, &[cfg], players, games, seed, max_moves);
+    let agents = vec![arena::Agent4p::Puct(cfg)];
+    let finish_round = args.iter().any(|a| a == "--finish-round");
+    let records =
+        arena::evaluate_map(&map, &agents, players, games, seed, max_moves, true, finish_round);
     let metrics = arena::compute_metrics(&records, players);
 
     for (i, s) in records.iter().enumerate() {
@@ -394,6 +446,7 @@ fn cmd_seat_bias(args: &[String]) {
         games,
         seed,
         max_moves,
+        false,
     );
     let m = arena::compute_metrics(&recs, players);
     println!(
@@ -792,29 +845,23 @@ fn cmd_gen(args: &[String]) {
 /// `nnladder` — 4p strength ladder over network and heuristic agents.
 ///
 /// This is the only measurement that decides whether training helped. Every
-/// other signal (loss curves, self-play scores) is invariant under a change
-/// that made the agent worse.
-fn cmd_nnladder(args: &[String]) {
-    let games = arg_u64(args, "--games", 200) as u32;
-    let seed = arg_u64(args, "--seed", 7);
-    let max_moves = arg_u64(args, "--max-moves", 900) as u32;
-    let net = load_net_or_die(&arg_str(args, "--net", ""));
-    // A second weight file, so one command can answer "did training help?" with
-    // both checkpoints on the board at once instead of two runs whose seat
-    // assignments differ.
-    let net_b = load_net_or_die(&arg_str(args, "--net-b", ""));
-    let sims = arg_u64(args, "--sims", 200) as u32;
-    let alpha = arg_f32(args, "--alpha", 1.0);
-    let depth = arg_u64(args, "--depth", 12) as u32;
-    let children = arg_u64(args, "--children", 48) as usize;
-    let descend = !args.iter().any(|a| a == "--no-descend");
-    let seats_arg = arg_str(args, "--seats", "heur:400,az:400,az:400,az:400");
-    println!("seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>");
-    let azcfg = |sims: u32,
-                 alpha: f32,
-                 depth: u32,
-                 children: usize,
-                 descend: bool| -> az::AzConfig {
+/// Parse `--seats` into agents. One shared grammar for `nnladder` and
+/// `eval-maps`:
+///
+/// `random`
+/// `az|heur:<sims>:<alpha>:<depth>:<children>:<descend>:<value_alpha>:<source>:<gain>:<attack_odds>:<hide_hands>`
+/// `puct:<sims>:<depth>:<children>`
+fn parse_seat_agents(
+    seats_arg: &str,
+    sims: u32,
+    alpha: f32,
+    depth: u32,
+    children: usize,
+    descend: bool,
+    net: &Option<az::SharedNet>,
+    net_b: &Option<az::SharedNet>,
+) -> Vec<arena::Agent4p> {
+    let azcfg = |sims: u32, alpha: f32, depth: u32, children: usize, descend: bool| {
         az::AzConfig {
             sims,
             alpha_policy: alpha,
@@ -827,7 +874,7 @@ fn cmd_nnladder(args: &[String]) {
             ..az::AzConfig::default()
         }
     };
-    let agents: Vec<arena::Agent4p> = seats_arg
+    seats_arg
         .split(',')
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
@@ -843,9 +890,9 @@ fn cmd_nnladder(args: &[String]) {
             } else if s.starts_with("az") || s.starts_with("heur") {
                 // `az` uses the primary network, `azb` the one given by --net-b.
                 let kind2 = if s.starts_with("azb") {
-                    Some(&net_b)
+                    Some(net_b)
                 } else if s.starts_with("az") {
-                    Some(&net)
+                    Some(net)
                 } else {
                     None
                 };
@@ -854,11 +901,6 @@ fn cmd_nnladder(args: &[String]) {
                     .nth(2)
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(alpha);
-                // Optional fields, so one command can put a candidate and an
-                // incumbent on the board in the *same* games instead of two runs
-                // with different seat assignments:
-                //   az:<sims>:<ap>:<depth>:<children>:<descend>:<av>:<source>:<gain>:<attack_odds>:<hide_hands>
-                // `source` is 0 = utility, 1 = win.
                 let f = |i: usize| s.split(':').nth(i).map(|v| v.trim().to_string());
                 let desc = f(5)
                     .map(|v| v != "0" && v != "no")
@@ -906,7 +948,29 @@ fn cmd_nnladder(args: &[String]) {
                 panic!("unknown seat spec: {s}");
             }
         })
-        .collect();
+        .collect()
+}
+
+/// other signal (loss curves, self-play scores) is invariant under a change
+/// that made the agent worse.
+fn cmd_nnladder(args: &[String]) {
+    let games = arg_u64(args, "--games", 200) as u32;
+    let seed = arg_u64(args, "--seed", 7);
+    let max_moves = arg_u64(args, "--max-moves", 900) as u32;
+    let net = load_net_or_die(&arg_str(args, "--net", ""));
+    // A second weight file, so one command can answer "did training help?" with
+    // both checkpoints on the board at once instead of two runs whose seat
+    // assignments differ.
+    let net_b = load_net_or_die(&arg_str(args, "--net-b", ""));
+    let sims = arg_u64(args, "--sims", 200) as u32;
+    let alpha = arg_f32(args, "--alpha", 1.0);
+    let depth = arg_u64(args, "--depth", 12) as u32;
+    let children = arg_u64(args, "--children", 48) as usize;
+    let descend = !args.iter().any(|a| a == "--no-descend");
+    let seats_arg = arg_str(args, "--seats", "heur:400,az:400,az:400,az:400");
+    println!("seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>");
+    let agents: Vec<arena::Agent4p> =
+        parse_seat_agents(&seats_arg, sims, alpha, depth, children, descend, &net, &net_b);
     if agents.len() == 2 {
         // Two seat specs = paired gate: A,B,A,B and B,A,B,A on the same setups.
         let t = std::time::Instant::now();
@@ -1082,14 +1146,101 @@ fn cmd_nnbench(args: &[String]) {
 // Procedural map evaluation pipeline (AC-4, PRD 004 §5–§8)
 // ---------------------------------------------------------------------------
 
+/// MAP-Elites over static map geometry (PLAN X3). Cheap: no games are played.
+fn cmd_search_maps(args: &[String]) {
+    let iterations = arg_u64(args, "--iters", 20_000) as usize;
+    let players = arg_u64(args, "--players", 4).clamp(2, 4) as u8;
+    let seed = arg_u64(args, "--seed", 1);
+    let out = arg_str(args, "--out", "");
+    let top = arg_u64(args, "--top", 10) as usize;
+
+    println!(
+        "search-maps: MAP-Elites iters={} players={} seed={}",
+        iterations, players, seed
+    );
+    let t = std::time::Instant::now();
+    let elites = mapsearch::search(iterations, players, seed);
+    println!(
+        "{} elites in {} behaviour cells ({:.1}s)",
+        elites.len(),
+        elites.len(),
+        t.elapsed().as_secs_f64()
+    );
+    for e in elites.iter().take(top) {
+        println!("  {}", mapsearch::describe(e));
+    }
+    if args.iter().any(|a| a == "--show") {
+        for e in elites.iter().take(3) {
+            print_map(&e.map);
+        }
+    }
+    if !out.is_empty() {
+        match serde_json::to_string_pretty(&elites) {
+            Ok(json) => match std::fs::write(&out, json) {
+                Ok(_) => println!("wrote {} elites to {out}", elites.len()),
+                Err(e) => eprintln!("failed to write {out}: {e}"),
+            },
+            Err(e) => eprintln!("failed to serialise elites: {e}"),
+        }
+    }
+}
+
+/// ASCII render: `~` river, `T` temple, `.` land.
+fn print_map(spec: &maps::MapSpec) {
+    println!(
+        "\n{} {}x{} slots={} temples={}",
+        spec.name,
+        spec.width,
+        spec.height,
+        spec.opening_leader_slots(),
+        spec.temples.count_ones()
+    );
+    for x in 0..spec.height {
+        let mut row = String::with_capacity(spec.width as usize);
+        for y in 0..spec.width {
+            let p = pos!(x, y);
+            if spec.river.get(p) {
+                row.push('~');
+            } else if spec.temples.get(p) {
+                row.push('T');
+            } else {
+                row.push('.');
+            }
+        }
+        println!("  {row}");
+    }
+}
+
+fn load_maps(path: &str) -> Vec<maps::MapSpec> {    let Ok(text) = std::fs::read_to_string(path) else {
+        eprintln!("cannot read maps file {path}");
+        return Vec::new();
+    };
+    if let Ok(v) = serde_json::from_str::<Vec<maps::MapSpec>>(&text) {
+        return v;
+    }
+    // Accept map reports and MAP-Elites output too: both wrap the spec in `map`.
+    if let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+        return v
+            .into_iter()
+            .filter_map(|x| {
+                let inner = x.get("map").cloned().unwrap_or_else(|| x.clone());
+                serde_json::from_value::<maps::MapSpec>(inner).ok()
+            })
+            .collect();
+    }
+    eprintln!("{path} is not a JSON array of maps");
+    Vec::new()
+}
+
 fn cmd_eval_maps(args: &[String]) {
     let players = arg_u64(args, "--players", 4).clamp(2, 4) as u8;
     let maps_count = arg_u64(args, "--maps", 10) as usize;
     let seed = arg_u64(args, "--seed", 42);
-    let sims = arg_u64(args, "--sims", 100) as u32;
+    let sims = arg_u64(args, "--sims", 200) as u32;
     let max_moves = arg_u64(args, "--max-moves", 600) as u32;
     let stage = arg_str(args, "--stage", "screening");
     let out = arg_str(args, "--out", "");
+    let maps_file = arg_str(args, "--maps-file", "");
     let time_ms = arg_u64(args, "--time-ms", 0);
     let margin = args
         .iter()
@@ -1104,6 +1255,15 @@ fn cmd_eval_maps(args: &[String]) {
         .and_then(|i| args.get(i + 1))
         .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();
+    let net = load_net_or_die(&arg_str(args, "--net", ""));
+    let alpha = arg_f32(args, "--alpha", 1.0);
+    let depth = arg_u64(args, "--depth", 12) as u32;
+    let children = arg_u64(args, "--children", 48) as usize;
+    let descend = !args.iter().any(|a| a == "--no-descend");
+    let determinizations = arg_u64(args, "--determinizations", 1) as usize;
+    let seat_blocks = !args.iter().any(|a| a == "--single-start");
+    let show_hands = args.iter().any(|a| a == "--show-hands");
+    let finish_round = args.iter().any(|a| a == "--finish-round");
 
     let default_games = match stage.as_str() {
         "screening" => 40,
@@ -1111,7 +1271,14 @@ fn cmd_eval_maps(args: &[String]) {
         "validation" => 1000,
         _ => 40,
     };
-    let games = arg_u64(args, "--games", default_games) as u32;
+    let raw_games = arg_u64(args, "--games", default_games) as u32;
+    // A seat block is `players` games on one tile bag; round up so every
+    // starter is played the same number of times.
+    let games = if seat_blocks {
+        raw_games.div_ceil(players as u32) * players as u32
+    } else {
+        raw_games
+    };
 
     // E14: validation uses fresh game seeds, never those used earlier.
     let game_seed = if stage == "validation" {
@@ -1120,21 +1287,76 @@ fn cmd_eval_maps(args: &[String]) {
         seed
     };
 
-    println!(
-        "eval-maps: stage={} maps={} games/map={} players={} sims={} seed={} game_seed={}",
-        stage, maps_count, games, players, sims, seed, game_seed
+    let seats_arg = arg_str(args, "--seats", &format!("az:{sims}"));
+    let mut agents = parse_seat_agents(
+        &seats_arg,
+        sims,
+        alpha,
+        depth,
+        children,
+        descend,
+        &net,
+        &None,
     );
+    for a in &mut agents {
+        if let arena::Agent4p::Az { cfg, .. } = a {
+            cfg.hide_hands = !show_hands;
+            cfg.determinizations = determinizations;
+            if time_ms > 0 {
+                cfg.max_time_ms = Some(time_ms);
+            }
+        }
+    }
+    let hidden = agents
+        .iter()
+        .filter(|a| matches!(a, arena::Agent4p::Az { cfg, .. } if cfg.hide_hands))
+        .count();
 
-    let mut specs = maps::generate_maps(maps_count, players, seed);
+    let mut specs = if maps_file.is_empty() {
+        maps::generate_maps(maps_count, players, seed)
+    } else {
+        load_maps(&maps_file)
+    };
     if args.iter().any(|a| a == "--include-default") {
         specs.insert(0, maps::MapSpec::default_map());
     }
+    if args.iter().any(|a| a == "--include-lopsided") {
+        specs.insert(0, maps::lopsided_map(seed));
+    }
+    if args.iter().any(|a| a == "--include-controls") {
+        specs.insert(0, maps::MapSpec::default_map());
+        specs.insert(0, maps::lopsided_map(seed));
+        specs.insert(
+            0,
+            maps::generate_maps(1, players, seed ^ 0x5EED)
+                .into_iter()
+                .next()
+                .unwrap_or_else(maps::MapSpec::default_map),
+        );
+    }
 
-    let configs = vec![arena::AgentConfig {
+    println!(
+        "eval-maps: stage={} maps={} games/map={} players={} sims={} seed={} game_seed={} \
+         seats={} hidden-hands={} seat-blocks={} det={} finish-round={}",
+        stage,
+        specs.len(),
+        games,
+        players,
         sims,
-        max_time_ms: if time_ms > 0 { Some(time_ms) } else { None },
-        ..Default::default()
-    }];
+        seed,
+        game_seed,
+        seats_arg,
+        hidden,
+        seat_blocks,
+        determinizations,
+        finish_round
+    );
+    for spec in &specs {
+        match spec.is_playable(players) {
+            Ok(()) => {}
+            Err(e) => println!("  warning: {} is not playable at {}p: {}", spec.name, players, e),
+        }
+    }
 
     let cfg = arena::EvalConfig {
         num_players: players,
@@ -1142,7 +1364,7 @@ fn cmd_eval_maps(args: &[String]) {
         seed,
         game_seed,
         max_moves,
-        configs,
+        agents,
         maps: specs,
         gate: arena::Gate {
             margin,
@@ -1150,6 +1372,8 @@ fn cmd_eval_maps(args: &[String]) {
             ..Default::default()
         },
         budgets,
+        seat_blocks,
+        finish_round,
     };
     let reports = arena::evaluate(cfg);
 
