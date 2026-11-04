@@ -673,7 +673,10 @@ async fn player_setup(
     human_seat: Player,
     num_players: u8,
     finish_round: bool,
-) -> (String, bool) {
+    current_map: &str,
+) -> (String, bool, usize) {
+    let maps = crate::maps::builtin_maps();
+    let mut map_idx = maps.iter().position(|m| m.name == current_map).unwrap_or(0);
     let default = human_seat
         .index()
         .map(|i| SeatMark::ALL[i])
@@ -754,6 +757,61 @@ async fn player_setup(
             }
         }
 
+        // Map picker.
+        let map_label = "MAP";
+        let lw = measure_text(map_label, None, 18, 1.0).width;
+        let mut total = lw + 18.0;
+        for m in &maps {
+            total += measure_text(&m.name, None, 20, 1.0).width + 30.0;
+        }
+        let mut mx0 = (sw - total) / 2.;
+        let map_y = 382.;
+        draw_text(map_label, mx0, map_y + 18., 18., LIGHTGRAY);
+        mx0 += lw + 18.0;
+        for (i, m) in maps.iter().enumerate() {
+            let tw = measure_text(&m.name, None, 20, 1.0).width;
+            let selected = i == map_idx;
+            if selected {
+                draw_rectangle(
+                    mx0 - 8.,
+                    map_y - 4.,
+                    tw + 16.,
+                    32.,
+                    Color::new(0.85, 0.72, 0.35, 0.22),
+                );
+            }
+            draw_text(
+                &m.name,
+                mx0,
+                map_y + 18.,
+                20.,
+                if selected { YELLOW } else { WHITE },
+            );
+            if is_mouse_button_pressed(MouseButton::Left)
+                && mx >= mx0 - 8.
+                && mx <= mx0 + tw + 8.
+                && my >= map_y - 6.
+                && my <= map_y + 30.
+            {
+                map_idx = i;
+            }
+            mx0 += tw + 30.0;
+        }
+        let picked = &maps[map_idx];
+        draw_text(
+            &format!(
+                "{}x{}  ·  {} temples  ·  {} leader slots",
+                picked.width,
+                picked.height,
+                picked.geometry().temple_count,
+                picked.geometry().leader_slots
+            ),
+            (sw - 360.) / 2.,
+            map_y + 52.,
+            15.,
+            LIGHTGRAY,
+        );
+
         // End-rule checkbox: play the current round out when the bag runs dry
         // instead of stopping mid-round.
         let cb = 24.;
@@ -819,7 +877,7 @@ async fn player_setup(
     }
 
     ui.textures.marks = SeatMarks::for_human(human_seat, chosen, num_players);
-    (name.trim().to_string(), finish_round)
+    (name.trim().to_string(), finish_round, map_idx)
 }
 
 async fn run(
@@ -828,13 +886,23 @@ async fn run(
     human_seat: Player,
     cfg: AzConfig,
     net: Option<Net>,
+    seed: u64,
+    map_name: String,
 ) {
     let mut ui = GameUIState::new().await;
     ui.human_seat = human_seat;
     if !self_play {
-        let (name, finish_round) =
-            player_setup(&mut ui, human_seat, game.num_players, game.finish_round).await;
+        let (name, finish_round, map_idx) = player_setup(
+            &mut ui,
+            human_seat,
+            game.num_players,
+            game.finish_round,
+            &map_name,
+        )
+        .await;
         ui.human_name = name;
+        let np = game.num_players;
+        game = crate::maps::builtin_maps()[map_idx].start_game(np, seed);
         game.finish_round = finish_round;
         let mark = ui
             .textures
@@ -2007,11 +2075,27 @@ pub fn history_viewer(games: Vec<TnEGame>) {
 }
 
 pub fn play(game: TnEGame) {
-    play_with_options(game, false, Player::Player1, default_cfg(800, 0.0), None)
+    play_with_options(
+        game,
+        false,
+        Player::Player1,
+        default_cfg(800, 0.0),
+        None,
+        0,
+        String::new(),
+    )
 }
 
 pub fn play_self_play(game: TnEGame) {
-    play_with_options(game, true, Player::None, default_cfg(400, 0.0), None)
+    play_with_options(
+        game,
+        true,
+        Player::None,
+        default_cfg(400, 0.0),
+        None,
+        0,
+        String::new(),
+    )
 }
 
 /// Play config for a human-facing game.
@@ -2045,8 +2129,15 @@ pub fn default_cfg(sims: u32, alpha: f32) -> AzConfig {
 }
 
 /// Human plays `human_seat`; the agent plays every other seat.
-pub fn play_against(game: TnEGame, human_seat: Player, cfg: AzConfig, net: Option<Net>) {
-    play_with_options(game, false, human_seat, cfg, net)
+pub fn play_against(
+    game: TnEGame,
+    human_seat: Player,
+    cfg: AzConfig,
+    net: Option<Net>,
+    seed: u64,
+    map_name: String,
+) {
+    play_with_options(game, false, human_seat, cfg, net, seed, map_name)
 }
 
 fn play_with_options(
@@ -2055,6 +2146,8 @@ fn play_with_options(
     human_seat: Player,
     cfg: AzConfig,
     net: Option<Net>,
+    seed: u64,
+    map_name: String,
 ) {
     let small = Image::from_file_with_format(include_bytes!("../assets/icon_small.png"), None)
         .bytes
@@ -2083,7 +2176,7 @@ fn play_with_options(
             icon: Some(icon),
             ..Default::default()
         },
-        run(game, self_play, human_seat, cfg, net),
+        run(game, self_play, human_seat, cfg, net, seed, map_name),
     );
 }
 

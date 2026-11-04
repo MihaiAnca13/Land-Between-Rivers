@@ -121,7 +121,7 @@ fn main() {
                 map.name,
                 if net.is_some() { net_path.as_str() } else { "(none)" }
             );
-            visualizer::play_against(game, me, cfg, net);
+            visualizer::play_against(game, me, cfg, net, seed, map.name.clone());
         }
         "selfplay" => {
             // Visual self-play when launched from the game build with no flags;
