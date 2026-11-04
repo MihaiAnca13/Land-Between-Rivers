@@ -975,6 +975,11 @@ fn cmd_nnladder(args: &[String]) {
     let children = arg_u64(args, "--children", 48) as usize;
     let descend = !args.iter().any(|a| a == "--no-descend");
     let seats_arg = arg_str(args, "--seats", "heur:400,az:400,az:400,az:400");
+    let map_name = arg_str(args, "--map", "default");
+    let map = maps::builtin_map(&map_name).unwrap_or_else(|| {
+        eprintln!("unknown map '{map_name}'");
+        std::process::exit(2);
+    });
     println!("seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>");
     let agents: Vec<arena::Agent4p> =
         parse_seat_agents(&seats_arg, sims, alpha, depth, children, descend, &net, &net_b);
@@ -982,7 +987,7 @@ fn cmd_nnladder(args: &[String]) {
         // Two seat specs = paired gate: A,B,A,B and B,A,B,A on the same setups.
         let t = std::time::Instant::now();
         let (edge, hw, wshare) = arena::paired_gate(
-            &maps::MapSpec::default_map(), games, &agents[0], &agents[1], seed, max_moves);
+            &map, games, &agents[0], &agents[1], seed, max_moves);
         println!(
             "gate: {} setups x2  A-B score edge {:+.3} ± {:.3} (95%)  A win share {:.1}%  {}  ({:.1}s)",
             games, edge, hw, 100.0 * wshare,
@@ -994,7 +999,7 @@ fn cmd_nnladder(args: &[String]) {
     println!("nnladder: games={} seed={} net={}", games, seed, if net.is_some() { "yes" } else { "no" });
     let t = std::time::Instant::now();
     let res = arena::arena_4p(
-        &maps::MapSpec::default_map(),
+        &map,
         games,
         &agents,
         seed,
