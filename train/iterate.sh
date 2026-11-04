@@ -17,7 +17,7 @@ ITER=${1:-1}
 GAMES=${2:-3000}
 SIMS=${3:-300}
 DEPTH=${4:-8}
-PY=${PY:-/tmp/opencode/tnevenv/bin/python}
+PY=${PY:-.venv/bin/python}
 BIN=target/release/tigris-and-euphrates
 RUNS=runs
 

@@ -10,9 +10,13 @@ END_ITER=${2:-3}
 GAMES=${3:-2000}
 SIMS=${4:-400}
 DEPTH=${5:-8}
-PY=${PY:-/tmp/opencode/tnevenv/bin/python}
+PY=${PY:-.venv/bin/python}
 BIN=target/release/tigris-and-euphrates
-RUNS=runs
+# RUNS: output dir (keep each map's run separate). MAP: board for self-play.
+RUNS=${RUNS:-runs}
+MAP_ARG=""
+[ -n "${MAP:-}" ] && MAP_ARG="--map $MAP"
+mkdir -p "$RUNS"
 
 cargo build --release
 
@@ -30,7 +34,7 @@ for ITER in $(seq "$START_ITER" "$END_ITER"); do
 
     $BIN gen \
       --games "$GAMES" --sims "$SIMS" --depth "$DEPTH" --children 100 \
-      --alpha "$ALPHA" --seed "$((100 + ITER))" $NET_ARG \
+      --alpha "$ALPHA" --seed "$((100 + ITER))" $NET_ARG $MAP_ARG \
       --threads 8 --parallel 4 --record-stride 3 \
       --out "$RUNS/it$ITER.bin"
 
