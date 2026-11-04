@@ -16,7 +16,7 @@ drives is the strongest agent in the repo.** Numbers and the exact reason below.
 MCTS-maxⁿ guided by a small policy/value network, trained on its own play.
 
 ```
-features.rs        193 scalars per position, from the mover's point of view
+features.rs        243 scalars per position, from the mover's point of view
 nn.rs              3-layer MLP, hand-rolled mat-vec, binary weight file
 az.rs              MCTS-maxⁿ: NN priors, NN values, subtree retained between plies
 replay.rs          flat float replay file (features, slot indices, visit target, values)

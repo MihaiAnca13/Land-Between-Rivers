@@ -261,7 +261,7 @@ add nothing because there is nothing better to sample, and the leaf evaluation
 cannot be tuned because the objective is too noisy. Learning the value function
 is the only lever that addresses the actual constraint.
 
-- [x] N1 `features.rs` — 193-feature perspective-normalised state vector.
+- [x] N1 `features.rs` — 243-feature perspective-normalised state vector.
 - [x] N2 `nn.rs` — hand-rolled MLP, binary weight format, header checked on load.
 - [x] N3 `az.rs` — MCTS-maxⁿ, NN priors + values blended with the hand evaluator
       by `alpha`, subtree retained between plies keyed on a full identity hash.

@@ -98,6 +98,8 @@ pub struct GenConfig {
     /// `fast_sims` search with no noise and is not recorded. 1.0 = off.
     pub full_search_prob: f32,
     pub fast_sims: u32,
+    /// Board every game is played on. One net per map, so one map per run.
+    pub map: MapSpec,
 }
 
 impl Default for GenConfig {
@@ -115,6 +117,7 @@ impl Default for GenConfig {
             record_stride: 1,
             full_search_prob: 0.25,
             fast_sims: 50,
+            map: MapSpec::default_map(),
         }
     }
 }
@@ -158,8 +161,7 @@ fn play_game(
     seed: u64,
     game_index: u32,
 ) -> Option<(Vec<u8>, u32, Vec<[f32; REC_FLOATS]>, f64, u64, u64, u64)> {
-    let map = MapSpec::default_map();
-    let mut state = map.start_game(cfg.players, seed);
+    let mut state = cfg.map.start_game(cfg.players, seed);
 
     let np = cfg.players as usize;
     // Seat assignment. The learner takes `learner_seats` seats, chosen from the

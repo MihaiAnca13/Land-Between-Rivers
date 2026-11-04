@@ -39,7 +39,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # Must match features.rs / nn.rs.
-NFEAT = 193
+NFEAT = 243
 NACT = 40
 TRUNK = 128
 VALUE_HIDDEN = 64

@@ -94,7 +94,7 @@ band by default (`--gate-margin`).
 - `src/puct.rs` — legacy multiplayer PUCT (kept as the strength yardstick).
 - `src/az.rs` — MCTS-maxⁿ: the shipped agent. NN priors/values blended with the
   hand evaluator, subtree retained between plies, maxⁿ backup.
-- `src/features.rs` + `src/nn.rs` — 193-feature state encoding and the MLP.
+- `src/features.rs` + `src/nn.rs` — 243-feature state encoding and the MLP.
 - `src/gen.rs` + `src/replay.rs` — 32-core self-play and the replay format.
 - `train/` — PyTorch trainer and the iteration driver.
 - `src/maps.rs` — `MapSpec`, procedural generation, locked playability

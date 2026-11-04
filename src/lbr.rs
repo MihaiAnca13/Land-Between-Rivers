@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::az::{self, AzAgent, AzConfig, SharedNet};
 use crate::game::{
     Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType, MoveHistory,
-    Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, RIVER, W,
+    Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, W,
 };
 use crate::nn::Net;
 
@@ -151,6 +151,12 @@ struct LbrState {
     revolt: Option<LbrRevolt>,
     #[serde(rename = "gameOver")]
     game_over: bool,
+    /// Board key from LBRreference.js; absent means the rulebook board.
+    #[serde(default)]
+    map: Option<String>,
+    /// Play the round out when the bag runs dry, matching LBRrules.js.
+    #[serde(rename = "finishRound", default)]
+    finish_round: bool,
 }
 
 fn pos_of(index: usize) -> Result<Pos, String> {
@@ -305,7 +311,10 @@ fn revolt_conflict(r: &LbrRevolt, board: &Board) -> Result<Conflict, String> {
 }
 
 fn lbr_board(state: &LbrState) -> Result<Board, String> {
-    let mut board = Board::from_bits(RIVER.clone(), Bitboard::new());
+    let name = state.map.as_deref().unwrap_or("default");
+    let spec = crate::maps::builtin_map(name).ok_or_else(|| format!("unknown LBR map '{name}'"))?;
+    // Temples come from the LBR tiles/treasures below, not from the spec.
+    let mut board = Board::from_layout(spec.river, Bitboard::new(), spec.width, spec.height);
 
     for index in 0..CELLS {
         let pos = pos_of(index)?;
@@ -415,7 +424,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
         num_players: state.num_seats as u8,
         start_player: Player::Player1,
         rng: Rng::new(seed),
-        finish_round: false,
+        finish_round: state.finish_round,
     };
 
     match &state.pending {

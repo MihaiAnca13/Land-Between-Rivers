@@ -805,6 +805,13 @@ fn cmd_gen(args: &[String]) {
         record_stride: arg_u64(args, "--record-stride", 1) as u32,
         full_search_prob: arg_f32(args, "--full-search-prob", 0.25),
         fast_sims: arg_u64(args, "--fast-sims", (sims / 8) as u64) as u32,
+        map: {
+            let name = arg_str(args, "--map", "default");
+            maps::builtin_map(&name).unwrap_or_else(|| {
+                eprintln!("unknown map '{name}'");
+                std::process::exit(2);
+            })
+        },
     };
     let workers = if threads > 0 { threads } else { arena::worker_threads(games) };
     let pool_desc: Vec<String> = cfg
