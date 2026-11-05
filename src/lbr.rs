@@ -526,8 +526,8 @@ fn choose_with_donor(
         dirichlet_eps: 0.0,
         temperature: 0.0,
         hide_hands: true,
-        // The bridge is the shipped agent, so it gets the same ensemble.
-        determinizations: 8,
+        // OBG runs LBR_AI_SIMS=2000: 4 deals keeps 500 sims per deal.
+        determinizations: 4,
         ..AzConfig::default()
     };
     let mut agent = AzAgent::new(cfg, net.cloned(), seed);
