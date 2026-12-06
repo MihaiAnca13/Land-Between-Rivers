@@ -1947,6 +1947,34 @@ impl TnEGame {
         self.state.last().copied().unwrap()
     }
 
+    /// True while the current turn has started but not finished.
+    ///
+    /// A fresh turn boundary is a safe place to stop a search. Everything in
+    /// between is not: a player's second action, and every sub-state a war,
+    /// treasure grab or monument build inserts into the action stack. The
+    /// sub-states matter because they hand the action to another seat while the
+    /// *turn* is still the original player's, so comparing `next_player` with
+    /// `last_action_player` (the old `same_player_continues` test) reads a war
+    /// as a turn boundary and lets a search evaluate the position before the
+    /// conflict is resolved.
+    ///
+    /// A fresh turn always queues exactly two normal actions. Once the first is
+    /// spent exactly one remains, even if a war has temporarily put other
+    /// players' sub-actions on top of it.
+    pub fn turn_in_progress(&self) -> bool {
+        if self.state.is_empty() {
+            return false;
+        }
+        if self.next_state() != GameState::Normal {
+            return true;
+        }
+        self.play_action_stack
+            .iter()
+            .filter(|(_, a)| matches!(a, PlayerAction::Normal))
+            .count()
+            == 1
+    }
+
     fn evict_leader(&mut self, pos: Pos) {
         let player = self.board.get_player(pos);
         if self.board.get_leader(pos) != Leader::None {
@@ -5053,6 +5081,49 @@ mod tests {
         assert_eq!(game.board.get_leader(pos!(0, 1)), Leader::None);
         assert_eq!(game.board.get_leader(pos!(2, 1)), Leader::Red);
         assert!(game.players.0[0].placed_red_leader.is_none());
+    }
+
+    #[test]
+    fn turn_in_progress_covers_actions_and_wars() {
+        let mut game = TnEGame::new();
+        assert!(!game.turn_in_progress(), "a fresh turn is a safe horizon");
+
+        game.process(Action::PlaceLeader {
+            pos: pos!(0, 1),
+            leader: Leader::Red,
+        })
+        .unwrap();
+        assert!(
+            game.turn_in_progress(),
+            "the first action leaves a second one"
+        );
+        game.process(Action::Pass).unwrap();
+        assert!(
+            !game.turn_in_progress(),
+            "spending both actions ends the turn"
+        );
+
+        // The next player attacks the placed leader. The war sub-states and
+        // the second normal action that follows are all mid-turn.
+        game.process(Action::PlaceLeader {
+            pos: pos!(2, 1),
+            leader: Leader::Red,
+        })
+        .unwrap();
+        assert_eq!(game.next_state(), GameState::AddSupport);
+        assert!(game.turn_in_progress(), "a pending revolt is mid-turn");
+        game.process(Action::AddSupport(0)).unwrap();
+        assert!(
+            game.turn_in_progress(),
+            "the defender answering support is still the attacker's turn"
+        );
+        game.process(Action::AddSupport(0)).unwrap();
+        assert!(
+            game.turn_in_progress(),
+            "the second normal action remains after the revolt"
+        );
+        game.process(Action::Pass).unwrap();
+        assert!(!game.turn_in_progress(), "the turn is finally over");
     }
 
     #[test]

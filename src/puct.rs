@@ -23,11 +23,12 @@ use std::time::Instant;
 /// safety valve, not a normal horizon.
 const TURN_EXTENSION_SLACK: u32 = 32;
 
-/// True while the player who just acted still has moves left this turn (their
-/// second action, or pending conflict/treasure/monument resolution). Shared
-/// with legacy Negamax so both searches agree on what a turn is.
+/// True while the turn is still open: the mover's second action, or any
+/// pending conflict/treasure/monument resolution. `same_player_continues` is
+/// not enough here — a war hands the action to the defender while the turn
+/// still belongs to the attacker, and that looked like a turn boundary.
 fn turn_continues(state: &TnEGame) -> bool {
-    <TigrisAndEuphrates as Game>::same_player_continues(state)
+    state.turn_in_progress()
 }
 
 /// Search configuration.

@@ -901,7 +901,7 @@ fn cmd_gen(args: &[String]) {
 /// `eval-maps`:
 ///
 /// `random`
-/// `az|heur:<sims>:<alpha>:<depth>:<children>:<descend>:<value_alpha>:<source>:<gain>:<attack_odds>:<hide_hands>`
+/// `az|heur:<sims>:<alpha>:<depth>:<children>:<descend>:<value_alpha>:<source>:<gain>:<attack_odds>:<hide_hands>:<horizon_through_conflicts>`
 /// `puct:<sims>:<depth>:<children>`
 fn parse_seat_agents(
     seats_arg: &str,
@@ -976,6 +976,9 @@ fn parse_seat_agents(
                 }
                 if let Some(v) = f(10) {
                     cfg.hide_hands = v != "0" && v != "no";
+                }
+                if let Some(v) = f(11) {
+                    cfg.horizon_through_conflicts = v != "0" && v != "no";
                 }
                 arena::Agent4p::Az {
                     cfg,

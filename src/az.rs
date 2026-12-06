@@ -41,10 +41,20 @@ pub enum ValueSource {
 /// everyone: the mover has wasted the turn.
 const REPEAT_VALUE: [f32; 4] = [0.0; 4];
 
-/// Shared with the legacy searches so both agree on what a turn is.
+/// True while the depth cap must not be treated as a horizon.
+///
+/// `same_player_continues` answers "does the mover still act?" — the right
+/// question for negamax's value sign, but not for a horizon: during a war the
+/// defender answers while the turn still belongs to the attacker, so it reads
+/// that position as a turn boundary. `turn_in_progress` also covers the
+/// resolution sub-states (wars, treasure grabs, monument builds).
 #[inline]
-fn turn_continues(state: &TnEGame) -> bool {
-    <crate::solver::TigrisAndEuphrates as minimax::Game>::same_player_continues(state)
+fn turn_continues(state: &TnEGame, cfg: &AzConfig) -> bool {
+    if cfg.horizon_through_conflicts {
+        state.turn_in_progress()
+    } else {
+        <crate::solver::TigrisAndEuphrates as minimax::Game>::same_player_continues(state)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +117,11 @@ pub struct AzConfig {
     /// Search on a re-dealt copy of the opponents' hands instead of the true
     /// ones, so the agent only uses what a human player could know.
     pub hide_hands: bool,
+    /// Never treat the depth cap as a horizon while a war, treasure grab or
+    /// monument decision is still unresolved. Disabling it reproduces the old
+    /// behaviour, where a revolt could be evaluated before the defender
+    /// answered support and a losing attack looked free.
+    pub horizon_through_conflicts: bool,
 }
 
 impl Default for AzConfig {
@@ -131,6 +146,7 @@ impl Default for AzConfig {
             parallel: 1,
             determinizations: 1,
             hide_hands: true,
+            horizon_through_conflicts: true,
         }
     }
 }
@@ -656,11 +672,14 @@ impl AzAgent {
                 break arena[idx].leaf_value.unwrap_or(REPEAT_VALUE);
             }
             // Never cut mid-turn. A turn is the atomic unit the game moves in: a
-            // position where the mover still has their second action available is
-            // not a position the game ever rests in, and evaluating one gives the
-            // search a cheaper-looking leaf to aim at. `same_player_continues` is
-            // the same predicate the legacy searches use.
-            if arena[idx].depth >= self.cfg.max_depth && !turn_continues(&arena[idx].state) {
+            // position where the mover still has their second action available,
+            // or a war/treasure/monument resolution is pending, is not a
+            // position the game ever rests in. Evaluating one gives the search a
+            // cheaper-looking leaf to aim at — and a losing revolt would be
+            // scored before the defender even answers support.
+            if arena[idx].depth >= self.cfg.max_depth
+                && !turn_continues(&arena[idx].state, &self.cfg)
+            {
                 break self.evaluate(arena, idx);
             }
             let total = arena[idx].total_n as f32;
@@ -709,7 +728,7 @@ impl AzAgent {
                     idx = ci;
                     continue;
                 }
-                if depth >= self.cfg.max_depth && !turn_continues(&arena[ci].state) {
+                if depth >= self.cfg.max_depth && !turn_continues(&arena[ci].state, &self.cfg) {
                     arena[ci].terminal = true;
                     let v = self.evaluate(arena, ci);
                     break v;
