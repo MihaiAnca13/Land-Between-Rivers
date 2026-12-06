@@ -7,9 +7,10 @@ cannot be tuned because the objective is too noisy. This workstream attacks
 that constraint directly — the search is only ever as good as the value it
 backpropagates.
 
-**Status: the pipeline works end to end and is correct; the network trained so
-far is not yet strong enough to beat the hand-written evaluator. The search it
-drives is the strongest agent in the repo.** Numbers and the exact reason below.
+**Status: the search and training pipeline work end to end and are correct. The
+shipped `runs/best.bin` is the current 243-feature model shared with
+OnlineBoardGamers. The measurements below come from earlier 193-feature runs and
+are kept as history; they are not a benchmark of the current checkpoint.**
 
 ## What it is
 
@@ -63,12 +64,13 @@ is the only thing stronger than nothing available at the start, so the first
 checkpoint is at least as good as its bootstrap. Later iterations mix the
 network in at 0.35, then 0.7, then 1.0.
 
-## Results — long run, 2026-10-11
+## Results — 193-feature long run (2026-10-11)
 
-> **The numbers below are superseded.** They predate the war fix (B14) and the
-> TD(λ)/league changes, so they describe a different game *and* a different
-> trainer, and are not comparable with the section above. Kept only to show what
-> the earlier pipeline measured.
+> **The numbers below are historical.** They use the 193-feature encoder and
+> predate the war fix (B14) and the TD(λ)/league changes, so they describe a
+> different game, feature set and trainer. They are not comparable with the
+> current 243-feature checkpoint. Kept only to show what the earlier pipeline
+> measured.
 
 Schedule: 3000 games per iteration, 200 simulations, depth 8, 100 children, the
 learner in 2 of the 4 seats, λ = 1.0 for the net-less bootstrap and 0.9 after,
@@ -97,9 +99,9 @@ budget ended the run.
 Three things worth reading into it:
 
 - **α walked itself back down** (0.70 → 0.55 → 0.40) because raising it did not
-  move the gate. The network is presently best used as a *partial* blend with
+  move the gate. In that run the network was best used as a *partial* blend with
   the hand-written evaluator when generating data, even though at play time the
-  pure network (α = 1) is the strongest agent in the repo.
+  pure network (α = 1) was the strongest agent measured.
 - **The iteration 0 → 1 jump is confounded.** It changed data volume, λ (1.0 →
   0.9) and the league in one step. Attributing it to TD(λ) specifically would
   need an ablation that was not run.
@@ -114,8 +116,8 @@ diverse, which is expected), value MSE 0.027 → 0.019, win BCE 0.50 → 0.48.
 **Conclusion: the loop works and beats the bootstrap, but saturates at this
 scale.** The plateau says the next lever is volume or capacity — a bigger
 network, more simulations per move, or features the current 243 do not carry —
-not more iterations of the same size. The promoted checkpoint is
-`runs/best.bin` (identical to `runs/w1.bin`).
+not more iterations of the same size. That run promoted `runs/w1.bin`; the
+current shipped `runs/best.bin` is a later 243-feature model, not those weights.
 
 ## Results (measured 2026-10-10)
 
@@ -164,7 +166,7 @@ descending each simulation to a turn boundary at depth 8 is what turned compute
 back into strength. It also means the play budget is a real strength knob rather
 than a diminishing-returns dial.
 
-### The network trained, but is not yet usable in the search
+### Earlier 193-feature run: the network was not yet usable in the search
 
 4000 self-play games (679 225 positions), 25 epochs, 194 k parameters, ~14 s of
 GPU time. Held-out (split by game, not by record):
@@ -212,9 +214,10 @@ Two extra observations from the trained checkpoint:
 ### Conclusion
 
 The pipeline is correct and the data it produces is unbiased (the value target
-is the true game outcome). The network is simply early: 4000 games is a
-rounding error next to what this game needs. The delivered agent therefore uses
-the hand-written evaluator, and the network is opt-in.
+is the true game outcome). That 4000-game checkpoint was simply early: 4000 games
+is a rounding error next to what this game needs. The current game defaults to
+the shipped checkpoint at α = 0.7 when `runs/best.bin` exists; pass `--alpha 0`
+to play with the hand-written evaluator alone.
 
 ## Credit assignment: TD(λ) and the search value
 
@@ -338,7 +341,7 @@ Each was found by a test rather than in a game, and each is now covered:
   the tree froze after the first descent and every later simulation re-evaluated
   a shallow node. It looked like a working search and scored 1.7 points below
   the legacy agent.
-- `c_puct_base` defaulted to 25 000. The term is `cb·√P·N/(n+1)` and `N` is
+- `c_puct_base` (since removed) defaulted to 25 000. The term was `cb·√P·N/(n+1)` and `N` is
   *cumulative* visits, so with a retained tree it swamped the first-order term
   and the search went breadth-first: ~48 expansions per simulation, 242 µs/sim.
   At 0 it picks the same opening as the legacy agent, with 103 of 200 visits on

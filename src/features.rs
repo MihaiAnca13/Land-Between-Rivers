@@ -23,7 +23,7 @@ pub const NMAG: usize = 8;
 
 /// Head sizes. The policy head is a *factorised* decomposition — the full action
 /// space is ~700 at a mid-game node and the product of kind x pos x colour would
-/// need ~10^4 outputs, so instead a move scores as the sum of three small terms:
+/// need ~10^4 outputs, so instead a move scores as the sum of four small terms:
 ///
 /// ```text
 /// logit(a) = kind[k] + poscolour[pos*5 + c] + kindcolour[k*5 + c] + mag[m]

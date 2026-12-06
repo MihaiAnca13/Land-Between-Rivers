@@ -48,13 +48,12 @@ existing measurement was 2p.
 > **+0.55 mean score and about half a rank position**, against +24% for 15× in
 > the table below. See [`neural-agent.md`](neural-agent.md) §Results.
 >
-> The learned value network is implemented, trained and measured. A ~6 h run on
-> 2026-10-11 (12 000 games, TD(λ) targets, a league of opponents) **overtook the
-> hand-written evaluator** at ~6 000 games and held a ~+0.4 mean score per seat
-> and ~0.25 rank advantage over it, then **plateaued** across three further
-> iterations. The shipped opponent is still the evaluator-based `az`, which
-> needs no training data; `runs/best.bin` beats it if you generate one.
-> `neural-agent.md` has the table, the caveats and the next levers.
+> The learned value network is implemented and trained. The 2026-10 historical
+> run produced `runs/w1.bin`; the shipped `runs/best.bin` is a later 243-feature
+> model shared with OnlineBoardGamers, so the old `w1` numbers are not a
+> benchmark of the current weights. The hand-written evaluator remains the
+> fallback when no checkpoint is loaded. `neural-agent.md` has the caveats and
+> the next levers.
 
 | agent (4p) | seed 7: score / win% / rank | seed 999: score / win% / rank |
 |---|---|---|

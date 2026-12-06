@@ -1,7 +1,7 @@
 //! A small MLP, hand-rolled for speed.
 //!
 //! Deliberately not a general framework. The network is a fixed three-layer
-//! trunk with three output heads, evaluated with batch size 1 inside an MCTS
+//! trunk with four output heads, evaluated with batch size 1 inside an MCTS
 //! inner loop that calls it hundreds of times per move — so what matters is
 //! bytes-moved and branch predictability, not flexibility. Plain `f32` slices in
 //! one arena, dot products written as flat loops that LLVM auto-vectorises, and

@@ -12,7 +12,7 @@ scores procedural boards, and includes a browser WebAssembly policy used by
 ## What is here
 
 - **Rules engine** — `src/game.rs`, with the full 2/3/4-player turn and conflict rules.
-- **Agents** — legacy PUCT (`src/puct.rs`) and the shipped maxⁿ AlphaZero-style search (`src/az.rs`).
+- **Agents** — legacy PUCT (`src/puct.rs`) and the shipped maxⁿ AlphaZero-style search (`src/az.rs`, 243-feature model in `runs/best.bin`).
 - **Desktop game** — a macroquad UI you can play against the agent (`src/visualizer.rs`).
 - **Training** — self-play generation and the PyTorch trainer in `train/`.
 - **Maps** — the rulebook board, generated boards, and a MAP-Elites map search.

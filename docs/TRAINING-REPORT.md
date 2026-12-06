@@ -108,7 +108,8 @@ cargo run --release -- nnladder --games 100 --seed 21 \
 ## Files
 
 - `runs/w0.bin`, `runs/w1.bin`, `runs/w2.bin` — checkpoints.
-- `runs/best.bin` — copy of `w1.bin` (the strongest).
+- `runs/best.bin` — at the time, a copy of `w1.bin`; the current shipped file is
+  the later 243-feature model shared with OnlineBoardGamers.
 - `runs/it{0,1,2}.bin` — replay buffers used for training.
 - `runs/iter0.log`, `runs/chain.log` — full stdout from the chain run.
 ## 2026-10-25: honest search and retrain
