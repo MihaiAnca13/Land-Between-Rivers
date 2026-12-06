@@ -1272,6 +1272,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn revolt_treasure_grab_uses_the_surviving_leader_square() {
+        let mut game = TnEGame::new();
+        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_tile_type(pos!(3, 7), TileType::Black);
+        game.board.set_treasure(pos!(3, 5), true);
+        game.board.set_treasure(pos!(3, 7), true);
+
+        // P2's green trader already holds this kingdom.
+        game.board.set_leader(pos!(3, 6), Leader::Green);
+        game.board.set_player(pos!(3, 6), Player::Player2);
+        game.players.0[1].placed_green_leader = Some(pos!(3, 6));
+
+        // P1 attacks it. Equal base strength, so the tie goes to P2.
+        game.process(Action::PlaceLeader {
+            pos: pos!(3, 4),
+            leader: Leader::Green,
+        })
+        .unwrap();
+        assert!(game.internal_conflict.is_some());
+        game.process(Action::AddSupport(0)).unwrap();
+        game.process(Action::AddSupport(0)).unwrap();
+
+        assert_eq!(
+            game.board.get_leader(pos!(3, 6)),
+            Leader::Green,
+            "P2's trader survived the revolt"
+        );
+        let offered = game
+            .play_action_stack
+            .iter()
+            .any(|(_, a)| matches!(a, PlayerAction::TakeTreasure(_)));
+        assert!(
+            offered,
+            "the surviving green trader still sits in a kingdom with two \
+             treasures, so the grab must be offered"
+        );
+    }
+
     /// Regression (BUGS.md B7): in a priest war the losing leader's own
     /// temples are NOT protected from disintegration.
     ///

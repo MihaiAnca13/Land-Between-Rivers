@@ -1114,24 +1114,37 @@ impl TnEGame {
                         let attacker_points = c.attacker_base_strength + c.attacker_support;
                         let defender_points = c.defender_base_strength + c.defender_support;
 
-                        let (winner, _loser, loser_pos) = if attacker_points > defender_points {
-                            (attacker, defender, c.defender_pos)
+                        let (winner, winner_pos, loser_pos) = if attacker_points > defender_points {
+                            (attacker, c.attacker_pos, c.defender_pos)
                         } else {
-                            (defender, attacker, c.attacker_pos)
+                            (defender, c.defender_pos, c.attacker_pos)
                         };
 
                         // In a revolt, winner always gets 1 RED point (amulet)
                         // because revolts are fought with temples (red tiles)
                         self.players.get_mut(winner).add_score(TileType::Red);
 
-                        self.evict_leader(loser_pos);
-
                         // The leader move that started this revolt is still one
                         // action (rulebook L38-39), and its sub-steps are not
                         // separate actions, so the treasure rule is owed once
-                        // the revolt resolves. `loser_pos` sits in the same
-                        // kingdom the leader was dropped into.
-                        self.check_treasure_at(loser_pos, &mut extra_actions);
+                        // the revolt resolves.
+                        //
+                        // Collect the green traders in the merged kingdom BEFORE
+                        // the loser leaves: the loser's square is empty once it
+                        // is evicted, so `check_treasure_at(loser_pos)` finds no
+                        // kingdom. Eviction can also split the kingdom, so check
+                        // each surviving green trader in its own component.
+                        let merged = self
+                            .board
+                            .find_kingdom_map_fast(winner_pos, self.board.connectable_bitboard());
+                        let green_traders: Vec<Pos> =
+                            (merged & self.board.leader_green).iter().collect();
+
+                        self.evict_leader(loser_pos);
+
+                        for trader in green_traders {
+                            self.check_treasure_at(trader, &mut extra_actions);
+                        }
                     } else {
                         // External conflict.
                         //
