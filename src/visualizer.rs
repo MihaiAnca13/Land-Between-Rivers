@@ -459,12 +459,15 @@ impl Textures {
 /// drawing a generated board on top of it showed the rulebook river under the
 /// new temples. Any board other than the rulebook one is therefore painted from
 /// its own river bitboard.
-const BG_W: usize = 240;
-const BG_H: usize = 160;
+/// The board art is authored at 8x the 240x160 map space. Keeping it at that
+/// resolution makes the default board crisp when the window scales it up.
+const MAP_SCALE: usize = 8;
+const BG_W: usize = 240 * MAP_SCALE;
+const BG_H: usize = 160 * MAP_SCALE;
 /// Top-left corner of the grid rule inside the background.
-const GRID_X: usize = 17;
-const GRID_Y: usize = 8;
-const GRID_CELL: usize = 13;
+const GRID_X: usize = 17 * MAP_SCALE;
+const GRID_Y: usize = 8 * MAP_SCALE;
+const GRID_CELL: usize = 13 * MAP_SCALE;
 
 const BG_COLOR: (u8, u8, u8) = (217, 160, 102);
 const LAND_COLOR: (u8, u8, u8) = (226, 169, 111);
