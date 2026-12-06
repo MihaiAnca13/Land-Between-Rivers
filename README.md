@@ -64,7 +64,8 @@ cargo run --release -- perft
 ```
 
 The deterministic `perft` benchmark is the quickest way to check that a rules
-change did not break move generation.
+change did not break move generation. The long AI-strength checks are ignored by
+default; run `cargo test --release -- --ignored` to include them.
 
 ## Train
 

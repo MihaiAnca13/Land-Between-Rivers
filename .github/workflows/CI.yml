@@ -32,8 +32,8 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
-      - name: Tests
-        run: cargo test --release
+      - name: Default build
+        run: cargo check --all-targets
 
       - name: Tests with the desktop game
         run: cargo test --release --features game

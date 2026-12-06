@@ -78,35 +78,35 @@ fn in_tile(pos: Vec2, tile: Vec2) -> bool {
 /// with, so the human may play any of the four without touching the rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeatMark {
-    Bull,
+    Eye,
+    Wings,
     Vase,
     Lion,
-    Bow,
 }
 
 impl SeatMark {
     const ALL: [SeatMark; 4] = [
-        SeatMark::Bull,
+        SeatMark::Eye,
+        SeatMark::Wings,
         SeatMark::Vase,
         SeatMark::Lion,
-        SeatMark::Bow,
     ];
 
     fn row(self) -> usize {
         match self {
-            SeatMark::Bull => 0,
-            SeatMark::Vase => 1,
-            SeatMark::Lion => 2,
-            SeatMark::Bow => 3,
+            SeatMark::Eye => 0,
+            SeatMark::Wings => 1,
+            SeatMark::Vase => 2,
+            SeatMark::Lion => 3,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            SeatMark::Bull => "bull",
+            SeatMark::Eye => "eye",
+            SeatMark::Wings => "wings",
             SeatMark::Vase => "vase",
             SeatMark::Lion => "lion",
-            SeatMark::Bow => "bow",
         }
     }
 }
@@ -150,15 +150,14 @@ impl SeatMarks {
 // holds all the textures
 pub struct Textures {
     unification: Texture2D,
-    treasure_blue: Texture2D,
+    treasure: Texture2D,
     /// The 16 leader pieces, indexed `dynasty * 4 + colour`. Dynasty is the
-    /// seat's mark (bull/vase/lion/bow); colour is the leader's type
+    /// seat's mark (eye/wings/vase/lion); colour is the leader's type
     /// (blue/green/red/black). Drawn from a high-resolution sheet.
     leaders: Vec<Texture2D>,
     /// Which mark each seat draws; chosen by the human at start-up.
     marks: SeatMarks,
     t_red: Texture2D,
-    t_red_treasure: Texture2D,
     t_blue: Texture2D,
     t_black: Texture2D,
     t_green: Texture2D,
@@ -180,17 +179,19 @@ impl Textures {
             .await
             .unwrap()
             .get_texture_data();
-        macro_rules! sub_img {
+        macro_rules! tile_img {
             ($i:expr) => {{
                 let t = Texture2D::from_image(&tiles.sub_image(Rect {
-                    x: 12. * $i,
+                    x: 96. * $i,
                     y: 0.,
-                    w: 12.,
-                    h: 13.,
+                    w: 96.,
+                    h: 104.,
                 }));
                 t.set_filter(FilterMode::Nearest);
                 t
             }};
+        }
+        macro_rules! sheet_img {
             ($f:expr, $i:expr, $h:expr, $w:expr) => {{
                 let t = Texture2D::from_image(&$f.sub_image(Rect {
                     x: $w * $i,
@@ -203,12 +204,17 @@ impl Textures {
             }};
         }
 
-        let unification = sub_img!(0.);
-        let treasure_blue = sub_img!(1.);
+        let unification = tile_img!(0.);
+        let treasure = tile_img!(2.);
+        let t_red = tile_img!(1.);
+        let t_blue = tile_img!(3.);
+        let t_black = tile_img!(4.);
+        let t_green = tile_img!(5.);
+        let catastrophe = tile_img!(6.);
 
         // Leaders come from a separate high-resolution sheet: 4 dynasties
-        // (rows: bull, urn, lion, bow) by 4 leader colours (cols: blue, green,
-        // red, black). See assets/leaders.png.
+        // (rows: eye, wings, vase, lion) by 4 leader colours (cols: blue,
+        // green, red, black). See assets/leaders.png.
         let leader_img = load_texture("assets/leaders.png")
             .await
             .unwrap()
@@ -217,35 +223,31 @@ impl Textures {
         for row in 0..4u8 {
             for col in 0..4u8 {
                 let t = Texture2D::from_image(&leader_img.sub_image(Rect {
-                    x: 256. * col as f32,
-                    y: 256. * row as f32,
-                    w: 256.,
-                    h: 256.,
+                    x: 96. * col as f32,
+                    y: 96. * row as f32,
+                    w: 96.,
+                    h: 96.,
                 }));
                 t.set_filter(FilterMode::Linear);
                 leaders.push(t);
             }
         }
 
-        let t_red = sub_img!(10.);
-        let t_red_treasure = sub_img!(11.);
-        let t_blue = sub_img!(12.);
-        let t_black = sub_img!(13.);
-        let t_green = sub_img!(14.);
-        let circle = sub_img!(15.);
-        let warning = sub_img!(16.);
-        let catastrophe = sub_img!(17.);
+        let circle = load_texture("assets/circle.png").await.unwrap();
+        circle.set_filter(FilterMode::Linear);
+        let warning = load_texture("assets/warning.png").await.unwrap();
+        warning.set_filter(FilterMode::Linear);
 
         let monuments = load_texture("assets/monuments.png")
             .await
             .unwrap()
             .get_texture_data();
-        let monument_red_blue = sub_img!(monuments, 0., 24., 25.);
-        let monument_black_green = sub_img!(monuments, 1., 24., 25.);
-        let monument_black_blue = sub_img!(monuments, 2., 24., 25.);
-        let monument_black_red = sub_img!(monuments, 3., 24., 25.);
-        let monument_green_blue = sub_img!(monuments, 4., 24., 25.);
-        let monument_red_green = sub_img!(monuments, 5., 24., 25.);
+        let monument_red_blue = sheet_img!(monuments, 0., 208., 208.);
+        let monument_black_green = sheet_img!(monuments, 1., 208., 208.);
+        let monument_black_blue = sheet_img!(monuments, 2., 208., 208.);
+        let monument_black_red = sheet_img!(monuments, 3., 208., 208.);
+        let monument_green_blue = sheet_img!(monuments, 4., 208., 208.);
+        let monument_red_green = sheet_img!(monuments, 5., 208., 208.);
 
         Self {
             monument_red_blue,
@@ -256,11 +258,10 @@ impl Textures {
             monument_red_green,
 
             unification,
-            treasure_blue,
+            treasure,
             leaders,
             marks,
             t_red,
-            t_red_treasure,
             t_blue,
             t_black,
             t_green,
@@ -388,16 +389,10 @@ impl Textures {
 
     /// The tile / monument / treasure art on a square, without any leader.
     fn draw_tile(&self, game: &TnEGame, pos: Pos) {
-        let texture = if game.board.get_monument(pos) {
-            let m = game
-                .monuments
-                .iter()
-                .filter(|m| m.pos_top_left == pos)
-                .next();
-            if m.is_none() {
+        if game.board.get_monument(pos) {
+            let Some(m) = game.monuments.iter().find(|m| m.pos_top_left == pos) else {
                 return;
-            }
-            let m = m.unwrap();
+            };
             let texture = match m.monument_type {
                 MonumentType::RedBlue => self.monument_red_blue,
                 MonumentType::BlackGreen => self.monument_black_green,
@@ -423,22 +418,23 @@ impl Textures {
                 },
             );
             return;
-        } else if game.board.get_catastrophe(pos) {
-            Some(self.catastrophe)
-        } else if game.board.get_treasure(pos) {
-            Some(self.t_red_treasure)
-        } else if game.board.get_tile_type(pos) == TileType::Red {
-            Some(self.t_red)
-        } else if game.board.get_tile_type(pos) == TileType::Blue {
-            Some(self.t_blue)
-        } else if game.board.get_tile_type(pos) == TileType::Black {
-            Some(self.t_black)
-        } else if game.board.get_tile_type(pos) == TileType::Green {
-            Some(self.t_green)
+        }
+        if game.board.get_catastrophe(pos) {
+            self.draw_texture_at_grid(self.catastrophe, pos);
+            return;
+        }
+        let tile = if game.board.get_treasure(pos) {
+            Some(self.treasure)
         } else {
-            None
+            match game.board.get_tile_type(pos) {
+                TileType::Red => Some(self.t_red),
+                TileType::Blue => Some(self.t_blue),
+                TileType::Black => Some(self.t_black),
+                TileType::Green => Some(self.t_green),
+                _ => None,
+            }
         };
-        if let Some(t) = texture {
+        if let Some(t) = tile {
             self.draw_texture_at_grid(t, pos);
         }
     }
@@ -466,8 +462,8 @@ impl Textures {
 const BG_W: usize = 240;
 const BG_H: usize = 160;
 /// Top-left corner of the grid rule inside the background.
-const GRID_X: usize = 16;
-const GRID_Y: usize = 7;
+const GRID_X: usize = 17;
+const GRID_Y: usize = 8;
 const GRID_CELL: usize = 13;
 
 const BG_COLOR: (u8, u8, u8) = (217, 160, 102);
@@ -770,7 +766,7 @@ impl GameUIState {
         if let PlayerAction::TakeTreasure(ts) = game.next_action() {
             for t in ts {
                 self.textures
-                    .draw_texture_at_grid(self.textures.treasure_blue, t);
+                    .draw_texture_at_grid(self.textures.treasure, t);
             }
         }
 
@@ -856,7 +852,7 @@ async fn run_history(history: Vec<TnEGame>) {
 
 /// Start-up setup: the human's name and player icon.
 ///
-/// The mark is the emblem on every leader of a seat (bull/vase/lion/bow).
+/// The mark is the emblem on every leader of a seat (eye/wings/vase/lion).
 /// It used to be fixed to the seat index, so there was no way to pick one.
 /// Typed name text owns the character keys, so the icon is chosen with the
 /// arrow keys or a click rather than numbered.
@@ -873,7 +869,7 @@ async fn player_setup(
     let default = human_seat
         .index()
         .map(|i| SeatMark::ALL[i])
-        .unwrap_or(SeatMark::Bull);
+        .unwrap_or(SeatMark::Eye);
     let mut chosen = default;
     let mut name = String::new();
     let mut finish_round = finish_round;

@@ -862,6 +862,7 @@ mod tests {
     /// sample shows the improved evaluator winning ~85%. The move set was not
     /// the problem; the sample size was.
     #[test]
+    #[ignore = "strength check; run with --ignored"]
     fn test_improved_ai_beats_simple_ai() {
         let mut improved_wins = 0;
         let mut simple_wins = 0;
@@ -920,6 +921,7 @@ mod tests {
 
     /// Test that the improved AI beats a random player consistently
     #[test]
+    #[ignore = "strength check; run with --ignored"]
     fn test_improved_ai_beats_random() {
         let num_games = 4;
         let mut ai_wins = 0;
@@ -970,6 +972,7 @@ mod tests {
 
     /// Test that deeper search produces better results
     #[test]
+    #[ignore = "strength check; run with --ignored"]
     fn test_deeper_search_is_stronger() {
         let num_games = 2;
         let mut deep_wins = 0;

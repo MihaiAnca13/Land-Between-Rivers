@@ -10,5 +10,5 @@ third-party components:
   Samuel Fredrickson, licensed under MIT. The original license text is in
   `minimax-local/LICENSE`.
 
-The game art in `assets/` and `docs/maps/` was generated with AI for this
-project. See the disclaimer in `README.md`.
+The game art in `assets/` and `docs/maps/` was generated with AI and is shared
+with OnlineBoardGamers. See the disclaimer in `README.md`.

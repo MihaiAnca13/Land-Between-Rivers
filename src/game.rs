@@ -4692,6 +4692,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "microbenchmark; run with --ignored"]
     fn bench_nearby_kingdom_count() {
         use std::time::Instant;
 
