@@ -27,3 +27,7 @@ flamegraph_*.svg
 
 # Python caches
 __pycache__/
+
+# LBR rules binding build output
+/lbr-rules/target
+/lbr-rules/out
