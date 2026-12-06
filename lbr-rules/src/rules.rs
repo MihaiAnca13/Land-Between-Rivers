@@ -1964,12 +1964,18 @@ pub fn compute_standings(state: &State) -> Standings {
             .then(b.total.cmp(&a.total))
             .then(a.seat.cmp(&b.seat))
     });
-    let top = rows.first().map(|r| r.score).unwrap_or(0);
-    let winners = rows
-        .iter()
-        .filter(|r| r.score == top)
-        .map(|r| r.seat)
-        .collect();
+    let winners = if state.num_seats == 2 {
+        // The rulebook's 2-player exact score tie is a draw; otherwise the
+        // higher score wins. The donor engine uses the same rule.
+        if rows[0].score == rows[1].score {
+            Vec::new()
+        } else {
+            vec![rows[0].seat]
+        }
+    } else {
+        // 3–4 players: score, then treasures, then total, then seat.
+        rows.first().map(|row| vec![row.seat]).unwrap_or_default()
+    };
     Standings { rows, winners }
 }
 
@@ -2674,6 +2680,51 @@ mod tests {
         assert!(last.get("d").is_some());
         assert_eq!(next.actions_used, 1);
         state.bag_order = next.bag_order.clone();
+    }
+
+    #[test]
+    fn standings_apply_the_rulebook_tiebreak() {
+        let mut state = blank(3);
+        for player in state.players.iter_mut() {
+            player.score = Bag {
+                r: 5,
+                b: 5,
+                g: 5,
+                k: 5,
+            };
+        }
+        state.players[2].score = Bag {
+            r: 4,
+            b: 4,
+            g: 4,
+            k: 4,
+        };
+        state.players[1].treasures = 1;
+        let standings = compute_standings(&state);
+        assert_eq!(standings.winners, vec![1]);
+        assert_eq!(standings.rows[0].seat, 1);
+        assert_eq!(standings.rows[1].seat, 0);
+    }
+
+    #[test]
+    fn a_two_player_score_tie_is_a_draw() {
+        let mut state = blank(2);
+        for player in state.players.iter_mut() {
+            player.score = Bag {
+                r: 5,
+                b: 5,
+                g: 5,
+                k: 5,
+            };
+        }
+        assert!(compute_standings(&state).winners.is_empty());
+        state.players[0].score = Bag {
+            r: 6,
+            b: 6,
+            g: 6,
+            k: 6,
+        };
+        assert_eq!(compute_standings(&state).winners, vec![0]);
     }
 
     #[test]
