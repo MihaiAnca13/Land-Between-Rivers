@@ -24,7 +24,7 @@
 //! costs nothing measurable and it keeps a record under 1.5 kB.
 
 use crate::features::NFEAT;
-use std::io::{BufRead, Read, Write};
+use std::io::Write;
 
 /// Moves kept per record.
 pub const NACT: usize = 40;
@@ -94,42 +94,4 @@ pub mod off {
     pub const END: usize = GAME_INDEX + 1;
     // Checked by a unit test; a `const _` here would be an unstable item.
     pub const CHECK: usize = END - REC_FLOATS;
-}
-
-fn bad(what: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad {what} in replay header"))
-}
-
-/// Read a replay file into `(records, flat f32 data)`. Only used by tests and
-/// `replay-stats`; the trainer uses `np.fromfile` on the same bytes.
-pub fn read(path: &str) -> std::io::Result<(u32, Vec<f32>)> {
-    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut line = String::new();
-    f.read_line(&mut line)?;
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 7 || parts[0] != MAGIC {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("not a replay file: {line}"),
-        ));
-    }
-    if parts[1].parse::<usize>().map_err(|_| bad("nfeat"))? != NFEAT
-        || parts[2].parse::<usize>().map_err(|_| bad("nact"))? != NACT
-        || parts[6].parse::<usize>().map_err(|_| bad("rec"))? != REC_FLOATS
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "replay file was recorded with a different layout",
-        ));
-    }
-    let n = std::fs::metadata(path)?.len();
-    let body = n - line.len() as u64;
-    let count = (body / (REC_FLOATS * 4) as u64) as u32;
-    let mut data = vec![0f32; count as usize * REC_FLOATS];
-    let mut bytes = vec![0u8; body as usize];
-    f.read_exact(&mut bytes)?;
-    for (i, c) in bytes.chunks_exact(4).enumerate() {
-        data[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-    }
-    Ok((count, data))
 }

@@ -1,33 +1,6 @@
-use crate::{game::{Action, Bitboard, Leader, Player, PlayerAction, TnEGame, H, W, TileType, Pos}, pos};
-use once_cell::sync::Lazy;
+use crate::{game::{Action, Bitboard, Leader, Player, PlayerAction, TnEGame, TileType, Pos}, pos};
 
 pub struct TigrisAndEuphrates;
-
-// Zobrist hash constants for leader positions
-static LEADER_HASHES: Lazy<[[[u64; 4]; W]; H]> = Lazy::new(|| {
-    use std::hash::{Hash, Hasher};
-    use std::collections::hash_map::DefaultHasher;
-    
-    let mut hashes = [[[0u64; 4]; W]; H];
-    for x in 0..H {
-        for y in 0..W {
-            for leader in 0..4 {
-                let mut hasher = DefaultHasher::new();
-                (x, y, leader, "leader").hash(&mut hasher);
-                hashes[x][y][leader] = hasher.finish();
-            }
-        }
-    }
-    hashes
-});
-
-static PLAYER_TURN_HASH: Lazy<u64> = Lazy::new(|| {
-    use std::hash::{Hash, Hasher};
-    use std::collections::hash_map::DefaultHasher;
-    let mut hasher = DefaultHasher::new();
-    "player_turn".hash(&mut hasher);
-    hasher.finish()
-});
 
 fn mix_hash(h: &mut u64, x: u64) {
     *h ^= x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -120,9 +93,6 @@ fn compute_zobrist_hash(state: &TnEGame) -> u64 {
 
     h
 }
-
-/// Re-export of the Action type as the move type for external usage
-pub type TnEMove = Action;
 
 impl minimax::Game for TigrisAndEuphrates {
     type S = TnEGame;
@@ -574,8 +544,8 @@ impl minimax::Evaluator for Evaluator {
     type G = TigrisAndEuphrates;
 
     fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
-        let s1 = state.players.get(Player::Player1).get_eval(state);
-        let s2 = state.players.get(Player::Player2).get_eval(state);
+        let s1 = state.players.get(Player::Player1).get_eval(state, Player::Player1);
+        let s2 = state.players.get(Player::Player2).get_eval(state, Player::Player2);
 
         // Standard negamax expects: positive = good for player to move
         // Return value from perspective of player to move
@@ -589,14 +559,17 @@ impl minimax::Evaluator for Evaluator {
 }
 
 /// A simple evaluator that only considers the raw score (for testing the old AI)
+#[cfg(test)]
 pub struct SimpleEvaluator;
 
+#[cfg(test)]
 impl Default for SimpleEvaluator {
     fn default() -> Self {
         Self {}
     }
 }
 
+#[cfg(test)]
 impl SimpleEvaluator {
     /// Simple evaluation - just uses raw scores like the old AI
     fn simple_eval(player_state: &crate::game::PlayerState) -> i16 {
@@ -609,6 +582,7 @@ impl SimpleEvaluator {
     }
 }
 
+#[cfg(test)]
 impl minimax::Evaluator for SimpleEvaluator {
     type G = TigrisAndEuphrates;
 
@@ -677,7 +651,7 @@ impl EngineEvaluator {
     fn features(&self, state: &TnEGame, p: Player) -> f32 {
         let w = &self.weights;
         let ps = state.players.get(p);
-        let mut s = w.base * ps.get_eval(state) as f32;
+        let mut s = w.base * ps.get_eval(state, p) as f32;
 
         if w.modern != 0.0 {
             s += w.modern * crate::eval::modern_value(state, p);

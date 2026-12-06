@@ -637,19 +637,10 @@ impl From<&Action> for Factor {
     }
 }
 
-/// Weights for the domain evaluator. Kept plain so callers can build
-/// alternate "personalities" for map validation (PRD 004 §7).
+/// Weights for the domain evaluator.
 #[derive(Clone, Copy, Debug)]
 pub struct EvalWeights {
     pub min_score: f32,
-    pub score_sum: f32,
-    pub treasure: f32,
-    pub leaders: f32,
-    pub balance: f32,
-    pub kingdom: f32,
-    pub monument: f32,
-    pub conflict: f32,
-    pub endgame: f32,
     pub scale: f32,
 }
 
@@ -657,14 +648,6 @@ impl Default for EvalWeights {
     fn default() -> Self {
         EvalWeights {
             min_score: 8.0,
-            score_sum: 0.6,
-            treasure: 1.5,
-            leaders: 0.6,
-            balance: 0.8,
-            kingdom: 0.2,
-            monument: 2.0,
-            conflict: 0.4,
-            endgame: 2.0,
             scale: 100.0,
         }
     }
@@ -687,13 +670,6 @@ impl DomainEvaluator {
         }
     }
 
-    pub fn with_weights(weights: EvalWeights) -> Self {
-        Self {
-            weights,
-            leaf_weights: None,
-        }
-    }
-
     /// Raw (unnormalised) heuristic value for one player.
     ///
     /// Delegates to the engine's tuned per-player heuristic
@@ -705,78 +681,10 @@ impl DomainEvaluator {
         match self.leaf_weights {
             Some(w) => crate::eval::tuned_value(state, player, &w),
             None => {
-                let base = ps.get_eval(state) as f32;
+                let base = ps.get_eval(state, player) as f32;
                 base * (self.weights.min_score / 8.0).max(0.1)
             }
         }
-    }
-
-    #[allow(dead_code)]
-    fn raw_utility_domain(&self, state: &TnEGame, player: Player) -> f32 {
-        let w = &self.weights;
-        let ps = state.players.get(player);
-        let mut s = 0.0;
-
-        let min_score = ps.calculate_score() as f32;
-        let scores = [ps.score_red, ps.score_blue, ps.score_green, ps.score_black];
-        let max_c = scores.iter().copied().max().unwrap_or(0) as f32;
-
-        s += min_score * w.min_score;
-        s += ps.score_sum() as f32 * w.score_sum;
-        s += ps.score_treasure as f32 * w.treasure;
-
-        // Balance: penalise a wide spread between best and worst colour.
-        s -= (max_c - min_score) * w.balance;
-
-        // Leaders: presence + adjacency to temples (revolt defence).
-        let connectable = state.board.connectable_bitboard();
-        let mut visited = crate::game::Bitboard::new();
-        for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-            if let Some(pos) = ps.get_leader(leader) {
-                s += w.leaders;
-                let nearby_red = (pos.neighbors() & state.board.red_tiles).count_ones();
-                s += nearby_red as f32 * w.conflict;
-                if !visited.get(pos) {
-                    let kmap = state.board.find_kingdom_map_fast(pos, connectable);
-                    visited |= kmap;
-                    s += kmap.count_ones() as f32 * w.kingdom;
-                    if leader == Leader::Green {
-                        let treasures = (kmap & state.board.treasures).count_ones();
-                        s += treasures as f32 * w.treasure * 2.0;
-                    }
-                }
-            }
-        }
-
-        // Monument control: matching leaders inside the monument kingdom.
-        for m in &state.monuments {
-            let kmap = state
-                .board
-                .find_kingdom_map_fast(m.pos_top_left, connectable);
-            for leader in m.monument_type.unpack() {
-                if let Some(pos) = ps.get_leader(leader) {
-                    if kmap.get(pos) {
-                        s += w.monument;
-                    }
-                }
-            }
-        }
-
-        // Conflict readiness: same-colour tiles in hand (red for revolts).
-        s += (ps.hand_red.min(4) as f32) * w.conflict;
-        for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-            if ps.get_leader(leader).is_some() {
-                s += (ps.get_hand(leader.as_tile_type()).min(4) as f32) * w.conflict * 0.5;
-            }
-        }
-
-        // Endgame: bag scarcity sharpens the value of final scoring.
-        let bag_total = state.bag().sum() as f32;
-        if bag_total < 24.0 {
-            s += min_score * w.endgame;
-        }
-
-        s
     }
 
     /// Per-player utility vector in `[0,1]`, indexed by seat.
@@ -1281,28 +1189,6 @@ fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
     let def = c.defender_base_strength as f32 + hand(c.defender);
     let m = if c.attacker == actor { att - def - 1.0 } else { def - att };
     m.clamp(-4.0, 4.0)
-}
-
-/// True if any opponent leader's kingdom touches `pos`.
-fn any_opponent_kingdom_adjacent(state: &TnEGame, pos: Pos) -> Option<Player> {
-    let connectable = state.board.connectable_bitboard();
-    let neighbours = pos.neighbors();
-    for i in 0..state.num_players as usize {
-        let p = Player::from_index(i);
-        if p == state.next_player() {
-            continue;
-        }
-        let ops = state.players.get(p);
-        for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-            if let Some(lp) = ops.get_leader(leader) {
-                let kmap = state.board.find_kingdom_map_fast(lp, connectable);
-                if (neighbours & kmap).count_ones() > 0 {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn leader_score(ps: &crate::game::PlayerState, t: TileType) -> u8 {

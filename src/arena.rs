@@ -64,7 +64,6 @@ pub struct GameRecord {
     pub leader_samples: [i8; 3],
     /// Bucketed winning profile: `4·bottleneck_colour + min(treasures, 3)`.
     pub winner_profile: u8,
-    pub winner_bottleneck: u8,
 }
 
 /// Build the strategy object for one seat.
@@ -227,7 +226,6 @@ fn finalize(
         hit_cap,
         leader_samples,
         winner_profile,
-        winner_bottleneck: bottleneck,
     }
 }
 
@@ -253,8 +251,6 @@ pub struct Metrics {
     pub score_spread: f64,
     pub starter_win_rate: f64,
     pub starter_advantage: f64,
-    /// Alias kept for reports written before Phase X1.
-    pub first_player_advantage: f64,
     pub avg_moves: f64,
     pub cap_rate: f64,
     pub conflict_rate: f64,
@@ -267,13 +263,11 @@ pub struct Metrics {
     pub strategy_entropy: f64,
     pub lead_change_rate: f64,
     pub comeback_rate: f64,
-    pub scoring_histogram: [u32; 4],
     pub seat_chi2: f64,
     pub order_chi2: f64,
     pub fairness_score: f64,
     pub quality_score: f64,
     pub total_score: f64,
-    pub cross_budget_delta: f64,
     pub gate_games_ok: bool,
     pub rejected: bool,
     pub reject_reason: Option<String>,
@@ -346,7 +340,6 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let mut total_monuments = 0u32;
     let mut opening_counts: std::collections::HashMap<Vec<u32>, u32> =
         std::collections::HashMap::new();
-    let mut colour_counts = [0u32; 4];
     let mut profile_counts = [0u32; 16];
     let mut lead_changes = 0u32;
     let mut comebacks = 0u32;
@@ -382,11 +375,6 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         total_monuments += r.monuments;
         *opening_counts.entry(r.opening.clone()).or_insert(0) += 1;
         profile_counts[(r.winner_profile as usize).min(15)] += 1;
-        for i in 0..np {
-            for c in 0..4 {
-                colour_counts[c] += r.raw_points[i][c];
-            }
-        }
         if r.finish_margin >= 4 {
             runaways += 1;
         }
@@ -538,7 +526,6 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         score_spread: spread_sum / n.max(1.0),
         starter_win_rate,
         starter_advantage,
-        first_player_advantage: starter_advantage,
         avg_moves: total_moves as f64 / n.max(1.0),
         cap_rate,
         conflict_rate,
@@ -549,13 +536,11 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
         strategy_entropy,
         lead_change_rate,
         comeback_rate,
-        scoring_histogram: colour_counts,
         seat_chi2: chi2,
         order_chi2,
         fairness_score: fairness,
         quality_score: quality,
         total_score,
-        cross_budget_delta: 0.0,
         gate_games_ok,
         rejected,
         reject_reason,
@@ -719,7 +704,6 @@ fn with_sims(agent: &Agent4p, sims: u32) -> Agent4p {
 pub struct EvalConfig {
     pub num_players: u8,
     pub games: u32,
-    pub seed: u64,
     pub game_seed: u64,
     pub max_moves: u32,
     pub agents: Vec<Agent4p>,
@@ -763,7 +747,6 @@ pub fn evaluate(mut cfg: EvalConfig) -> Vec<MapReport> {
                 }
             }
             let (recs, mut m) = per_budget.pop().unwrap();
-            m.cross_budget_delta = delta;
             if delta > cfg.gate.budget_tolerance {
                 m.rejected = true;
                 m.reject_reason = Some(format!("cross-budget instability Δ={delta:.2}"));
@@ -845,11 +828,6 @@ pub fn summary(reports: &[MapReport]) -> String {
         ));
     }
     s
-}
-
-/// Convenience: number of seats for a player count.
-pub fn seats(num_players: u8) -> Vec<Player> {
-    Player::seats(num_players)
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,7 +982,7 @@ fn cand_true_score(state: &crate::game::TnEGame, p: Player) -> f64 {
     state.players.get(p).calculate_score() as f64
 }
 fn cand_old(state: &crate::game::TnEGame, p: Player) -> f64 {
-    state.players.get(p).get_eval(state) as f64
+    state.players.get(p).get_eval(state, p) as f64
 }
 fn cand_modern(state: &crate::game::TnEGame, p: Player) -> f64 {
     crate::eval::modern_value(state, p) as f64
@@ -1132,7 +1110,6 @@ fn arena_4p_games(
         (2..=4).contains(&agents.len()),
         "arena needs 2..=4 seats"
     );
-    let n = agents.len();
     let nthreads = worker_threads(games);
     let chunk = (games as usize).div_ceil(nthreads).max(1);
     let per_game: Vec<(Vec<u8>, Vec<usize>)> = std::thread::scope(|scope| {
@@ -1530,13 +1507,6 @@ impl MatchResult {
     }
 }
 
-/// Ensure trait bounds are referenced in no-feature builds.
-#[allow(dead_code)]
-fn _assert_game_bound() {
-    fn _f<G: Game>() {}
-    _f::<TigrisAndEuphrates>();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,7 +1529,7 @@ mod tests {
     #[test]
     fn generated_maps_are_playable() {
         for players in [2u8, 3, 4] {
-            let maps = generate_maps(5, players, 123);
+            let maps = generate_maps(5, 123);
             assert_eq!(maps.len(), 5);
             for m in &maps {
                 assert!(
@@ -1663,11 +1633,10 @@ fn gate_is_statistical() {
         let cfg = EvalConfig {
             num_players: 4,
             games: 3,
-            seed: 99,
             game_seed: 99,
             max_moves: 300,
             agents: vec![fast_cfg()],
-            maps: generate_maps(2, 4, 5),
+            maps: generate_maps(2, 5),
             gate: Gate::default(),
             budgets: vec![],
             seat_blocks: true,
@@ -1697,7 +1666,6 @@ fn gate_is_statistical() {
             hit_cap: false,
             leader_samples: [winner as i8, winner as i8, winner as i8],
             winner_profile: 0,
-            winner_bottleneck: 0,
         }
     }
 
@@ -1727,7 +1695,7 @@ fn gate_is_statistical() {
     /// a river, never floating.
     #[test]
     fn generated_rivers_are_real_watercourses() {
-        for m in generate_maps(8, 4, 321) {
+        for m in generate_maps(8, 321) {
             let g = m.geometry();
             assert!(
                 (1..=3).contains(&g.river_components),
@@ -1761,8 +1729,8 @@ fn gate_is_statistical() {
     }
 
     #[test]
-    fn map_sequence_does_not_depend_on_player_count() {
-        assert_eq!(generate_maps(4, 2, 77), generate_maps(4, 4, 77));
+    fn map_sequence_is_deterministic() {
+        assert_eq!(generate_maps(4, 77), generate_maps(4, 77));
     }
 
     #[test]

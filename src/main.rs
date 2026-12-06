@@ -1,19 +1,12 @@
-#![allow(dead_code)]
-#![allow(unused_imports)]
-
 use game::Action;
 use game::Leader;
-use game::Movement;
 use game::Pos;
 use game::TileType;
 use history::GameDump;
 use history::HistoryBuffer;
 use minimax::perft;
 use minimax::Game;
-use minimax::MCTSOptions;
-use minimax::MonteCarloTreeSearch;
 use minimax::Negamax;
-use minimax::Random;
 use minimax::Strategy;
 
 use crate::game::Player;
@@ -189,14 +182,20 @@ fn main() {
         _ => {
             eprintln!(
                 "usage: tigris-and-euphrates <command>\n\
-                 commands: selfplay [--players N --games G --seed S --sims K --depth-cap D --time-ms MS --random-maps]\n\
-                 \x20         head-to-head [--games G --sims K --depth D --seed S --time-ms MS --max-depth D --max-children K --scale X --shallow-depth N --opponent negamax|random]\n\
-                 \x20         eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
-                 \x20         play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
-                 \x20         inspect FILE (diagnose a dump written with the D key)\n\
-                 \x20         why FILE [--sims K --alpha A --parallel N] (run the az agent and explain its root)\n\
-                 \x20         lbr-move (JSON request on stdin) | lbr-serve [--host H --port P --sims K --alpha A --net PATH]\n\
-                 \x20         test | perft | view"
+                 commands:\n\
+                 \x20  selfplay | arena [--players N --games G --seed S --sims K --depth-cap D --time-ms MS --random-maps]\n\
+                 \x20  head-to-head [--games G --sims K --depth D --seed S --time-ms MS --max-depth D --max-children K --scale X --shallow-depth N --opponent negamax|random]\n\
+                 \x20  eval-maps [--maps M --games G --players N --seed S --sims K --stage STAGE --gate-margin X --min-games N --budgets a,b,c --time-ms MS --include-default --out FILE]\n\
+                 \x20  search-maps [--iters N --players N --seed S --top N --show --out FILE]\n\
+                 \x20  maps\n\
+                 \x20  play [--players N --seat S --sims K --seed S --net PATH --alpha A --priors k=v,...]\n\
+                 \x20  gen [--games G --sims K --depth D --alpha A --pool LIST --out FILE]\n\
+                 \x20  nnladder [--games G --net PATH --net-b PATH --seats SPEC]\n\
+                 \x20  nnbench [--net PATH --sims K --depth D --trace]\n\
+                 \x20  lbr-move (JSON request on stdin) | lbr-serve [--host H --port P --sims K --alpha A --net PATH]\n\
+                 \x20  inspect FILE | why FILE [--sims K --alpha A --parallel N]\n\
+                 \x20  tune | diag | eval-fit | seat-bias | arena4\n\
+                 \x20  test | perft | view FILE | view_custom"
             );
             std::process::exit(2);
         }
@@ -221,6 +220,7 @@ fn fresh_seed() -> u64 {
         ^ (std::process::id() as u64).rotate_left(32)
 }
 
+#[cfg(feature = "game")]
 fn arg_u64_opt(args: &[String], key: &str) -> Option<u64> {
     args.iter()
         .position(|a| a == key)
@@ -261,6 +261,7 @@ fn arg_f32(args: &[String], key: &str, default: f32) -> f32 {
 }
 
 /// Parse `--priors k1=v1,k2=v2,...`. None when the flag is absent.
+#[cfg(feature = "game")]
 fn arg_priors(args: &[String], key: &str) -> Result<Option<eval::PriorWeights>, String> {
     match args.iter().position(|a| a == key) {
         None => Ok(None),
@@ -302,7 +303,7 @@ fn cmd_selfplay(args: &[String]) {
             }
         }
     } else if random_maps {
-        maps::generate_maps(1, players, seed)
+        maps::generate_maps(1, seed)
             .into_iter()
             .next()
             .unwrap_or_else(maps::MapSpec::default_map)
@@ -364,10 +365,9 @@ fn cmd_head_to_head(args: &[String]) {
     let max_depth = arg_u64(args, "--max-depth", 6) as u32;
     let max_children = arg_u64(args, "--max-children", 100) as usize;
     let which = arg_str(args, "--opponent", "negamax");
-    let opp_engine = arg_str(args, "--opponent", "negamax") == "engine";
     let opponent = if which == "random" {
         arena::Opponent::Random
-    } else if opp_engine {
+    } else if which == "engine" {
         arena::Opponent::Engine {
             depth,
             time_ms: arg_u64(args, "--opp-time-ms", 0),
@@ -723,7 +723,8 @@ fn cmd_lbr_serve(args: &[String]) {
     lbr::serve(&host, port, sims, alpha, net);
 }
 
-fn load_net_or_die(path: &str) -> Option<az::SharedNet> {    if path.is_empty() {
+fn load_net_or_die(path: &str) -> Option<az::SharedNet> {
+    if path.is_empty() {
         return None;
     }
     match az::load_net(path) {
@@ -849,9 +850,6 @@ fn cmd_gen(args: &[String]) {
     );
 }
 
-/// `nnladder` — 4p strength ladder over network and heuristic agents.
-///
-/// This is the only measurement that decides whether training helped. Every
 /// Parse `--seats` into agents. One shared grammar for `nnladder` and
 /// `eval-maps`:
 ///
@@ -958,6 +956,9 @@ fn parse_seat_agents(
         .collect()
 }
 
+/// `nnladder` — 4p strength ladder over network and heuristic agents.
+///
+/// This is the only measurement that decides whether training helped. Every
 /// other signal (loss curves, self-play scores) is invariant under a change
 /// that made the agent worse.
 fn cmd_nnladder(args: &[String]) {
@@ -1172,12 +1173,7 @@ fn cmd_search_maps(args: &[String]) {
     );
     let t = std::time::Instant::now();
     let elites = mapsearch::search(iterations, players, seed);
-    println!(
-        "{} elites in {} behaviour cells ({:.1}s)",
-        elites.len(),
-        elites.len(),
-        t.elapsed().as_secs_f64()
-    );
+    println!("{} elites ({:.1}s)", elites.len(), t.elapsed().as_secs_f64());
     for e in elites.iter().take(top) {
         println!("  {}", mapsearch::describe(e));
     }
@@ -1223,7 +1219,8 @@ fn print_map(spec: &maps::MapSpec) {
     }
 }
 
-fn load_maps(path: &str) -> Vec<maps::MapSpec> {    let Ok(text) = std::fs::read_to_string(path) else {
+fn load_maps(path: &str) -> Vec<maps::MapSpec> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         eprintln!("cannot read maps file {path}");
         return Vec::new();
     };
@@ -1325,7 +1322,7 @@ fn cmd_eval_maps(args: &[String]) {
         .count();
 
     let mut specs = if maps_file.is_empty() {
-        maps::generate_maps(maps_count, players, seed)
+        maps::generate_maps(maps_count, seed)
     } else {
         load_maps(&maps_file)
     };
@@ -1340,7 +1337,7 @@ fn cmd_eval_maps(args: &[String]) {
         specs.insert(0, maps::lopsided_map(seed));
         specs.insert(
             0,
-            maps::generate_maps(1, players, seed ^ 0x5EED)
+            maps::generate_maps(1, seed ^ 0x5EED)
                 .into_iter()
                 .next()
                 .unwrap_or_else(maps::MapSpec::default_map),
@@ -1373,7 +1370,6 @@ fn cmd_eval_maps(args: &[String]) {
     let cfg = arena::EvalConfig {
         num_players: players,
         games,
-        seed,
         game_seed,
         max_moves,
         agents,

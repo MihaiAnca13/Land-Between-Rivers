@@ -86,25 +86,6 @@ impl Default for PuctConfig {
     }
 }
 
-impl PuctConfig {
-    pub fn with_sims(mut self, sims: u32) -> Self {
-        self.sims = sims;
-        self
-    }
-    pub fn with_depth_cap(mut self, cap: u32) -> Self {
-        self.depth_cap = cap;
-        self
-    }
-    pub fn with_regret_lambda(mut self, lambda: f32) -> Self {
-        self.regret_lambda = lambda;
-        self
-    }
-    pub fn with_time_ms(mut self, ms: u64) -> Self {
-        self.max_time_ms = Some(ms);
-        self
-    }
-}
-
 /// Per-move search report (PRD A17/A27).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SearchReport {
@@ -185,11 +166,7 @@ impl Puct {
     pub fn new(config: PuctConfig, seed: u64) -> Self {
         let mut evaluator = DomainEvaluator::new();
         evaluator.weights.scale = config.value_scale.max(1.0);
-        // Without this the tuner's weights are silently dropped and every
-        // candidate scores identically to the incumbent.
-        if config.leaf_weights.is_some() {
-            evaluator.leaf_weights = config.leaf_weights;
-        }
+        evaluator.leaf_weights = config.leaf_weights;
         Puct {
             config,
             evaluator,
@@ -198,15 +175,6 @@ impl Puct {
             seed,
             history: Vec::new(),
         }
-    }
-
-    pub fn with_evaluator(mut self, evaluator: DomainEvaluator) -> Self {
-        self.evaluator = evaluator;
-        self
-    }
-
-    pub fn config(&self) -> PuctConfig {
-        self.config
     }
 
     /// Absolute ply ceiling while a turn is still in progress (A1). Normal play
@@ -458,7 +426,7 @@ impl Puct {
 
         let depth = arena[node_idx].depth;
 
-        let mut value = if arena[node_idx].terminal {
+        let value = if arena[node_idx].terminal {
             if arena[node_idx].value == [0.5; 4] {
                 let v = DomainEvaluator::terminal_vector(&arena[node_idx].state);
                 arena[node_idx].value = v;
@@ -477,9 +445,6 @@ impl Puct {
             arena[node_idx].value = v;
             v
         };
-        if arena[node_idx].repetition {
-            value = [0.0; 4];
-        }
 
         if !arena[node_idx].expanded && !arena[node_idx].repetition {
             self.expand(arena, node_idx);

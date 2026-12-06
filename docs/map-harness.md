@@ -85,11 +85,12 @@ the engine, not the map.
 computed from the spec alone — no games. Publications: one map per behaviour cell,
 ranked. Feed the elites to `eval-maps` for the expensive part.
 
-Locked generator rules: mirror symmetry about the vertical axis, 8–12 temples at
-minimum Manhattan distance 4, every land component contains a temple, at least
-`4 × players` opening leader slots, every temple has ≥ 2 free neighbours, one
-**connected** river (forks allowed, degree ≤ 3, ≤ 2 joints) with exactly one
-2×2 pond inline in the course.
+Locked generator rules: width 13–16 and height 8–11, no mirroring (seat balance
+is checked by quadrant spread instead), 6–14 temples at minimum Manhattan
+distance 4, every usable land component contains a temple, at least
+`4 × players` opening leader slots, every temple has ≥ 2 free neighbours, 1–3
+rivers that enter and leave the board, and exactly one 2×2 pond inline in the
+course.
 
 ## Reproduce
 

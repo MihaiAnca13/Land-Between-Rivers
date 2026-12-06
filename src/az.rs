@@ -50,18 +50,6 @@ pub struct AzConfig {
     pub sims: u32,
     /// PUCT exploration constant.
     pub c_puct: f32,
-    /// Second-order term; keeps exploring moves the priors rank low. The search
-    /// is a sampler of a several-hundred-way move set, and a single `c_puct * P`
-    /// term spends its budget on the top few.
-    ///
-    /// The scale matters more than it looks. This term is `cb * sqrt(P) * N/(n+1)`,
-    /// and `N` is the *cumulative* visit count — which, because the tree is reused
-    /// between plies, is already in the hundreds when the search starts. At the
-    /// old default of 25 000 the first term below was arithmetic dust: every
-    /// unvisited child outscored every visited one, so the search went
-    /// breadth-first and spent ~48 node expansions per simulation instead of ~1.
-    /// 242 µs/sim, versus 50 µs for the old PUCT on a shallower tree.
-    pub c_puct_base: f32,
     /// Keep at most this many children per node, chosen by blended prior, with
     /// the best move of every action kind force-included so leaders, treasures,
     /// catastrophes and monument decisions are never crowded out by tile drops.
@@ -124,7 +112,6 @@ impl Default for AzConfig {
         AzConfig {
             sims: 400,
             c_puct: 1.5,
-            c_puct_base: 0.0,
             max_children: 48,
             alpha_policy: 0.0,
             alpha_value: 0.0,
@@ -601,7 +588,6 @@ impl AzAgent {
         let mut best = 0usize;
         let mut best_score = f32::NEG_INFINITY;
         let c = self.cfg.c_puct;
-        let cb = self.cfg.c_puct_base;
         for i in 0..node.actions.len() {
             let n = node.n[i] as f32;
             let q = if node.n[i] > 0 {
@@ -610,8 +596,7 @@ impl AzAgent {
                 node.leaf_value.map(|v| v[node.actor]).unwrap_or(0.5)
             };
             let p = node.prior[i];
-            let pb = node.prior[i].sqrt();
-            let score = q + c * p * total.sqrt() / (1.0 + n) + cb * pb * total / (n + 1.0);
+            let score = q + c * p * total.sqrt() / (1.0 + n);
             if score > best_score {
                 best_score = score;
                 best = i;
@@ -640,7 +625,7 @@ impl AzAgent {
             // not a position the game ever rests in, and evaluating one gives the
             // search a cheaper-looking leaf to aim at. `same_player_continues` is
             // the same predicate the legacy searches use.
-            if arena[idx].depth >= self.horizon()
+            if arena[idx].depth >= self.cfg.max_depth
                 && !turn_continues(&arena[idx].state)
             {
                 break self.evaluate(arena, idx);
@@ -691,7 +676,7 @@ impl AzAgent {
                     idx = ci;
                     continue;
                 }
-                if depth >= self.horizon() && !turn_continues(&arena[ci].state) {
+                if depth >= self.cfg.max_depth && !turn_continues(&arena[ci].state) {
                     arena[ci].terminal = true;
                     let v = self.evaluate(arena, ci);
                     break v;
@@ -721,12 +706,6 @@ impl AzAgent {
         let v = self.leaf_value(&arena[idx].state);
         arena[idx].leaf_value = Some(v);
         v
-    }
-
-    /// Absolute ply ceiling while a turn is still in progress. Only a guard
-    /// against a pathological never-ending turn; `max_depth` is the horizon.
-    fn horizon(&self) -> u32 {
-        self.cfg.max_depth
     }
 
     fn backup(&mut self, arena: &mut [AzNode], path: &[(usize, usize)], value: [f32; 4]) {
@@ -810,7 +789,8 @@ impl AzAgent {
     /// `sims / parallel` simulations independently; their root-level visit
     /// counts and value totals are folded into the main arena at the end so the
     /// retained subtree is consistent with the aggregated search.
-    /// Run the search. With `determinizations > 1`, `sims` is split across
+    ///
+    /// With `determinizations > 1`, `sims` is split across
     /// independent hidden-hand redeals and the move is chosen by the mean Q of
     /// each root action across those deals (see [`combine_deals`]). A retained
     /// tree is not reused across deals: each deal is a different state.
@@ -1112,14 +1092,8 @@ impl AzAgent {
         })
     }
 
-    /// Per-seat value of the position as last evaluated at a search root.
-    pub fn identity_of(&self, state: &TnEGame) -> u64 {
-        state.identity_hash()
-    }
-
     fn sample_dirichlet(&mut self, n: usize) {
-        // Gamma(alpha) via the sum of `k = ceil(alpha)` exponentials, which is
-        // exact for integer alpha and a good approximation just above it. Then
+        // Gamma(alpha) via the sum of `k = floor(alpha) + 2` exponentials, then
         // centre, clip and renormalise. Drawing one gamma per category is the
         // textbook formulation and it showed up in the profile next to the
         // network itself, so it is worth doing cheaply.

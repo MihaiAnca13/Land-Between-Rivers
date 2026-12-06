@@ -95,8 +95,7 @@ for ((k = ITER0; k < ITER0 + ITERS; k++)); do
   fi
 
   # lambda only bites once the search is network-backed; see the header.
-  if [ -z "$NET" ]; then L=$LAM; else L=$LAM; fi
-  if [ "$alpha" = "0" ] || [ -z "$NET" ]; then L=1.0; fi
+  if [ "$alpha" = "0" ] || [ -z "$NET" ]; then L=1.0; else L=$LAM; fi
 
   POOL=$(pool_spec)
   echo "=== iter $k  alpha=$alpha lambda=$L games=$GAMES pool=[$POOL] ==="

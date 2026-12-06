@@ -12,10 +12,6 @@ impl HistoryBuffer {
         Self { history: vec![TnEGame::new()] }
     }
 
-    pub fn empty() -> Self {
-        Self { history: vec![] }
-    }
-
     pub fn push(&mut self, game: TnEGame) {
         self.history.push(game);
     }
@@ -34,6 +30,7 @@ impl HistoryBuffer {
         Ok(())
     }
 
+    #[cfg(feature = "game")]
     pub fn load(path: &str) -> Result<Self, std::io::Error> {
         let file = std::fs::File::open(path)?;
         let reader = std::io::BufReader::new(file);
@@ -72,6 +69,7 @@ pub struct GameDump {
 }
 
 impl GameDump {
+    #[cfg(feature = "game")]
     pub fn save(&self, path: &str) -> Result<(), std::io::Error> {
         let file = std::fs::File::create(path)?;
         let mut writer = std::io::BufWriter::new(file);

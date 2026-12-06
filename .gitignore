@@ -4,8 +4,15 @@ assets/*.kra~
 assets/*.png~
 .env
 perf.data*
+flamegraph.svg
 flamegraph_after.svg
 flamegraph_*.svg
+
+# Generated reports, renders and debug dumps.
+out.json
+out/
+after_10_moves.png
+dump.json
 
 # Neural-agent artefacts. A single self-play run is ~1 GB of replay and the
 # checkpoints are hundreds of kB; neither belongs in the repo. Regenerate with

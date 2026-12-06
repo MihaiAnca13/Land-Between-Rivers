@@ -76,8 +76,6 @@ pub struct MoveHistory<const N: usize> {
 }
 
 impl<const N: usize> MoveHistory<N> {
-    pub const N: usize = N;
-
     pub fn new() -> Self {
         Self {
             last_placed_tiles: vec![None; N],
@@ -550,7 +548,6 @@ impl TnEGame {
     /// stream). Both are 64-bit, so neither is collision-free — but a search
     /// that reuses a node keyed on identity cannot tolerate a collision in the
     /// fields it omits, so the tree-reuse path gets its own complete hash.
-    /// Verified against a full structural comparison in `identity_matches`.
     pub fn identity_hash(&self) -> u64 {
         let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut mix = |v: u64| {
@@ -2230,25 +2227,6 @@ impl Tiles {
         Some(tiles)
     }
 
-    fn is_empty(&self) -> bool {
-        self.red == 0 && self.black == 0 && self.green == 0 && self.blue == 0
-    }
-
-    pub fn count(&self, tile_type: TileType) -> u8 {
-        match tile_type {
-            TileType::Red => self.red,
-            TileType::Black => self.black,
-            TileType::Green => self.green,
-            TileType::Blue => self.blue,
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Movement {
-    Place(Pos),
-    Withdraw(Pos),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2517,28 +2495,14 @@ impl PlayerState {
         self.score_black + self.score_red + self.score_green + self.score_blue
     }
 
-    pub fn get_eval(&self, state: &TnEGame) -> i16 {
+    pub fn get_eval(&self, state: &TnEGame, player: Player) -> i16 {
         // Single source of truth: the formula lives in `eval::tuned_value` with
         // its coefficients extracted, so the tuner can fit them instead of
         // editing numbers buried in here.
-        let seat = self.seat_of(state);
-        crate::eval::tuned_value(state, seat, &crate::eval::LeafWeights::default()).round() as i16
+        crate::eval::tuned_value(state, player, &crate::eval::LeafWeights::default()).round() as i16
     }
 
-    /// Which seat this `PlayerState` belongs to. Derived by identity, since a
-    /// game holds exactly one `PlayerState` per seat.
-    fn seat_of(&self, state: &TnEGame) -> Player {
-        (0..state.num_players as usize)
-            .map(|i| Player::from_index(i))
-            .find(|p| {
-                std::ptr::eq(
-                    state.players.get(*p) as *const _,
-                    self as *const PlayerState,
-                )
-            })
-            .unwrap_or(Player::None)
-    }
-
+    #[cfg(feature = "game")]
     pub(crate) fn hand_to_vec(&self) -> Vec<TileType> {
         let mut ret = Vec::new();
         for _ in 0..self.hand_black {
@@ -3638,7 +3602,6 @@ pub enum Error {
     NoCatastrophes,
     CannotPlaceOverLeader,
     CannotPlaceTileOverTile,
-    InvalidTileType,
     MustPlaceBlueOnRiver,
     CannotPlaceNonBlueOnRiver,
     CannotJoinThreeKingdoms,
@@ -3647,7 +3610,6 @@ pub enum Error {
     CannotPlaceLeaderOnCatastrophe,
     CannotPlaceLeaderJoiningTwoKingdoms,
     CannotMoveOtherLeader,
-    InConflict,
     AlreadySentSupport,
     InvalidAction(GameState, Action),
     NoTreasure,
@@ -3655,7 +3617,6 @@ pub enum Error {
     MustTakeBorderTreasureFirst,
     GameOver,
     CannotPlaceOverTreasure,
-    LeaderAlreadyPlaced,
     MonumentNot2x2,
     CannotPlaceCatastropheOnMonument,
     CannotPlaceLeaderOnMonument,
@@ -6155,7 +6116,6 @@ mod multiplayer_tests {
 
 #[cfg(test)]
 mod identity_hash_tests {
-    use super::*;
     use crate::maps::MapSpec;
 
     /// The tree-reuse path keys on this hash, so a collision between two

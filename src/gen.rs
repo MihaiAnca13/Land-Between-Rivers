@@ -102,26 +102,6 @@ pub struct GenConfig {
     pub map: MapSpec,
 }
 
-impl Default for GenConfig {
-    fn default() -> Self {
-        GenConfig {
-            games: 100,
-            players: 4,
-            az: AzConfig::default(),
-            seed: 1,
-            explore_plies: 24,
-            max_moves: 900,
-            learner: AgentSpec::heur(),
-            opponents: vec![AgentSpec::heur()],
-            learner_seats: 2,
-            record_stride: 1,
-            full_search_prob: 0.25,
-            fast_sims: 50,
-            map: MapSpec::default_map(),
-        }
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 pub struct GenStats {
     pub records: u64,
@@ -367,7 +347,6 @@ pub fn generate(
                             wtr.write(r).expect("replay write");
                         }
                         local.games += 1;
-                        local.records += recs.len() as u64;
                         local.moves += plies as f64;
                         local.search_value += sv;
                         local.swaps += swaps;
@@ -419,10 +398,17 @@ fn merge_shards(shards: &[String], out_path: &str) -> std::io::Result<String> {
     let mut w = std::fs::File::create(&tmp)?;
     let mut header_written = false;
     for s in shards {
-        let Ok(data) = std::fs::read(s) else { continue };
-        let Some(nl) = data.iter().position(|b| *b == b'\n').map(|p| p + 1) else {
-            continue;
-        };
+        let data = std::fs::read(s)?;
+        let nl = data
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|p| p + 1)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("shard {s} has no replay header"),
+                )
+            })?;
         if !header_written {
             w.write_all(&data[..nl])?;
             header_written = true;

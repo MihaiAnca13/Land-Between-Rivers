@@ -657,7 +657,7 @@ mod tests {
         let temples = [10usize, 17, 31, 37, 77, 105, 113, 142, 150, 170];
         let mut tiles = vec![0u8; CELLS];
         let mut treasures = vec![false; CELLS];
-        let mut leaders = vec![Value::Null; CELLS];
+        let leaders = vec![Value::Null; CELLS];
         for temple in temples {
             tiles[temple] = 1;
             treasures[temple] = true;

@@ -3,20 +3,16 @@
 //! PLAN Phase X2. Supersedes PRD 004 §2 where they differ.
 //!
 //! Design decisions (locked 2026-11):
-//! - variable size: width ∈ {14,16} (even, so a 2×2 pond can be symmetric),
-//!   height ∈ [8,11] (bitboard stride stays 16);
-//! - maps are mirror-symmetric about the vertical axis: rivers are generated
-//!   in the left half and mirrored, temples are placed as mirrored pairs. This
-//!   makes "which side is richer" unrepresentable, so self-play is measuring
-//!   gameplay rather than terrain luck;
-//! - rivers are thin waterways (max degree 3, at most 2 joints), not lakes,
-//!   plus exactly one 2×2 water square carved into the course;
-//! - starting temples: 8–12 (target 10), minimum Manhattan distance 4,
-//!   and every land component must contain a temple;
+//! - variable size: width 13–16, height 8–11 (bitboard stride stays 16);
+//! - no mirroring. Seat balance is checked afterwards: no quadrant may be
+//!   temple-rich, and every usable land component needs a temple;
+//! - rivers are thin waterways, not lakes, plus exactly one 2×2 water square
+//!   carved into the course;
+//! - starting temples: 6–14 (target 10), minimum Manhattan distance 4;
 //! - `opening_leader_slots ≥ 4·num_players`, every temple has ≥ 2 free
 //!   neighbouring land cells.
 //!
-//! The generated sequence depends only on `seed`, never on the player count.
+//! The generated sequence depends only on `seed`.
 
 use crate::game::RIVER as DEFAULT_RIVER;
 use crate::game::{Bitboard, Board, Player, Pos, Rng, TnEGame, H, W};
@@ -147,14 +143,12 @@ impl MapSpec {
         }
 
         let blocks = water_blocks(&self.river, w, h);
-        let mut degree_counts = [0u8; 5];
         let mut joints = 0u8;
         for p in self.river.iter() {
             let d = neighbours(p, w, h)
                 .iter()
                 .filter(|n| self.river.get(**n))
                 .count() as u8;
-            degree_counts[d.min(4) as usize] += 1;
             if d >= 3 {
                 joints += 1;
             }
@@ -244,7 +238,6 @@ impl MapSpec {
             river_min_component,
             river_min_edge_touches,
             river_inland_dead_ends,
-            river_degree_max: (0..4).rev().find(|d| degree_counts[*d] > 0).unwrap_or(0) as u8,
             river_joints: joints,
             pond_count: blocks.len() as u8,
             land_components: land_components.len() as u8,
@@ -291,9 +284,6 @@ impl MapSpec {
         // Ponds are widenings of a river, never on their own.
         if g.pond_count == 0 || g.pond_count > MAX_PONDS {
             return Err(format!("{} ponds, want 1..={}", g.pond_count, MAX_PONDS));
-        }
-        if g.river_degree_max > 4 {
-            return Err(format!("river degree {} > 4", g.river_degree_max));
         }
         // Every river must enter and leave the board: a component that starts
         // and stops in open land is not a river.
@@ -432,7 +422,6 @@ pub struct MapGeometry {
     pub river_min_component: u8,
     pub river_min_edge_touches: u8,
     pub river_inland_dead_ends: u8,
-    pub river_degree_max: u8,
     pub river_joints: u8,
     pub pond_count: u8,
     pub land_components: u8,
@@ -599,11 +588,10 @@ fn spread(counts: &[u32; 4]) -> f64 {
 
 /// Generate `count` playable candidate maps (E4–E6).
 ///
-/// The candidate stream depends only on `seed`; `num_players` is accepted for
-/// call-site compatibility and used only to report why a map was rejected.
-/// All generated maps satisfy the strictest (4-player) slot requirement, so the
-/// same seed yields the same maps at every player count.
-pub fn generate_maps(count: usize, num_players: u8, seed: u64) -> Vec<MapSpec> {
+/// The candidate stream depends only on `seed`. All generated maps satisfy the
+/// strictest (4-player) slot requirement, so the same seed yields the same maps
+/// at every player count.
+pub fn generate_maps(count: usize, seed: u64) -> Vec<MapSpec> {
     let mut rng = Rng::new(seed);
     let mut out = Vec::with_capacity(count);
     let mut attempts = 0usize;
@@ -611,7 +599,7 @@ pub fn generate_maps(count: usize, num_players: u8, seed: u64) -> Vec<MapSpec> {
     while out.len() < count && attempts < limit {
         attempts += 1;
         let spec = generate_one(&mut rng, attempts);
-        if spec.is_playable(num_players.max(4)).is_ok() {
+        if spec.is_playable(4).is_ok() {
             out.push(spec);
         }
     }
@@ -715,49 +703,6 @@ fn edge_walk(
     path
 }
 
-/// A self-avoiding 4-connected walk. Staying on unvisited cells keeps the
-/// river thin; momentum keeps it looking like a watercourse rather than a
-/// random blob.
-fn self_avoiding_walk(
-    rng: &mut Rng,
-    w: u8,
-    h: u8,
-    start: Pos,
-    len: usize,
-    taken: &Bitboard,
-) -> Vec<Pos> {
-    let mut path = vec![start];
-    let mut visited = Bitboard::new();
-    visited.set(start);
-    let mut dir: Option<(i8, i8)> = None;
-
-    while path.len() < len {
-        let cur = *path.last().unwrap();
-        let mut opts: Vec<Pos> = neighbours(cur, w, h)
-            .into_iter()
-            .filter(|p| !taken.get(*p) && !visited.get(*p))
-            .collect();
-        if opts.is_empty() {
-            break;
-        }
-        let straight = dir.and_then(|d| {
-            opts.iter()
-                .find(|p| {
-                    p.x as i8 - cur.x as i8 == d.0 && p.y as i8 - cur.y as i8 == d.1
-                })
-                .copied()
-        });
-        let pick = match straight {
-            Some(p) if rng.below(100) < 65 => p,
-            _ => opts.swap_remove(rng.below(opts.len() as u64) as usize),
-        };
-        dir = Some((pick.x as i8 - cur.x as i8, pick.y as i8 - cur.y as i8));
-        visited.set(pick);
-        path.push(pick);
-    }
-    path
-}
-
 /// Generate a river system:
 ///
 /// - 1..=3 separate watercourses (so two rivers in separate corners happen);
@@ -812,7 +757,7 @@ fn generate_river(rng: &mut Rng, w: u8, h: u8) -> Bitboard {
     // blocks while keeping every river connected and above the minimum size.
     thin_ponds(rng, &mut river, w, h);
     prune_inland_dead_ends(&mut river, w, h);
-    // Guarantee the water monument: 1..=2 ponds, carved at a bend.
+    // Guarantee the water monument: one pond, carved at a bend.
     ensure_ponds(rng, &mut river, w, h);
     river
 }
@@ -972,7 +917,7 @@ fn prune_inland_dead_ends(river: &mut Bitboard, w: u8, h: u8) {
     }
 }
 
-/// Turn a 3-of-4 corner into a pond, 1..=2 times. A pond is therefore always
+/// Turn a 3-of-4 corner into a pond. A pond is therefore always
 /// attached to a river by construction.
 fn ensure_ponds(rng: &mut Rng, river: &mut Bitboard, w: u8, h: u8) {
     let want = MAX_PONDS as usize;
@@ -1050,7 +995,7 @@ fn generate_temples(rng: &mut Rng, river: &Bitboard, w: u8, h: u8) -> Bitboard {
 /// only difference from the symmetric controls is temple placement.
 pub fn lopsided_map(seed: u64) -> MapSpec {
     let mut rng = Rng::new(seed);
-    let mut spec = generate_maps(1, 4, seed)
+    let mut spec = generate_maps(1, seed)
         .into_iter()
         .next()
         .unwrap_or_else(MapSpec::default_map);
@@ -1115,27 +1060,3 @@ fn default_temples() -> Bitboard {
     }
     temples
 }
-
-/// Rotate the starting player / seat assignment for a game (used by the
-/// self-play harness, E8). Returns the agent index that should sit in each
-/// seat for game `g`.
-pub fn seat_rotation(agent: usize, seat: usize, num_agents: usize, g: usize) -> usize {
-    (agent + seat + g) % num_agents.max(1)
-}
-
-/// Convert a seat to a player.
-pub fn seat_player(seat: usize) -> Player {
-    Player::from_index(seat)
-}
-
-impl Bitboard {
-    /// Remove all bits present in `other` from `self`.
-    pub fn reset_overlap(&mut self, other: &Bitboard) {
-        *self &= !*other;
-    }
-}
-
-
-
-
-

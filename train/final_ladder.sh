@@ -6,10 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NET=${1:-runs/best.bin}
-GAMES=${3:-200}
-SIMS=${4:-400}
-ALPHA=${5:-1.0}
-DEPTH=${6:-8}
+GAMES=${2:-200}
+SIMS=${3:-400}
+ALPHA=${4:-1.0}
+DEPTH=${5:-8}
 BIN=target/release/tigris-and-euphrates
 
 cargo build --release

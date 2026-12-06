@@ -404,8 +404,6 @@ impl Textures {
                 },
             );
             return;
-        } else if game.board.get_monument(pos) {
-            None
         } else if game.board.get_catastrophe(pos) {
             Some(self.catastrophe)
         } else if game.board.get_treasure(pos) {
@@ -612,7 +610,7 @@ impl GameUIState {
             .await
             .unwrap()
             .get_texture_data();
-        let mut map = board_texture(
+        let map = board_texture(
             &map_base,
             &game.board.river,
             game.board.width,
@@ -632,7 +630,7 @@ impl GameUIState {
 
     /// Repaint the board background for another layout.
     fn set_board(&mut self, river: &Bitboard, width: u8, height: u8) {
-        let mut map = board_texture(&self.map_base, river, width, height);
+        let map = board_texture(&self.map_base, river, width, height);
         map.set_filter(FilterMode::Nearest);
         self.map = map;
     }
@@ -2253,18 +2251,6 @@ pub fn history_viewer(games: Vec<TnEGame>) {
     );
 }
 
-pub fn play(game: TnEGame) {
-    play_with_options(
-        game,
-        false,
-        Player::Player1,
-        default_cfg(800, 0.0),
-        None,
-        0,
-        String::new(),
-    )
-}
-
 pub fn play_self_play(game: TnEGame) {
     play_with_options(
         game,
@@ -2282,12 +2268,8 @@ pub fn play_self_play(game: TnEGame) {
 /// No exploration noise and no move sampling: this is a game, not a training
 /// run, and the agent should play its best move every time.
 ///
-/// `alpha` is the blend onto the network. **0 is the shipped default because it
-/// is the strongest agent measured so far** — the current checkpoint is trained
-/// on 4 000 self-play games and its value estimates are worse than the
-/// hand-written evaluator's, so mixing it in costs strength. See
-/// `docs/neural-agent.md` for the numbers and for what to change once more
-/// self-play data exists.
+/// `alpha` is the blend onto the network; `main` defaults it to 0.7 when a
+/// checkpoint is present.
 pub fn default_cfg(sims: u32, alpha: f32) -> AzConfig {
     AzConfig {
         sims,

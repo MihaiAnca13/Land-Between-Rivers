@@ -11,14 +11,12 @@
 //! two rivers in separate corners, and a confluence are different cells.
 
 use crate::game::{Bitboard, Pos, Rng};
-use crate::maps::{
-    MapSpec, MAX_TEMPLES, MIN_TEMPLE_SPACING, MIN_TEMPLES, MIN_WIDTH,
-};
+use crate::maps::{MapSpec, MAX_TEMPLES, MIN_TEMPLE_SPACING, MIN_TEMPLES};
 use crate::pos;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Cell index in the behaviour grid.
+/// Behaviour coordinates for a map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Behaviour {
     pub temples: u8,
@@ -309,7 +307,7 @@ pub fn search(iterations: usize, num_players: u8, seed: u64) -> Vec<Elite> {
     let mut rng = Rng::new(seed);
     let mut elites: BTreeMap<Behaviour, Elite> = BTreeMap::new();
 
-    for spec in crate::maps::generate_maps(128, num_players, seed) {
+    for spec in crate::maps::generate_maps(128, seed) {
         if spec.is_playable(num_players).is_err() {
             continue;
         }
@@ -420,9 +418,4 @@ pub fn describe(e: &Elite) -> String {
         g.pond_count,
         g.temple_quadrant_spread,
     )
-}
-
-/// Smallest supported width, re-exported for callers sizing the grid.
-pub fn min_width() -> u8 {
-    MIN_WIDTH
 }

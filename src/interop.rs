@@ -2,7 +2,7 @@ use numpy::ndarray::{Array3, Array1};
 use numpy::{IntoPyArray, PyArray3, PyArray1};
 use pyo3::types::PyTuple;
 use pyo3::{pymodule, types::PyModule, PyResult, Python};
-use crate::game::{TnEGame, Action, Pos, W, H, Movement, Leader, TileType, Player, Monument, RIVER, Bitboard, MonumentType, GameState};
+use crate::game::{TnEGame, Action, Pos, W, H, Leader, TileType, Player, Monument, RIVER, Bitboard, MonumentType, GameState};
 use crate::pos;
 
 use pyo3::prelude::*;

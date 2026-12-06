@@ -29,8 +29,6 @@ were never on offer.
 import argparse
 import glob
 import os
-import struct
-import sys
 import time
 
 import numpy as np
@@ -109,8 +107,13 @@ def load_replay(paths):
                     f"trainer expects {(NFEAT, NACT, POLICY_OUT, TRUNK)} / {REC_FLOATS}"
                 )
             data = np.fromfile(fh, dtype="<f4")
+        if data.size % REC_FLOATS:
+            raise SystemExit(
+                f"{path}: {data.size} floats is not a whole number of "
+                f"{REC_FLOATS}-float records; the replay is truncated"
+            )
         n = data.size // REC_FLOATS
-        data = data[: n * REC_FLOATS].reshape(n, REC_FLOATS)
+        data = data.reshape(n, REC_FLOATS)
         feats.append(data[:, :NFEAT])
         slots.append(data[:, O_SLOT:O_POLICY].reshape(n, NACT, 4).astype(np.int64))
         pol.append(data[:, O_POLICY:O_VALUE])

@@ -65,12 +65,8 @@ $PY train/train.py \
 # that made the agent worse.
 echo
 echo "=== ladder: new candidate vs previous checkpoint ==="
-SEATS="az:400:$(python3 -c "print($ALPHA)"):$DEPTH:100,az:400:$(python3 -c "print($ALPHA)"):$DEPTH:100,az:400:$(python3 -c "print($ALPHA)"):$DEPTH:100"
-if [ -n "$INIT" ]; then
-  SEATS="heur:400:0:6:100,$SEATS"
-else
-  SEATS="heur:400:0:6:100,$SEATS"
-fi
+SEATS="az:400:$ALPHA:$DEPTH:100,az:400:$ALPHA:$DEPTH:100,az:400:$ALPHA:$DEPTH:100"
+SEATS="heur:400:0:6:100,$SEATS"
 $BIN nnladder --games "${GAMES:-400}" --seed 21 --net "$RUNS/w$ITER.bin" --seats "$SEATS" || true
 
 echo
