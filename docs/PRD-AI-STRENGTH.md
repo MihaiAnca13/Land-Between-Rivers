@@ -51,9 +51,10 @@ existing measurement was 2p.
 > The learned value network is implemented and trained. The 2026-10 historical
 > run produced `runs/w1.bin`; the shipped `runs/best.bin` is a later 243-feature
 > model shared with OnlineBoardGamers, so the old `w1` numbers are not a
-> benchmark of the current weights. The hand-written evaluator remains the
-> fallback when no checkpoint is loaded. `neural-agent.md` has the caveats and
-> the next levers.
+> benchmark of the current weights. Measured 2026-12-06, 600 paired games at
+> 400 sims: **+1.67 mean score edge per seat and 74.0% top finishes** against
+> the hand-written evaluator. The evaluator remains the fallback when no
+> checkpoint is loaded. `neural-agent.md` has the caveats and the next levers.
 
 | agent (4p) | seed 7: score / win% / rank | seed 999: score / win% / rank |
 |---|---|---|

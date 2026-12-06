@@ -12,6 +12,26 @@ shipped `runs/best.bin` is the current 243-feature model shared with
 OnlineBoardGamers. The measurements below come from earlier 193-feature runs and
 are kept as history; they are not a benchmark of the current checkpoint.**
 
+## Current checkpoint (measured 2026-12-06)
+
+The shipped `runs/best.bin` (243 features) against the hand-written evaluator on
+the default map, seed 21, 400 simulations, depth 8, 100 children, α = 0.7. The
+gate plays 300 paired setups in both seat orientations, 600 games total:
+
+| metric | value |
+|---|---:|
+| mean score edge (candidate minus heuristic, per seat) | **+1.667** |
+| 95% CI | **±0.188** |
+| share of top finishes | **74.0%** |
+| games | 600 |
+
+The candidate is better with the confidence interval well clear of zero.
+
+```sh
+cargo run --release -- nnladder --games 300 --seed 21 --net runs/best.bin \
+  --seats "az:400:0.7:8:100,heur:400:0:8:100"
+```
+
 ## What it is
 
 MCTS-maxⁿ guided by a small policy/value network, trained on its own play.
