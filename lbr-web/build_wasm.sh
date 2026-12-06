@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the browser rules engine into the committed static assets.
+# Build the browser engine into the committed static assets.
 set -e
 cd "$(dirname "$0")"
 RUSTFLAGS="-C target-feature=+simd128" wasm-pack build --target web --release --no-opt --no-pack -d out --features wasm

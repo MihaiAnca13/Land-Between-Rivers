@@ -245,6 +245,12 @@ pub struct Kingdom {
 }
 
 impl Kingdom {
+    /// Treasures in this kingdom, for callers that need to offer the green
+    /// trader's "take all but one" choice.
+    pub fn treasures(&self) -> &[Pos] {
+        &self.treasures
+    }
+
     fn has_leader(&self) -> bool {
         self.red_leader.is_some()
             || self.black_leader.is_some()
@@ -1131,7 +1137,6 @@ impl TnEGame {
                         // separate actions, so the treasure rule is owed once
                         // the revolt resolves. `loser_pos` sits in the same
                         // kingdom the leader was dropped into.
-                        self.check_treasure_at(loser_pos, &mut extra_actions);
                     } else {
                         // External conflict.
                         //
@@ -1271,7 +1276,6 @@ impl TnEGame {
                                 .as_ref()
                                 .unwrap()
                                 .unification_tile_type;
-                            self.check_treasure_at(uni_pos, &mut extra_actions);
                             self.check_monument(uni_pos, uni_tile_type, &mut extra_actions);
 
                             self.external_conflict = None;
@@ -1485,7 +1489,6 @@ impl TnEGame {
                             (None, None) => (),
                         }
                     }
-                    self.check_treasure_at(to, &mut extra_actions);
                     self.check_monument(to, tile_type, &mut extra_actions);
                     Some(GameState::Normal)
                 }
@@ -1506,21 +1509,9 @@ impl TnEGame {
 
                 // Rulebook L38-39: "If any kingdom contains more than one
                 // treasure AT THE END OF AN ACTION and has a green trader", its
-                // possessor takes all but one. Moving a leader is an action, so
-                // the rule applies to it.
-                //
-                // Two defects fixed here:
-                //  * The check ran BEFORE `set_leader`, so a green trader just
-                //    dropped onto a kingdom holding two or more treasures was
-                //    invisible to `find_kingdom` and collected nothing.
-                //  * It was gated on `next_state == Normal`, so a leader move
-                //    that triggered a revolt skipped it entirely — the same
-                //    placement without a revolt did offer the grab. When a
-                //    revolt interrupts, the grab is now offered at the end of
-                //    the revolt instead.
-                if next_state == GameState::Normal {
-                    self.check_treasure_at(pos, &mut extra_actions);
-                }
+                // possessor takes all but one. The end-of-action scan in
+                // `process` runs after this placement, or after a revolt
+                // resolves when this move started one.
                 Some(next_state)
             }
             Action::WithdrawLeader(pos) => {
@@ -1723,6 +1714,14 @@ impl TnEGame {
             self.state.push(next_state);
         }
 
+        // Rulebook L38-40: at the end of any action, a kingdom with more than
+        // one treasure and a green trader gives that player all but one. Do
+        // this once per completed action, not per pending war/revolt sub-step.
+        let mut extra_actions = extra_actions;
+        if next_state == Some(GameState::Normal) {
+            self.check_treasure_everywhere(&mut extra_actions);
+        }
+
         for (player, action, state) in extra_actions {
             self.play_action_stack.push((player, action));
             self.state.push(state);
@@ -1736,22 +1735,38 @@ impl TnEGame {
         Ok(self.next())
     }
 
-    fn check_treasure_at(
+    /// Offer the green trader every kingdom that still holds more than one
+    /// treasure. `find_kingdom` marks the whole kingdom visited, so each
+    /// kingdom is considered once.
+    fn check_treasure_everywhere(
         &self,
-        pos: Pos,
         extra_actions: &mut Vec<(Player, PlayerAction, GameState)>,
     ) {
-        // check if treasure is available for taking
-        // Border treasure priority is enforced in validate_action
-        let kingdom = self.board.find_kingdom(pos, &mut Bitboard::new());
-        if kingdom.treasures.len() > 1 && kingdom.green_leader.is_some() {
-            let green_player = kingdom.green_leader.unwrap().0;
-            let treasures = kingdom.treasures.clone();
+        let mut visited = Bitboard::new();
+        let mut queued = [false; 4];
+        for treasure in self.board.treasures.iter() {
+            if visited.get(treasure) {
+                continue;
+            }
+            let kingdom = self.board.find_kingdom(treasure, &mut visited);
+            if kingdom.treasures.len() <= 1 {
+                continue;
+            }
+            let Some((green_player, _)) = kingdom.green_leader else {
+                continue;
+            };
+            let Some(index) = green_player.index() else {
+                continue;
+            };
+            if queued[index] {
+                continue;
+            }
+            queued[index] = true;
             extra_actions.push((
                 green_player,
-                PlayerAction::TakeTreasure(treasures),
+                PlayerAction::TakeTreasure(kingdom.treasures.clone()),
                 GameState::TakeTreasure,
-            ))
+            ));
         }
     }
 
