@@ -6,8 +6,8 @@ pub mod game;
 pub mod gen;
 pub mod history;
 pub mod lbr;
-pub mod mapsearch;
 pub mod maps;
+pub mod mapsearch;
 pub mod nn;
 pub mod puct;
 pub mod replay;
@@ -15,6 +15,3 @@ pub mod solver;
 
 #[cfg(feature = "game")]
 pub mod visualizer;
-
-#[cfg(feature = "python")]
-pub mod interop;

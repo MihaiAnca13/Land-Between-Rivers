@@ -297,7 +297,7 @@ warm-started from the incumbent → measure on a **fixed** ladder (the candidate
 # the pieces on their own
 cargo run --release -- gen --games 3000 --sims 300 --depth 8 \
     --alpha 1.0 --net runs/best.bin --out runs/data.bin
-/tmp/opencode/tnevenv/bin/python train/train.py \
+.venv/bin/python train/train.py \
     --replay runs/data.bin --out runs/w.bin --init runs/best.bin --epochs 12
 
 # strength: candidate in seats 0,2, incumbent in 1,3, same games

@@ -1,4 +1,7 @@
-use crate::{game::{Action, Bitboard, Leader, Player, PlayerAction, TnEGame, TileType, Pos}, pos};
+use crate::{
+    game::{Action, Bitboard, Leader, Player, PlayerAction, Pos, TileType, TnEGame},
+    pos,
+};
 
 pub struct TigrisAndEuphrates;
 
@@ -39,7 +42,9 @@ fn compute_zobrist_hash(state: &TnEGame) -> u64 {
             ps.placed_green_leader,
             ps.placed_black_leader,
         ] {
-            let v = l.map(|p| ((p.x as u64) << 8) | p.y as u64).unwrap_or(u64::MAX);
+            let v = l
+                .map(|p| ((p.x as u64) << 8) | p.y as u64)
+                .unwrap_or(u64::MAX);
             mix_hash(&mut h, v);
         }
         let hand = ps.hand_red as u64
@@ -96,7 +101,7 @@ fn compute_zobrist_hash(state: &TnEGame) -> u64 {
 
 impl minimax::Game for TigrisAndEuphrates {
     type S = TnEGame;
-    type M = Action;  // Action is Copy
+    type M = Action; // Action is Copy
 
     fn generate_moves(state: &Self::S, moves: &mut Vec<Self::M>) {
         let action = state.next_action();
@@ -118,10 +123,10 @@ impl minimax::Game for TigrisAndEuphrates {
             .filter(|a| state.validate_action_with(*a, gs, &kingdom_count).is_ok())
             .map(|a| (score_move(state, &a), a))
             .collect();
-        
+
         // Sort by score descending (highest scored moves first)
         scored_moves.sort_by(|a, b| b.0.cmp(&a.0));
-        
+
         for (_, a) in scored_moves {
             moves.push(a);
         }
@@ -171,7 +176,7 @@ impl minimax::Game for TigrisAndEuphrates {
     fn undo(_state: &mut Self::S, _m: Self::M) {
         // Not used when apply returns Some - the library handles state restoration
     }
-    
+
     fn zobrist_hash(state: &Self::S) -> u64 {
         compute_zobrist_hash(state)
     }
@@ -181,8 +186,7 @@ impl minimax::Game for TigrisAndEuphrates {
         // 1. It's still their turn (2 actions per turn)
         // 2. They have pending conflict resolution
         // We check by comparing last_action_player with the player whose turn it is
-        state.last_action_player == state.next_player() 
-            && state.last_action_player != Player::None
+        state.last_action_player == state.next_player() && state.last_action_player != Player::None
     }
 
     fn table_index(m: Self::M) -> u16 {
@@ -224,7 +228,7 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
         // Wars/conflicts are game-changing - search these first
         Action::WarSelectLeader(_) => 1000,
         Action::AddSupport(n) => 900 + (*n as i16),
-        
+
         // Tile placements - prioritize tiles that will score points
         Action::PlaceTile { pos, tile_type } => {
             let current_player = state.next_player();
@@ -244,10 +248,10 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
                 TileType::Black => Leader::Black,
                 TileType::Empty => return 50,
             };
-            
+
             let connectable = state.board.connectable_bitboard();
             let pos_neighbors = pos.neighbors();
-            
+
             // Check if opponent would score from this tile
             let opponent_scores = if let Some(opp_pos) = opponent_state.get_leader(leader) {
                 let opp_kingdom = state.board.find_kingdom_map_fast(opp_pos, connectable);
@@ -255,15 +259,19 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
             } else {
                 false
             };
-            
+
             // Check if we have a matching leader on the board
             if let Some(leader_pos) = player_state.get_leader(leader) {
                 let leader_kingdom = state.board.find_kingdom_map_fast(leader_pos, connectable);
-                
+
                 // Adjacent to leader's kingdom - this tile will score!
                 if (pos_neighbors & leader_kingdom).count_ones() > 0 {
                     // We score! But penalize if opponent also scores
-                    if opponent_scores { 600 } else { 850 }
+                    if opponent_scores {
+                        600
+                    } else {
+                        850
+                    }
                 } else {
                     // Tile far from our leader - lower priority
                     let dist = pos.manhattan_distance(leader_pos);
@@ -285,15 +293,19 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
         Action::PlaceLeader { pos, leader } => {
             let current_player = state.next_player();
             let player_state = state.players.get(current_player);
-            
+
             // A `PlaceLeader` for a leader already on the board is a *move*
             // (rulebook L45-49). It used to be scored as worthless here, which
             // buried the relocations the generator now produces; score it like
             // a placement so the ordering does not starve them.
-            
+
             // Prioritize placing leaders in colors where we're weak
-            let scores = [player_state.score_red, player_state.score_blue, 
-                          player_state.score_green, player_state.score_black];
+            let scores = [
+                player_state.score_red,
+                player_state.score_blue,
+                player_state.score_green,
+                player_state.score_black,
+            ];
             let min_score = *scores.iter().min().unwrap();
             let our_score = match leader {
                 Leader::Red => player_state.score_red,
@@ -302,25 +314,25 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
                 Leader::Black => player_state.score_black,
                 Leader::None => 0,
             };
-            
+
             // Check revolt defense (nearby red tiles)
             let neighbors = pos.neighbors();
             let nearby_red = (neighbors & state.board.red_tiles).count_ones();
-            
+
             // Check kingdom size - larger kingdoms have more scoring potential
             let connectable = state.board.connectable_bitboard();
             let kingdom = state.board.find_kingdom_map_fast(*pos, connectable);
             let kingdom_size = kingdom.count_ones().min(20) as i16;
-            
+
             // Bonus for weak color leader, good defense, large kingdom
             let weak_color_bonus = if our_score == min_score { 50 } else { 0 };
-            
+
             600 + weak_color_bonus + (nearby_red as i16 * 25) + (kingdom_size * 3)
         }
-        
+
         // Withdrawing leaders is usually bad
         Action::WithdrawLeader(_) => -50,
-        
+
         // Strategic actions
         Action::PlaceCatastrophe(_) => 450,
         Action::TakeTreasure(_) => 850,
@@ -346,33 +358,38 @@ impl PlayerAction {
             PlayerAction::Normal => {
                 // Precompute kingdom count for checking tile placements
                 let kingdom_count = state.board.nearby_kingdom_count();
-                
+
                 // Only consider tile placements adjacent to existing tiles
                 // This dramatically reduces the search space
                 let existing_tiles = state.board.connectable_bitboard();
                 let adjacent_to_tiles = existing_tiles.dilate();
-                
+
                 // find all possible tile placements (pruned to adjacent to existing tiles)
                 for x in 0..state.board.height {
                     for y in 0..state.board.width {
                         let pos = pos!(x, y);
-                        
+
                         // Skip positions not adjacent to any existing tiles
                         // (unless the board is nearly empty)
                         if existing_tiles.count_ones() > 3 && !adjacent_to_tiles.get(pos) {
                             continue;
                         }
-                        
+
                         let river = state.board.river.get(pos);
-                        for tile_type in [TileType::Black, TileType::Red, TileType::Green, TileType::Blue].into_iter() {
+                        for tile_type in [
+                            TileType::Black,
+                            TileType::Red,
+                            TileType::Green,
+                            TileType::Blue,
+                        ]
+                        .into_iter()
+                        {
                             if state.players.get(current_player).get_hand(tile_type) > 0
-                            && state.board.can_place_tile(pos)
-                            && (river == (tile_type == TileType::Blue))
-                            && kingdom_count[x as usize][y as usize] <= 2 {
-                                moves.push(Action::PlaceTile {
-                                    pos,
-                                    tile_type,
-                                });
+                                && state.board.can_place_tile(pos)
+                                && (river == (tile_type == TileType::Blue))
+                                && kingdom_count[x as usize][y as usize] <= 2
+                            {
+                                moves.push(Action::PlaceTile { pos, tile_type });
                             }
                         }
                     }
@@ -386,11 +403,11 @@ impl PlayerAction {
                     (Leader::Green, player_state.score_green),
                     (Leader::Black, player_state.score_black),
                 ];
-                
+
                 // Sort leaders by score (weakest first) for better pruning
                 let mut sorted_leaders: Vec<_> = scores.iter().collect();
                 sorted_leaders.sort_by_key(|(_, score)| *score);
-                
+
                 // Leader placement: every legal space, not a truncated prefix.
                 //
                 // This used to keep only the first 5 spaces in bitboard
@@ -429,7 +446,10 @@ impl PlayerAction {
                         moves.push(Action::WithdrawLeader(from));
                     }
                     for &pos in &leader_spaces {
-                        moves.push(Action::PlaceLeader { pos, leader: *leader });
+                        moves.push(Action::PlaceLeader {
+                            pos,
+                            leader: *leader,
+                        });
                     }
                 }
 
@@ -449,7 +469,12 @@ impl PlayerAction {
                 // offered, so e.g. swapping two of three was unreachable.
                 {
                     let ps = state.players.get(current_player);
-                    for t in [TileType::Red, TileType::Black, TileType::Green, TileType::Blue] {
+                    for t in [
+                        TileType::Red,
+                        TileType::Black,
+                        TileType::Green,
+                        TileType::Blue,
+                    ] {
                         for n in 1..=ps.get_hand(t) {
                             moves.push(Action::ReplaceTile(crate::eval::tiles_of(t, n)));
                         }
@@ -469,7 +494,10 @@ impl PlayerAction {
                 if let Some(conflicts) = &state.external_conflict {
                     for conflict in &conflicts.conflicts {
                         // Only generate move if leaders are still connected
-                        if state.board.path_find(conflict.attacker_pos, conflict.defender_pos) {
+                        if state
+                            .board
+                            .path_find(conflict.attacker_pos, conflict.defender_pos)
+                        {
                             let leader = conflict.conflict_leader;
                             match leader {
                                 Leader::Red if *red => {
@@ -493,14 +521,22 @@ impl PlayerAction {
                         }
                     }
                 }
-                
-                // If no valid moves due to disconnection, generate all options 
+
+                // If no valid moves due to disconnection, generate all options
                 // and let the game handle the invalid ones (they get skipped)
                 if !any_valid {
-                    if *red { moves.push(Action::WarSelectLeader(Leader::Red)); }
-                    if *blue { moves.push(Action::WarSelectLeader(Leader::Blue)); }
-                    if *green { moves.push(Action::WarSelectLeader(Leader::Green)); }
-                    if *black { moves.push(Action::WarSelectLeader(Leader::Black)); }
+                    if *red {
+                        moves.push(Action::WarSelectLeader(Leader::Red));
+                    }
+                    if *blue {
+                        moves.push(Action::WarSelectLeader(Leader::Blue));
+                    }
+                    if *green {
+                        moves.push(Action::WarSelectLeader(Leader::Green));
+                    }
+                    if *black {
+                        moves.push(Action::WarSelectLeader(Leader::Black));
+                    }
                 }
             }
             PlayerAction::TakeTreasure(ts) => {
@@ -544,8 +580,14 @@ impl minimax::Evaluator for Evaluator {
     type G = TigrisAndEuphrates;
 
     fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
-        let s1 = state.players.get(Player::Player1).get_eval(state, Player::Player1);
-        let s2 = state.players.get(Player::Player2).get_eval(state, Player::Player2);
+        let s1 = state
+            .players
+            .get(Player::Player1)
+            .get_eval(state, Player::Player1);
+        let s2 = state
+            .players
+            .get(Player::Player2)
+            .get_eval(state, Player::Player2);
 
         // Standard negamax expects: positive = good for player to move
         // Return value from perspective of player to move
@@ -675,7 +717,8 @@ impl EngineEvaluator {
             for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
                 if let Some(pos) = ps.get_leader(l) {
                     if w.temples != 0.0 {
-                        s += w.temples * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
+                        s += w.temples
+                            * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
                     }
                     if w.kingdom != 0.0 && !visited.get(pos) {
                         let kmap = state.board.find_kingdom_map_fast(pos, connectable);
@@ -693,7 +736,9 @@ impl EngineEvaluator {
         if w.monument != 0.0 {
             let connectable = state.board.connectable_bitboard();
             for m in &state.monuments {
-                let kmap = state.board.find_kingdom_map_fast(m.pos_top_left, connectable);
+                let kmap = state
+                    .board
+                    .find_kingdom_map_fast(m.pos_top_left, connectable);
                 for l in m.monument_type.unpack() {
                     if let Some(pos) = ps.get_leader(l) {
                         if kmap.get(pos) {
@@ -725,7 +770,7 @@ impl minimax::Evaluator for EngineEvaluator {
 mod tests {
     use super::*;
     use crate::game::Tiles;
-    use minimax::{Negamax, Random, Strategy, Game};
+    use minimax::{Game, Negamax, Random, Strategy};
 
     /// Regression: T&E must report "no null move".
     ///
@@ -755,9 +800,7 @@ mod tests {
             let mut engine = crate::arena::build_engine(depth, 0, 0xBEEF, EngineWeights::default());
             let mut cur = state.clone();
             let mut plies = 0;
-            while <TigrisAndEuphrates as minimax::Game>::get_winner(&cur).is_none()
-                && plies < 24
-            {
+            while <TigrisAndEuphrates as minimax::Game>::get_winner(&cur).is_none() && plies < 24 {
                 let m = match engine.choose_move(&cur) {
                     Some(m) => m,
                     None => break,
@@ -886,7 +929,7 @@ mod tests {
         for i in 0..num_games {
             // Alternate who goes first
             let ai_is_p1 = i % 2 == 0;
-            
+
             // Use depth 2 for faster tests
             let mut ai_strategy = Negamax::new(Evaluator::default(), 2);
             let mut random_strategy = Random::<TigrisAndEuphrates>::new();
@@ -907,9 +950,15 @@ mod tests {
         }
 
         println!("\n=== AI vs Random Results ===");
-        println!("AI wins: {}, Random wins: {}, Draws: {}", ai_wins, random_wins, draws);
-        println!("AI win rate: {:.1}%", (ai_wins as f64 / num_games as f64) * 100.0);
-        
+        println!(
+            "AI wins: {}, Random wins: {}, Draws: {}",
+            ai_wins, random_wins, draws
+        );
+        println!(
+            "AI win rate: {:.1}%",
+            (ai_wins as f64 / num_games as f64) * 100.0
+        );
+
         // The AI should win at least 50% of games against random
         assert!(
             ai_wins >= num_games / 2,
@@ -930,7 +979,7 @@ mod tests {
         for i in 0..num_games {
             // Alternate who goes first
             let deep_is_p1 = i % 2 == 0;
-            
+
             let mut deep_ai = Negamax::new(Evaluator::default(), 2);
             let mut shallow_ai = Negamax::new(Evaluator::default(), 1);
 
@@ -950,9 +999,15 @@ mod tests {
         }
 
         println!("\n=== Deep AI (depth 2) vs Shallow AI (depth 1) Results ===");
-        println!("Deep AI wins: {}, Shallow AI wins: {}, Draws: {}", deep_wins, shallow_wins, draws);
-        println!("Deep AI win rate: {:.1}%", (deep_wins as f64 / num_games as f64) * 100.0);
-        
+        println!(
+            "Deep AI wins: {}, Shallow AI wins: {}, Draws: {}",
+            deep_wins, shallow_wins, draws
+        );
+        println!(
+            "Deep AI win rate: {:.1}%",
+            (deep_wins as f64 / num_games as f64) * 100.0
+        );
+
         // Deeper search should usually win
         assert!(
             deep_wins >= shallow_wins,
@@ -987,7 +1042,13 @@ mod tests {
             .collect();
         let unplaced: Vec<Leader> = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black]
             .into_iter()
-            .filter(|l| state.players.get(state.next_player()).get_leader(*l).is_none())
+            .filter(|l| {
+                state
+                    .players
+                    .get(state.next_player())
+                    .get_leader(*l)
+                    .is_none()
+            })
             .collect();
         assert!(
             !spaces.is_empty() && !unplaced.is_empty(),
@@ -1084,7 +1145,12 @@ mod tests {
             })
             .collect();
         let ps = state.players.get(state.next_player());
-        for t in [TileType::Red, TileType::Black, TileType::Green, TileType::Blue] {
+        for t in [
+            TileType::Red,
+            TileType::Black,
+            TileType::Green,
+            TileType::Blue,
+        ] {
             let have = ps.get_hand(t);
             for n in 1..=have {
                 assert!(
@@ -1329,7 +1395,9 @@ mod tests {
         let mut acc5 = 0usize;
         for _ in 0..n {
             let mut c = g.clone();
-            if c.process(Action::Pass).is_ok() { acc5 += 1; }
+            if c.process(Action::Pass).is_ok() {
+                acc5 += 1;
+            }
         }
         let d_process = t.elapsed();
         std::hint::black_box(acc5);
@@ -1338,7 +1406,9 @@ mod tests {
         let t = Instant::now();
         let mut acc6 = 0i32;
         for _ in 0..n {
-            acc6 += crate::eval::tuned_value(&g, Player::Player1, &crate::eval::LeafWeights::default()) as i32;
+            acc6 +=
+                crate::eval::tuned_value(&g, Player::Player1, &crate::eval::LeafWeights::default())
+                    as i32;
         }
         let d_eval = t.elapsed();
         std::hint::black_box(acc6);
@@ -1353,7 +1423,10 @@ mod tests {
         }
         let d_prior = t.elapsed();
         std::hint::black_box(acc7);
-        let tiles = acts2.iter().filter(|a| matches!(a, Action::PlaceTile{..})).count();
+        let tiles = acts2
+            .iter()
+            .filter(|a| matches!(a, Action::PlaceTile { .. }))
+            .count();
 
         let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / n as f64;
         println!("  prior_weights ({tiles} tiles)   {:>9.2}", per(d_prior));
@@ -1419,25 +1492,25 @@ mod tests {
     }
 
     // ==================== ELO RATING SYSTEM ====================
-    
+
     /// ELO rating calculation constants
     const INITIAL_ELO: f64 = 1500.0;
     const K_FACTOR: f64 = 32.0;
-    
+
     /// Calculate expected score based on ELO ratings
     fn expected_score(player_elo: f64, opponent_elo: f64) -> f64 {
         1.0 / (1.0 + 10.0_f64.powf((opponent_elo - player_elo) / 400.0))
     }
-    
+
     /// Update ELO rating after a game
     /// actual_score: 1.0 for win, 0.5 for draw, 0.0 for loss
     fn update_elo(current_elo: f64, expected: f64, actual: f64) -> f64 {
         current_elo + K_FACTOR * (actual - expected)
     }
-    
+
     /// Run a tournament between AI versions and calculate ELO ratings
     /// This gives an objective measure of AI strength
-    /// 
+    ///
     /// Run with: cargo test --release test_elo_tournament -- --nocapture --ignored
     #[test]
     #[ignore] // This is a benchmark test - run manually for AI strength analysis
@@ -1450,97 +1523,130 @@ mod tests {
         println!("║  (Same system used on Board Game Arena for T&E rankings)     ║");
         println!("╚══════════════════════════════════════════════════════════════╝");
         println!();
-        
+
         // AI Players in the tournament
         // Index: 0=Random, 1=SimpleD1, 2=SimpleD2, 3=ImprovedD1, 4=ImprovedD2
         let mut elos = [INITIAL_ELO; 5];
         let names = [
             "Random Player",
             "Simple AI (d1)",
-            "Simple AI (d2)", 
+            "Simple AI (d2)",
             "Improved AI (d1)",
             "Improved AI (d2)",
         ];
-        
+
         let games_per_matchup = 4; // Play 4 games per matchup for better statistics
         let mut results = [[0i32; 5]; 5]; // wins[i][j] = wins of player i against player j
-        
-        println!("Running tournament matches ({} games per matchup)...", games_per_matchup);
-        
+
+        println!(
+            "Running tournament matches ({} games per matchup)...",
+            games_per_matchup
+        );
+
         // Round-robin tournament
         for i in 0..5 {
-            for j in (i+1)..5 {
+            for j in (i + 1)..5 {
                 for game_num in 0..games_per_matchup {
                     let i_is_p1 = game_num % 2 == 0;
-                    
+
                     // Create strategies for this matchup
                     let winner = match (i, j) {
                         // Random vs others
                         (0, 1) => {
                             let mut p1 = Random::<TigrisAndEuphrates>::new();
                             let mut p2 = Negamax::new(SimpleEvaluator::default(), 1);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (0, 2) => {
                             let mut p1 = Random::<TigrisAndEuphrates>::new();
                             let mut p2 = Negamax::new(SimpleEvaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (0, 3) => {
                             let mut p1 = Random::<TigrisAndEuphrates>::new();
                             let mut p2 = Negamax::new(Evaluator::default(), 1);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (0, 4) => {
                             let mut p1 = Random::<TigrisAndEuphrates>::new();
                             let mut p2 = Negamax::new(Evaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         // Simple AI matchups
                         (1, 2) => {
                             let mut p1 = Negamax::new(SimpleEvaluator::default(), 1);
                             let mut p2 = Negamax::new(SimpleEvaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (1, 3) => {
                             let mut p1 = Negamax::new(SimpleEvaluator::default(), 1);
                             let mut p2 = Negamax::new(Evaluator::default(), 1);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (1, 4) => {
                             let mut p1 = Negamax::new(SimpleEvaluator::default(), 1);
                             let mut p2 = Negamax::new(Evaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (2, 3) => {
                             let mut p1 = Negamax::new(SimpleEvaluator::default(), 2);
                             let mut p2 = Negamax::new(Evaluator::default(), 1);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         (2, 4) => {
                             let mut p1 = Negamax::new(SimpleEvaluator::default(), 2);
                             let mut p2 = Negamax::new(Evaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         // Improved AI matchups
                         (3, 4) => {
                             let mut p1 = Negamax::new(Evaluator::default(), 1);
                             let mut p2 = Negamax::new(Evaluator::default(), 2);
-                            if i_is_p1 { play_game(&mut p1, &mut p2, 200) }
-                            else { play_game(&mut p2, &mut p1, 200) }
+                            if i_is_p1 {
+                                play_game(&mut p1, &mut p2, 200)
+                            } else {
+                                play_game(&mut p2, &mut p1, 200)
+                            }
                         }
                         _ => Player::None,
                     };
-                    
+
                     // Determine who won relative to i and j
                     let (i_score, j_score) = match winner {
                         Player::Player1 if i_is_p1 => (1.0, 0.0),
@@ -1549,11 +1655,15 @@ mod tests {
                         Player::Player2 if !i_is_p1 => (1.0, 0.0),
                         _ => (0.5, 0.5), // Draw
                     };
-                    
+
                     // Update results
-                    if i_score == 1.0 { results[i][j] += 1; }
-                    if j_score == 1.0 { results[j][i] += 1; }
-                    
+                    if i_score == 1.0 {
+                        results[i][j] += 1;
+                    }
+                    if j_score == 1.0 {
+                        results[j][i] += 1;
+                    }
+
                     // Update ELO ratings
                     let expected_i = expected_score(elos[i], elos[j]);
                     let expected_j = expected_score(elos[j], elos[i]);
@@ -1562,66 +1672,80 @@ mod tests {
                 }
             }
         }
-        
+
         // Print results
         println!();
         println!("╔══════════════════════════════════════════════════════════════╗");
         println!("║                    TOURNAMENT RESULTS                        ║");
         println!("╠══════════════════════════════════════════════════════════════╣");
-        
+
         // Sort by ELO
         let mut ranked: Vec<(usize, f64)> = elos.iter().enumerate().map(|(i, &e)| (i, e)).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        
+
         println!("║  Rank │ Player                    │ ELO Rating │ vs Random  ║");
         println!("╠══════════════════════════════════════════════════════════════╣");
-        
+
         for (rank, (idx, elo)) in ranked.iter().enumerate() {
-            let vs_random = if *idx == 0 { 
-                "N/A".to_string() 
-            } else { 
+            let vs_random = if *idx == 0 {
+                "N/A".to_string()
+            } else {
                 format!("{}-{}", results[*idx][0], results[0][*idx])
             };
-            println!("║  {:>4} │ {:25} │ {:>10.0} │ {:>10} ║", 
-                     rank + 1, names[*idx], elo, vs_random);
+            println!(
+                "║  {:>4} │ {:25} │ {:>10.0} │ {:>10} ║",
+                rank + 1,
+                names[*idx],
+                elo,
+                vs_random
+            );
         }
-        
+
         println!("╚══════════════════════════════════════════════════════════════╝");
         println!();
-        
+
         // Calculate ELO difference between best improved AI and random
         let improved_d2_elo = elos[4];
         let random_elo = elos[0];
         let elo_diff = improved_d2_elo - random_elo;
-        
+
         println!("📊 ELO Analysis:");
         println!("   • Improved AI (d2) ELO: {:.0}", improved_d2_elo);
         println!("   • Random Player ELO: {:.0}", random_elo);
         println!("   • ELO Difference: {:.0} points", elo_diff);
         println!();
-        
+
         // ELO interpretation
         println!("📈 What does this mean?");
         println!("   • +100 ELO ≈ 64% expected win rate");
         println!("   • +200 ELO ≈ 76% expected win rate");
         println!("   • +400 ELO ≈ 91% expected win rate");
         println!();
-        
+
         let win_rate = expected_score(improved_d2_elo, random_elo) * 100.0;
-        println!("   🎯 Our AI's expected win rate vs Random: {:.1}%", win_rate);
+        println!(
+            "   🎯 Our AI's expected win rate vs Random: {:.1}%",
+            win_rate
+        );
         println!();
-        
+
         // Context for Board Game Arena
         println!("🌐 Board Game Arena Context:");
         println!("   • BGA uses ELO for T&E rankings");
         println!("   • Top 3 players have ELO > 300 above average");
-        println!("   • Our AI shows {:.0} ELO above random baseline", elo_diff);
+        println!(
+            "   • Our AI shows {:.0} ELO above random baseline",
+            elo_diff
+        );
         println!();
-        
+
         // Note about statistical significance
-        println!("⚠️  Note: With only {} games per matchup, results can vary.", games_per_matchup);
+        println!(
+            "⚠️  Note: With only {} games per matchup, results can vary.",
+            games_per_matchup
+        );
         println!("   Increase games_per_matchup for more statistically significant rankings.");
-        
+
         // This is a benchmark test - no assertions, just reporting
         // The ELO results speak for themselves
     }

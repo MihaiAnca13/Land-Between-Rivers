@@ -64,7 +64,7 @@ Status: `SPEC` (implementation tasks M1–M9).
 ## 6. Per-seat fairness for AI evaluation
 
 - M6.1 Self-play MUST rotate agents through seats so each agent plays each
-  seat equally often (see [004](map-evaluation.md)).
+  seat equally often (see [004](004-map-evaluation.md)).
 - M6.2 The engine MUST expose `start_player` and `num_players` in serialised
   game logs so seat-bias can be measured.
 

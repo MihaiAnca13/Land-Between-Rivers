@@ -1,115 +1,103 @@
-# Tigris and Euphrates
+# Tigris & Euphrates
 
-Rust engine + AI for Reiner Knizia's *Tigris & Euphrates*, supporting **2, 3 and
-4 players**, a **PUCT** agent with heuristic priors and multiplayer-aware value
-backup, and a **procedural-map self-play evaluation** pipeline.
+An unofficial, fan-made Rust engine, AI, and desktop game for Reiner Knizia's
+*Tigris & Euphrates*.
 
-- [rulebook](https://images.zmangames.com/filer_public/92/3f/923f8aba-72f1-4aa5-9622-d648ad1a9aa7/kn25_rulebook_web.pdf)
+![A four-player game in progress](docs/screenshot.png)
 
-## Product requirements
+It plays 2–4 players, ships with a PUCT / AlphaZero-style agent, generates and
+scores procedural boards, and includes a browser WebAssembly policy used by
+[OnlineBoardGamers](https://github.com/DodgerB85/OnlineBoardGamers-Server).
 
-The full specification lives in [`docs/prd/`](docs/prd/):
+## What is here
 
-| Doc | Topic |
-|-----|-------|
-| [000](docs/prd/000-overview.md) | Overview, goals, acceptance criteria |
-| [001](docs/prd/001-game-rules.md) | Complete rules (all player counts) |
-| [002](docs/prd/002-multiplayer.md) | 2/3/4-player adaptation |
-| [003](docs/prd/003-ai-search.md) | PUCT, priors, evaluator, backup |
-| [004](docs/prd/004-map-evaluation.md) | Map generation + self-play evaluation |
+- **Rules engine** — `src/game.rs`, with the full 2/3/4-player turn and conflict rules.
+- **Agents** — legacy PUCT (`src/puct.rs`) and the shipped maxⁿ AlphaZero-style search (`src/az.rs`).
+- **Desktop game** — a macroquad UI you can play against the agent (`src/visualizer.rs`).
+- **Training** — self-play generation and the PyTorch trainer in `train/`.
+- **Maps** — the rulebook board, generated boards, and a MAP-Elites map search.
+- **LBR policy** — a WebAssembly bridge for the OnlineBoardGamers browser AI.
 
-Implementation tracking: [`docs/PLAN.md`](docs/PLAN.md). **Current focus:** agent
-strength ([`docs/PRD-AI-STRENGTH.md`](docs/PRD-AI-STRENGTH.md)); map generation
-is deferred until the agent is competitive.
+## Play
 
-## Commands
+Linux needs the usual audio/input libraries for macroquad:
 
 ```sh
-# Deterministic move-generation benchmark
-cargo run --release -- perft
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev \
+  libx11-dev libxi-dev libgl1-mesa-dev
+```
 
-# 2-player negamax self-play (prints every move + score)
-cargo run --release -- test
+macOS and Windows need only a stable Rust toolchain. Then:
 
-# Headless N-player PUCT self-play
-cargo run --release -- selfplay --players 4 --games 20 --sims 100 --seed 42
-cargo run --release -- selfplay --players 3 --games 10 --random-maps
+```sh
+git clone https://github.com/MihaiAnca13/tigris
+cd tigris/tigris-and-euphrates
 
-# Strength ladder: PUCT vs a Negamax opponent (seat-rotated, Elo)
-cargo run --release -- head-to-head --games 28 --sims 400 --depth 1 --opponent negamax
+cargo run --release --features game -- play
+```
 
-# 4p ladder, current agent vs an incumbent, paired seats
-cargo run --release -- nnladder --games 300 --seed 21 \
-  --seats "az:1600:0:8:100,heur:400:0:8:100,az:1600:0:8:100,heur:400:0:8:100"
+You are seat 2 by default (`--seat` is a zero-based index). Click to place
+tiles and leaders. `C` places a catastrophe, `X` swaps tiles, `U` undoes,
+`P` passes, `S` saves a screenshot, and `Q` quits.
 
-# Neural agent: self-play data -> train -> ladder (docs/neural-agent.md)
-./train/iterate.sh 0 3000 300 8
-cargo run --release -- gen --games 3000 --sims 300 --depth 8 --alpha 0 --out runs/it0.bin
-/tmp/opencode/tnevenv/bin/python train/train.py --replay runs/it0.bin --out runs/w0.bin
+Watch the agent play itself:
 
-# Play against it (4p, you are seat 1, ~4000 sims/move)
-cargo run --release --features game -- play --players 4 --seat 1 --sims 4000
+```sh
+cargo run --release --features game -- selfplay
+```
 
-# Choose a board: the rulebook map or a generated one that passed the gate
+Choose a board:
+
+```sh
 cargo run --release -- maps
 cargo run --release --features game -- play --map twin-bends
-cargo run --release --features game -- play --map the-fork --finish-round
-
-# Desktop game (macroquad window)
-cargo run --release --features game -- play
-cargo run --release --features game -- selfplay   # watch AI self-play
 ```
 
-### `eval-maps` and `search-maps`
+![A portfolio of generated boards](docs/maps/portfolio.png)
 
-`eval-maps` measures **turn-order fairness**, not absolute seat win rates: games
-are played in blocks of `players`, one tile-bag seed per block, with every
-starter forced once (`--single-start` disables this). The measuring agent is the
-shipped `az` agent with hidden hands on; `--show-hands`, `--seats`, `--net`,
-`--determinizations`, `--budgets` and `--finish-round` override it.
+## Build and test
 
 ```sh
-# Static sieve: MAP-Elites over geometry, no games played (seconds)
-cargo run --release -- search-maps --iters 20000 --seed 1 --top 12 --show --out elites.json
-
-# Controls: rulebook map, a symmetric generated map, a lopsided map
-cargo run --release -- eval-maps --maps 0 --include-controls \
-  --games 480 --sims 100 --net runs/best.bin --seed 42 --out control.json
-
-# Evaluate a MAP-Elites portfolio
-cargo run --release -- eval-maps --maps-file elites.json --games 480 --sims 100 \
-  --net runs/best.bin --out portfolio.json
+cargo test --release
+cargo test --release --features game
+cargo run --release -- perft
 ```
 
-Stages only change the default game count: `screening` (40), `evaluation` (200),
-`validation` (1000). At 4p, ~290 games/seat is the minimum that resolves a 5pp
-turn-order bias with a 95% Wilson interval; the gate uses a ±8pp equivalence
-band by default (`--gate-margin`).
+The deterministic `perft` benchmark is the quickest way to check that a rules
+change did not break move generation.
 
-## Architecture
+## Train
 
-- `src/game.rs` — rules engine, bitboards, seeded RNG, N-player turn/conflict logic.
-- `src/solver.rs` — legacy 2-player `minimax::Game` impl, move generation, evaluator.
-- `src/eval.rs` — factorized action view, domain evaluator (utility vector), priors.
-- `src/puct.rs` — legacy multiplayer PUCT (kept as the strength yardstick).
-- `src/az.rs` — MCTS-maxⁿ: the shipped agent. NN priors/values blended with the
-  hand evaluator, subtree retained between plies, maxⁿ backup.
-- `src/features.rs` + `src/nn.rs` — 243-feature state encoding and the MLP.
-- `src/gen.rs` + `src/replay.rs` — 32-core self-play and the replay format.
-- `train/` — PyTorch trainer and the iteration driver.
-- `src/maps.rs` — `MapSpec`, procedural generation, locked playability
-  constraints, static `MapGeometry` score, and the built-in boards
-  (`default`, `twin-bends`, `long-bend`, `the-fork`).
-- `src/mapsearch.rs` — MAP-Elites over map geometry (portfolio, no games).
-- `src/arena.rs` — self-play harness, order-based fairness metrics, ranking.
-- `minimax-local/` — vendored search library (negamax, MCTS, interfaces).
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r train/requirements.txt
+./train/iterate.sh 0 3000 300 8
+```
 
-Current best agent and the evidence for it: [`docs/neural-agent.md`](docs/neural-agent.md).
+See [`docs/neural-agent.md`](docs/neural-agent.md) for the full pipeline and
+[`docs/TRAINING-REPORT.md`](docs/TRAINING-REPORT.md) for the current numbers.
 
-## Notes
+## Documentation
 
-- The engine is deterministic given `(map, num_players, seed)`.
-- `MapSpec::default_map()` reproduces the rulebook board exactly, so `perft`
-  and legacy behaviour are unchanged.
-- Two searches are kept: `puct` (the original yardstick) and `az` (the shipped
-  agent). `nnladder` puts them on the same boards so the comparison is exact.
+- [`docs/README.md`](docs/README.md) — documentation index
+- [`docs/prd/000-overview.md`](docs/prd/000-overview.md) — goals and acceptance criteria
+- [`docs/prd/001-game-rules.md`](docs/prd/001-game-rules.md) — complete rules
+- [`docs/neural-agent.md`](docs/neural-agent.md) — network and training pipeline
+- [`docs/map-harness.md`](docs/map-harness.md) — map generation and evaluation
+- [`docs/LBR.md`](docs/LBR.md) — browser WebAssembly policy for OnlineBoardGamers
+- [`docs/dev/PLAN.md`](docs/dev/PLAN.md) and [`docs/dev/BUGS.md`](docs/dev/BUGS.md) — historical development notes
+
+## License
+
+MIT. The code and the AI-generated art in this repository are released under
+the MIT license. See [`LICENSE`](LICENSE) and
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for third-party notices.
+
+## Disclaimer
+
+This is an unofficial fan project. It is not affiliated with, endorsed by, or
+sponsored by Reiner Knizia or the publishers of *Tigris & Euphrates*. The game
+name and rules belong to their respective owners.
+
+The art assets in this repository were generated with AI. The implementation was
+inspired by [0b01/tigris-and-euphrates](https://github.com/0b01/tigris-and-euphrates/tree/main).

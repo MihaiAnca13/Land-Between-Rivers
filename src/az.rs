@@ -37,7 +37,6 @@ pub enum ValueSource {
     Win,
 }
 
-
 /// Value used for a node that revisits a state already on its own path. Zero for
 /// everyone: the mover has wasted the turn.
 const REPEAT_VALUE: [f32; 4] = [0.0; 4];
@@ -201,7 +200,10 @@ impl AzNode {
 /// What one search produced: the move, plus the visit distribution that is the
 /// policy training target.
 #[derive(Clone)]
-#[cfg_attr(all(target_arch = "wasm32", feature = "wasm"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    all(target_arch = "wasm32", feature = "wasm"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct SearchResult {
     pub action: Action,
     pub root_actions: Vec<Action>,
@@ -228,7 +230,11 @@ pub struct SearchResult {
 /// the ensemble: one unlucky hidden-hand deal cannot keep inflating an action's
 /// visit count and win the vote, and a deal that never explored an action does
 /// not dilute it.
-pub(crate) fn combine_deals(deals: &[SearchResult], actor: usize, per_deal_sims: u32) -> SearchResult {
+pub(crate) fn combine_deals(
+    deals: &[SearchResult],
+    actor: usize,
+    per_deal_sims: u32,
+) -> SearchResult {
     let mut actions: Vec<Action> = Vec::new();
     for d in deals {
         for a in &d.root_actions {
@@ -397,7 +403,12 @@ impl AzAgent {
 
     /// Priors for one node's legal moves, before the child cap is applied.
     /// Returns `(blended, heuristic)`.
-    fn blend_priors(cfg: &AzConfig, state: &TnEGame, actions: &[Action], net: Option<&NetOut>) -> (Vec<f32>, Vec<f32>) {
+    fn blend_priors(
+        cfg: &AzConfig,
+        state: &TnEGame,
+        actions: &[Action],
+        net: Option<&NetOut>,
+    ) -> (Vec<f32>, Vec<f32>) {
         let n = actions.len();
         let heuristic = {
             let w = eval::prior_weights(state, actions, &cfg.prior_weights);
@@ -445,7 +456,12 @@ impl AzAgent {
     }
 
     /// Leaf value: network and hand-written evaluator, blended.
-    fn blend_value(cfg: &AzConfig, evaluator: &DomainEvaluator, state: &TnEGame, net: Option<&NetOut>) -> [f32; 4] {
+    fn blend_value(
+        cfg: &AzConfig,
+        evaluator: &DomainEvaluator,
+        state: &TnEGame,
+        net: Option<&NetOut>,
+    ) -> [f32; 4] {
         LEAF_EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let heur = evaluator.utility_vector(state);
         let a = cfg.alpha_value.clamp(0.0, 1.0);
@@ -480,7 +496,13 @@ impl AzAgent {
     /// cold path only.
     fn leaf_value(&mut self, state: &TnEGame) -> [f32; 4] {
         let cfg = self.cfg;
-        let o = Self::net_out(self.net.as_ref(), &cfg, &mut self.scratch, &mut self.feats, state);
+        let o = Self::net_out(
+            self.net.as_ref(),
+            &cfg,
+            &mut self.scratch,
+            &mut self.feats,
+            state,
+        );
         Self::blend_value(&cfg, &self.evaluator, state, o.as_ref())
     }
 
@@ -638,9 +660,7 @@ impl AzAgent {
             // not a position the game ever rests in, and evaluating one gives the
             // search a cheaper-looking leaf to aim at. `same_player_continues` is
             // the same predicate the legacy searches use.
-            if arena[idx].depth >= self.cfg.max_depth
-                && !turn_continues(&arena[idx].state)
-            {
+            if arena[idx].depth >= self.cfg.max_depth && !turn_continues(&arena[idx].state) {
                 break self.evaluate(arena, idx);
             }
             let total = arena[idx].total_n as f32;
@@ -828,12 +848,13 @@ impl AzAgent {
         let mut deals = Vec::with_capacity(k);
         for _ in 0..k {
             self.reset_tree();
-            self.cfg.sims = base + if extra > 0 {
-                extra -= 1;
-                1
-            } else {
-                0
-            };
+            self.cfg.sims = base
+                + if extra > 0 {
+                    extra -= 1;
+                    1
+                } else {
+                    0
+                };
             match self.search_once(state) {
                 Some(r) => deals.push(r),
                 None => {
@@ -884,19 +905,25 @@ impl AzAgent {
         // actually be drawn, so the root gets a private seed. A retained tree
         // already has its own seed: compare with that one swapped in.
         let mut arena: Vec<AzNode> = match self.tree.take() {
-            Some(t) if !t.is_empty() && t[0].actor == actor && {
-                let mut probe = state.clone();
-                if self.cfg.hide_hands {
-                    probe.copy_hidden_from(&t[0].state, state.next_player());
-                } else {
-                    probe.rng = t[0].state.rng;
-                }
-                probe.identity_hash() == self.tree_hash
-            } => {
+            Some(t)
+                if !t.is_empty() && t[0].actor == actor && {
+                    let mut probe = state.clone();
+                    if self.cfg.hide_hands {
+                        probe.copy_hidden_from(&t[0].state, state.next_player());
+                    } else {
+                        probe.rng = t[0].state.rng;
+                    }
+                    probe.identity_hash() == self.tree_hash
+                } =>
+            {
                 self.reuse_hits += 1;
                 t
             }
-            _ => vec![AzNode::new(fresh_root(state, &mut self.rng, self.cfg.hide_hands), actor, 0)],
+            _ => vec![AzNode::new(
+                fresh_root(state, &mut self.rng, self.cfg.hide_hands),
+                actor,
+                0,
+            )],
         };
         self.expand(&mut arena, 0);
         if arena[0].actions.is_empty() {
@@ -906,9 +933,8 @@ impl AzAgent {
         if self.cfg.dirichlet_eps > 0.0 && self.cfg.dirichlet_alpha > 0.0 {
             self.sample_dirichlet(arena[0].actions.len());
             for i in 0..arena[0].prior.len() {
-                arena[0].prior[i] =
-                    (1.0 - self.cfg.dirichlet_eps) * arena[0].prior[i]
-                        + self.cfg.dirichlet_eps * self.noise[i];
+                arena[0].prior[i] = (1.0 - self.cfg.dirichlet_eps) * arena[0].prior[i]
+                    + self.cfg.dirichlet_eps * self.noise[i];
             }
         }
 
@@ -981,7 +1007,8 @@ impl AzAgent {
                             reuse_hits: 0,
                             searches: 0,
                         };
-                        let (visits, wsum, wdone) = agent.run_from_root(&worker_ctx, budget, limit, now);
+                        let (visits, wsum, wdone) =
+                            agent.run_from_root(&worker_ctx, budget, limit, now);
                         (visits, wsum, wdone)
                     }));
                 }
@@ -1195,7 +1222,11 @@ fn compact(mut arena: Vec<AzNode>, root: usize) -> Vec<AzNode> {
     for &old in order.iter() {
         let mut node = std::mem::replace(&mut arena[old], AzNode::empty());
         for c in node.children.iter_mut() {
-            *c = if *c == usize::MAX { usize::MAX } else { remap[*c] };
+            *c = if *c == usize::MAX {
+                usize::MAX
+            } else {
+                remap[*c]
+            };
         }
         kept.push(node);
     }
@@ -1243,10 +1274,14 @@ mod tests {
         while !game.state.is_empty() && plies < 2000 {
             let seat = game.next_player().index().expect("active seat");
             let r = agents[seat].search(&game).expect("a move exists");
-            game.process(r.action).expect("the search returned an illegal move");
+            game.process(r.action)
+                .expect("the search returned an illegal move");
             plies += 1;
         }
-        assert!(game.state.is_empty(), "game did not terminate in {plies} plies");
+        assert!(
+            game.state.is_empty(),
+            "game did not terminate in {plies} plies"
+        );
         assert!(plies > 60, "game ended implausibly fast: {plies} plies");
     }
 
@@ -1308,8 +1343,14 @@ mod tests {
             ..cfg_seq
         };
         let game = MapSpec::default_map().start_game(4, 7);
-        let a = AzAgent::new(cfg_seq, None, 1).search(&game).expect("move").action;
-        let b = AzAgent::new(cfg_par, None, 1).search(&game).expect("move").action;
+        let a = AzAgent::new(cfg_seq, None, 1)
+            .search(&game)
+            .expect("move")
+            .action;
+        let b = AzAgent::new(cfg_par, None, 1)
+            .search(&game)
+            .expect("move")
+            .action;
         assert_eq!(a, b, "parallel search diverged from sequential");
     }
 
@@ -1334,7 +1375,10 @@ mod tests {
             root_actions: vec![a, b],
             visits: vec![na, nb],
             root_priors: vec![0.5, 0.5],
-            root_w: vec![[qa * na as f32, 0.0, 0.0, 0.0], [qb * nb as f32, 0.0, 0.0, 0.0]],
+            root_w: vec![
+                [qa * na as f32, 0.0, 0.0, 0.0],
+                [qb * nb as f32, 0.0, 0.0, 0.0],
+            ],
             target: vec![0.0, 1.0],
             value: [0.5; 4],
             sims: 500,
@@ -1363,7 +1407,10 @@ mod tests {
         let game = MapSpec::default_map().start_game(4, 3);
         let res = AzAgent::new(cfg, None, 1).search(&game).expect("move");
         let legal = crate::puct::legal_actions(&game);
-        assert!(legal.contains(&res.action), "ensemble returned an illegal move");
+        assert!(
+            legal.contains(&res.action),
+            "ensemble returned an illegal move"
+        );
         assert!(res.sims <= 64, "ensemble spent more than its budget");
     }
 
@@ -1379,10 +1426,19 @@ mod tests {
             parallel: 1,
             ..AzConfig::default()
         };
-        let cfg_par = AzConfig { parallel: 4, ..cfg_seq };
+        let cfg_par = AzConfig {
+            parallel: 4,
+            ..cfg_seq
+        };
         let game = MapSpec::default_map().start_game(4, 99);
-        let a = AzAgent::new(cfg_seq, None, 1).search(&game).expect("move").action;
-        let b = AzAgent::new(cfg_par, None, 1).search(&game).expect("move").action;
+        let a = AzAgent::new(cfg_seq, None, 1)
+            .search(&game)
+            .expect("move")
+            .action;
+        let b = AzAgent::new(cfg_par, None, 1)
+            .search(&game)
+            .expect("move")
+            .action;
         assert_eq!(a, b, "parallel diverged under Dirichlet");
     }
 }

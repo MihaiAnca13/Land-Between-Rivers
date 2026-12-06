@@ -1,6 +1,6 @@
 # 001 — Complete Game Rules
 
-Status: `SPEC` (implementation tracked in `docs/PLAN.md`, tasks R1–R12).
+Status: `SPEC` (implementation tracked in `docs/dev/PLAN.md`, tasks R1–R12).
 
 Source of truth: `Tigris_&_Euphrates.txt`. Where the FAQ clarifies the rulebook the
 FAQ wins. This document is written as testable requirements.
@@ -152,7 +152,7 @@ FAQ wins. This document is written as testable requirements.
 - R13.2 Non-terminating fallback: if no legal action exists, the game ends
   (guarded by `Error::GameOver` + state empty).
 - R13.3 Winner = highest final (minimum-colour) score. Ties → draw for 2p;
-  joint-winner handling for 3–4p is defined in [002](multiplayer.md).
+  joint-winner handling for 3–4p is defined in [002](002-multiplayer.md).
 
 ## 14. Rule gaps to close (current engine)
 

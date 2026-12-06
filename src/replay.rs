@@ -55,10 +55,7 @@ impl ReplayWriter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn write(
-        &mut self,
-        rec: &[f32; REC_FLOATS],
-    ) -> std::io::Result<()> {
+    pub fn write(&mut self, rec: &[f32; REC_FLOATS]) -> std::io::Result<()> {
         let mut bytes = Vec::with_capacity(REC_FLOATS * 4);
         for v in rec.iter() {
             bytes.extend_from_slice(&v.to_le_bytes());

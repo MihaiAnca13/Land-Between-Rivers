@@ -1,6 +1,6 @@
 # Map harness — how balance is measured
 
-Phase X of [`PLAN.md`](PLAN.md). 4 players only; hidden hands on.
+Phase X of [`PLAN.md`](dev/PLAN.md). 4 players only; hidden hands on.
 
 ## The problem with the old harness
 

@@ -16,7 +16,7 @@ We need:
    - a **domain-specific leaf evaluator**,
    - **multiplayer-aware value backup** (per-player utility vectors).
 3. A **procedural map generator** and a **self-play evaluation pipeline** that
-   ranks maps by balance and gameplay quality (detail in [004](map-evaluation.md)).
+   ranks maps by balance and gameplay quality (detail in [004](004-map-evaluation.md)).
 
 ## 2. Goals
 

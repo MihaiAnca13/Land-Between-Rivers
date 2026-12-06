@@ -17,8 +17,8 @@ use crate::az::{self, AzAgent, AzConfig, SharedNet};
 #[path = "lbr_wasm.rs"]
 mod wasm;
 use crate::game::{
-    Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType, MoveHistory,
-    Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, W,
+    Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType,
+    MoveHistory, Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, W,
 };
 use crate::nn::Net;
 
@@ -272,7 +272,10 @@ fn conflict(
 ) -> Result<Conflict, String> {
     let colour = colour_tile(&c.colour)?;
     let (attacker_base, defender_base) = if internal {
-        (adjacent_temples(board, pos_of(c.attacker_pos)?), adjacent_temples(board, pos_of(c.defender_pos)?))
+        (
+            adjacent_temples(board, pos_of(c.attacker_pos)?),
+            adjacent_temples(board, pos_of(c.defender_pos)?),
+        )
     } else {
         (
             count_in_kingdom(board, pos_of(c.attacker_pos)?, colour, unification),
@@ -440,7 +443,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
         }
         Some(pending) => match pending.kind.as_str() {
             "monument" => {
-                let offer = pending.offers.first().ok_or("monument decision has no offers")?;
+                let offer = pending
+                    .offers
+                    .first()
+                    .ok_or("monument decision has no offers")?;
                 let types = offer
                     .types
                     .iter()
@@ -466,7 +472,13 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     green: false,
                     black: false,
                 };
-                if let PlayerAction::SelectLeader { red, blue, green, black } = &mut flags {
+                if let PlayerAction::SelectLeader {
+                    red,
+                    blue,
+                    green,
+                    black,
+                } = &mut flags
+                {
                     for c in &war.conflicts {
                         match c.colour.as_str() {
                             "R" => *red = true,
@@ -487,7 +499,12 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
             }
             "warSupport" => {
                 let war = state.war.as_ref().ok_or("warSupport without a war")?;
-                let colour = colour_tile(pending.colour.as_deref().ok_or("warSupport without a colour")?)?;
+                let colour = colour_tile(
+                    pending
+                        .colour
+                        .as_deref()
+                        .ok_or("warSupport without a colour")?,
+                )?;
                 let unification = game.board.unification_tile;
                 game.external_conflict = Some(ExternalConflict {
                     conflicts: war
@@ -498,14 +515,20 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.play_action_stack = vec![(player_of(pending.seat)?, PlayerAction::AddSupport(colour))];
+                game.play_action_stack =
+                    vec![(player_of(pending.seat)?, PlayerAction::AddSupport(colour))];
                 game.state = vec![GameState::AddSupport];
             }
             "revoltSupport" => {
-                let revolt = state.revolt.as_ref().ok_or("revoltSupport without a revolt")?;
+                let revolt = state
+                    .revolt
+                    .as_ref()
+                    .ok_or("revoltSupport without a revolt")?;
                 game.internal_conflict = Some(revolt_conflict(revolt, &game.board)?);
-                game.play_action_stack =
-                    vec![(player_of(pending.seat)?, PlayerAction::AddSupport(TileType::Red))];
+                game.play_action_stack = vec![(
+                    player_of(pending.seat)?,
+                    PlayerAction::AddSupport(TileType::Red),
+                )];
                 game.state = vec![GameState::AddSupport];
             }
             other => return Err(format!("unsupported pending kind {other}")),
@@ -545,7 +568,9 @@ fn fallback_action(state: &LbrState) -> Value {
     match &state.pending {
         None => json!({"type": "pass"}),
         Some(pending) => match pending.kind.as_str() {
-            "treasure" => json!({"type": "treasure", "keep": pending.keep_options.first().copied().unwrap_or(0)}),
+            "treasure" => {
+                json!({"type": "treasure", "keep": pending.keep_options.first().copied().unwrap_or(0)})
+            }
             "warOrder" => {
                 let colour = state
                     .war
@@ -607,13 +632,16 @@ pub fn choose_move_json(
     seed: u64,
 ) -> Result<Value, String> {
     let raw = request.get("state").ok_or("request has no state")?;
-    let state: LbrState = serde_json::from_value(raw.clone()).map_err(|e| format!("bad LBR state: {e}"))?;
+    let state: LbrState =
+        serde_json::from_value(raw.clone()).map_err(|e| format!("bad LBR state: {e}"))?;
     if state.game_over {
         return Err("game is over".into());
     }
 
     let fallback = fallback_action(&state);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| choose_action(&state, sims, alpha, net, seed))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        choose_action(&state, sims, alpha, net, seed)
+    })) {
         Ok(result) => result,
         // A panic inside the donor search must not take the live service (and
         // every other AI game) down with it; play a legal default instead.
@@ -621,7 +649,13 @@ pub fn choose_move_json(
     }
 }
 
-fn choose_action(state: &LbrState, sims: u32, alpha: f32, net: Option<&Net>, seed: u64) -> Result<Value, String> {
+fn choose_action(
+    state: &LbrState,
+    sims: u32,
+    alpha: f32,
+    net: Option<&Net>,
+    seed: u64,
+) -> Result<Value, String> {
     // Treasure decisions are a choice between equals: the keep options share the
     // same edge distance, so the engine's one-at-a-time treasure model does not
     // describe this decision and there is nothing to search.
@@ -712,7 +746,10 @@ mod tests {
         assert_eq!(game.num_players, 4);
         assert_eq!(game.player_turn, Player::Player1);
         assert_eq!(game.play_action_stack.len(), 2);
-        assert!(game.play_action_stack.iter().all(|(p, a)| *p == Player::Player1 && *a == PlayerAction::Normal));
+        assert!(game
+            .play_action_stack
+            .iter()
+            .all(|(p, a)| *p == Player::Player1 && *a == PlayerAction::Normal));
     }
 
     #[test]
@@ -721,7 +758,15 @@ mod tests {
         let action = choose_move_json(&request, 2, 0.7, None, 11).unwrap();
         let kind = action["type"].as_str().unwrap();
         assert!(
-            ["placeTile", "placeLeader", "withdrawLeader", "catastrophe", "swap", "pass"].contains(&kind),
+            [
+                "placeTile",
+                "placeLeader",
+                "withdrawLeader",
+                "catastrophe",
+                "swap",
+                "pass"
+            ]
+            .contains(&kind),
             "unexpected action {action}"
         );
     }
@@ -750,7 +795,6 @@ mod tests {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Minimal HTTP/1.1 server (no external web-server dependency).
@@ -834,7 +878,11 @@ pub fn serve(host: &str, port: u16, sims: u32, alpha: f32, net: Option<SharedNet
         let request: Value = match serde_json::from_slice(body) {
             Ok(value) => value,
             Err(error) => {
-                let _ = respond(&mut stream, 400, &json!({"error": format!("bad JSON: {error}")}));
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    &json!({"error": format!("bad JSON: {error}")}),
+                );
                 return;
             }
         };

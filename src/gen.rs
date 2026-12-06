@@ -204,7 +204,11 @@ fn play_game(
         agents[seat].cfg.temperature = if plies < cfg.explore_plies { 1.0 } else { 0.0 };
         let full = cfg.full_search_prob >= 1.0
             || (pick_rng.below(1_000_000) as f32) < cfg.full_search_prob * 1_000_000.0;
-        agents[seat].cfg.sims = if full { cfg.az.sims } else { cfg.fast_sims.min(cfg.az.sims) };
+        agents[seat].cfg.sims = if full {
+            cfg.az.sims
+        } else {
+            cfg.fast_sims.min(cfg.az.sims)
+        };
         agents[seat].cfg.dirichlet_eps = if full { cfg.az.dirichlet_eps } else { 0.0 };
         let r = match agents[seat].search(&state) {
             Some(r) => r,
@@ -308,7 +312,15 @@ fn play_game(
     }
 
     let n = samples.len() as f64;
-    Some((scores, plies, recs, sv_sum / n, swaps, monuments_built, treasures_taken))
+    Some((
+        scores,
+        plies,
+        recs,
+        sv_sum / n,
+        swaps,
+        monuments_built,
+        treasures_taken,
+    ))
 }
 
 /// Generate `games` games across all available cores, returning the merged

@@ -165,7 +165,7 @@ impl Net {
                 *v = (rng.below(20_001) as f32 / 10_000.0 - 1.0) * scale;
             }
         };
-            fill(&mut n.l1, (2.0f32 / NFEAT as f32).sqrt());
+        fill(&mut n.l1, (2.0f32 / NFEAT as f32).sqrt());
         fill(&mut n.l2, (2.0f32 / H_TRUNK as f32).sqrt());
         fill(&mut n.l3, (2.0f32 / H_TRUNK as f32).sqrt());
         fill(&mut n.head_policy, (2.0f32 / H_TRUNK as f32).sqrt());

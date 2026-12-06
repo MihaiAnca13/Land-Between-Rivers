@@ -9,10 +9,9 @@ flamegraph_after.svg
 flamegraph_*.svg
 
 # Generated reports, renders and debug dumps.
-out.json
-out/
-after_10_moves.png
-dump.json
+/out.json
+/out/
+/dump.json
 
 # Neural-agent artefacts. A single self-play run is ~1 GB of replay and the
 # checkpoints are hundreds of kB; neither belongs in the repo. Regenerate with
@@ -21,9 +20,10 @@ dump.json
 *.bin
 
 # Screenshots written by the desktop build.
-screenshot.png
-no_move.png
-gameover.png
+/screenshot.png
+/no_move.png
+/gameover.png
+/after_10_moves.png
 
 # Python caches
 __pycache__/

@@ -3,7 +3,7 @@
 Status: `ACTIVE`. Supersedes the strength ambitions in `003-ai-search.md`
 (kept as the *v0 heuristic-PUCT* design). Map evaluation (`004`) is **deferred**.
 
-> **The rules engine is now correct.** [`BUGS.md`](BUGS.md) is fully worked —
+> **The rules engine is now correct.** [`BUGS.md`](dev/BUGS.md) is fully worked —
 > B1–B13 and A1–A4 closed, 94 tests. It held thirteen defects that silently
 > changed final scores or game length (a unification tile awarding a point the
 > rulebook forbids, the green trader taking one treasure where the rule says

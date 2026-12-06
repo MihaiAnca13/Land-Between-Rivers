@@ -2,8 +2,12 @@
 name = "tigris-and-euphrates"
 version = "0.1.0"
 edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+description = "A Rust engine, AI, and desktop game for Tigris & Euphrates"
+license = "MIT"
+repository = "https://github.com/MihaiAnca13/tigris"
+readme = "README.md"
+keywords = ["game", "board-game", "ai", "mcts"]
+categories = ["games"]
 
 [dependencies]
 macroquad = {version = "0.3.25", optional = true}
@@ -11,8 +15,6 @@ minimax = { path = "minimax-local" }
 rand = "0.8.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-pyo3 = { version = "0.18.0", features = ["extension-module", "multiple-pymethods"], optional = true }
-numpy = { version = "0.18.0", optional = true }
 primitive-types = {version = "0.12.1", features = ["serde"]}
 derive_more = "0.99.17"
 once_cell = "1.17.1"
@@ -32,5 +34,4 @@ name = "tne"
 [features]
 default = []
 wasm = ["wasm-bindgen"]
-python = ["pyo3", "numpy"]
 game = ["macroquad"]

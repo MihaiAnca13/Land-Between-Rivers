@@ -11,7 +11,7 @@
 //! two rivers in separate corners, and a confluence are different cells.
 
 use crate::game::{Bitboard, Pos, Rng};
-use crate::maps::{MapSpec, MAX_TEMPLES, MIN_TEMPLE_SPACING, MIN_TEMPLES};
+use crate::maps::{MapSpec, MAX_TEMPLES, MIN_TEMPLES, MIN_TEMPLE_SPACING};
 use crate::pos;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,7 +56,11 @@ fn orientation(spec: &MapSpec) -> u8 {
         dx += (xs.iter().max().unwrap() - xs.iter().min().unwrap()) as u32;
         dy += (ys.iter().max().unwrap() - ys.iter().min().unwrap()) as u32;
     }
-    if dx > dy { 0 } else { 1 }
+    if dx > dy {
+        0
+    } else {
+        1
+    }
 }
 
 fn neighbours(p: Pos, w: u8, h: u8) -> Vec<Pos> {
@@ -217,9 +221,7 @@ fn free_for_river(spec: &MapSpec, p: Pos, w: u8, h: u8) -> bool {
     if spec.river.get(p) || spec.temples.get(p) {
         return false;
     }
-    neighbours(p, w, h)
-        .iter()
-        .all(|n| !spec.river.get(*n))
+    neighbours(p, w, h).iter().all(|n| !spec.river.get(*n))
 }
 
 fn bfs_path(spec: &MapSpec, from: Pos, to: Pos, rng: &mut Rng) -> Option<Vec<Pos>> {
@@ -359,7 +361,11 @@ pub fn search(iterations: usize, num_players: u8, seed: u64) -> Vec<Elite> {
     }
 
     let mut out: Vec<Elite> = elites.into_values().collect();
-    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // Adjacent behaviour cells often hold the same parent with one cell moved.
     // Keep the highest-scoring map per layout, then enforce a minimum layout

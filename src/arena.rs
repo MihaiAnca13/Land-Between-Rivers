@@ -126,15 +126,12 @@ pub fn play_game(
             opening.push(crate::eval::Factor::from(&action).key());
         }
 
-        let had_conflict =
-            game.internal_conflict.is_some() || game.external_conflict.is_some();
+        let had_conflict = game.internal_conflict.is_some() || game.external_conflict.is_some();
         match TigrisAndEuphrates::apply(&mut game, action) {
             Some(next) => game = next,
             None => break,
         }
-        if !had_conflict
-            && (game.internal_conflict.is_some() || game.external_conflict.is_some())
-        {
+        if !had_conflict && (game.internal_conflict.is_some() || game.external_conflict.is_some()) {
             conflicts += 1;
         }
         if matches!(action, Action::BuildMonument(_)) {
@@ -206,9 +203,7 @@ fn finalize(
     // weakest colour) is the most compact description of how they won.
     let wi = winner_seat.unwrap_or(0).min(3);
     let rp = raw_points[wi];
-    let bottleneck = (0..4)
-        .min_by_key(|c| rp[*c])
-        .unwrap_or(0) as u8;
+    let bottleneck = (0..4).min_by_key(|c| rp[*c]).unwrap_or(0) as u8;
     let winner_profile = bottleneck * 4 + treasures[wi].min(3);
 
     GameRecord {
@@ -457,14 +452,20 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let starter_win_rate = order_wins[0] as f64 / n.max(1.0);
     let starter_advantage = starter_win_rate - expected;
 
-    let conflict_rate = if n > 0.0 { total_conflicts as f64 / n } else { 0.0 };
-    let monument_rate = if n > 0.0 { total_monuments as f64 / n } else { 0.0 };
+    let conflict_rate = if n > 0.0 {
+        total_conflicts as f64 / n
+    } else {
+        0.0
+    };
+    let monument_rate = if n > 0.0 {
+        total_monuments as f64 / n
+    } else {
+        0.0
+    };
     let runaway_rate = runaways as f64 / n.max(1.0);
     let cap_rate = cap_hits as f64 / n.max(1.0);
     let distinct_openings = opening_counts.len() as u32;
-    let opening_entropy_bits = entropy_bits(
-        &opening_counts.values().copied().collect::<Vec<_>>(),
-    );
+    let opening_entropy_bits = entropy_bits(&opening_counts.values().copied().collect::<Vec<_>>());
     let strategy_entropy = (entropy_bits(&profile_counts) / 4.0).min(1.0);
 
     let interaction = 1.0 - (-conflict_rate / 2.0).exp();
@@ -473,12 +474,9 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
     let comeback_rate = comebacks as f64 / n.max(1.0);
     let drama = (0.5 * lead_change_rate + 0.5 * comeback_rate).min(1.0);
     let close = 1.0 - runaway_rate;
-    let quality = (0.25 * interaction
-        + 0.15 * build
-        + 0.20 * drama
-        + 0.20 * close
-        + 0.20 * strategy_entropy)
-        .clamp(0.0, 1.0);
+    let quality =
+        (0.25 * interaction + 0.15 * build + 0.20 * drama + 0.20 * close + 0.20 * strategy_entropy)
+            .clamp(0.0, 1.0);
 
     let total_score = 0.6 * fairness + 0.4 * quality;
 
@@ -499,12 +497,7 @@ pub fn compute_metrics_with(records: &[GameRecord], num_players: u8, gate: Gate)
             .unwrap_or(0);
         Some(format!(
             "turn-order {} win rate {:.2} outside {:.2}–{:.2} (95% CI [{:.2},{:.2}])",
-            worst,
-            order_rate[worst],
-            band_lo,
-            band_hi,
-            order_ci_low[worst],
-            order_ci_high[worst]
+            worst, order_rate[worst], band_lo, band_hi, order_ci_low[worst], order_ci_high[worst]
         ))
     } else {
         None
@@ -644,11 +637,7 @@ pub fn random_selfplay(
         let gs = seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(block as u64 + 1);
-        let mut game = map.start_game_start(
-            num_players,
-            gs,
-            Player::from_index(offset),
-        );
+        let mut game = map.start_game_start(num_players, gs, Player::from_index(offset));
         game.finish_round = finish_round;
         let mut rng = Rng::new(gs ^ 0x00C0_FFEE);
         let start = game.next_player().index().unwrap_or(0);
@@ -784,15 +773,12 @@ pub fn evaluate(mut cfg: EvalConfig) -> Vec<MapReport> {
 /// Rank maps: accepted maps first, by combined score descending.
 pub fn rank(reports: &mut [MapReport]) {
     reports.sort_by(|a, b| {
-        a.metrics
-            .rejected
-            .cmp(&b.metrics.rejected)
-            .then(
-                b.metrics
-                    .total_score
-                    .partial_cmp(&a.metrics.total_score)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+        a.metrics.rejected.cmp(&b.metrics.rejected).then(
+            b.metrics
+                .total_score
+                .partial_cmp(&a.metrics.total_score)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
     });
 }
 
@@ -890,7 +876,9 @@ pub fn eval_fit(
     let mut finals = Vec::new();
 
     for g in 0..games {
-        let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
+        let game_seed = seed
+            .wrapping_mul(0x9E3779B97F4A7C15)
+            .wrapping_add(g as u64 + 1);
         let map = crate::maps::MapSpec::default_map();
         let mut game = map.start_game(2, game_seed);
         let mut p1 = build_engine(3, 0, game_seed, weights);
@@ -1085,9 +1073,15 @@ pub fn paired_gate(
         let (e, o) = (sc[0] as f64 + sc[2] as f64, sc[1] as f64 + sc[3] as f64);
         (if a_even { e - o } else { o - e }) / 2.0
     };
-    let wins = |r: &[usize], a_even: bool| r.iter().enumerate()
-        .filter(|(i, &k)| k == 0 && (i % 2 == 0) == a_even).count() as f64;
-    let d: Vec<f64> = g1.iter().zip(&g2)
+    let wins = |r: &[usize], a_even: bool| {
+        r.iter()
+            .enumerate()
+            .filter(|(i, &k)| k == 0 && (i % 2 == 0) == a_even)
+            .count() as f64
+    };
+    let d: Vec<f64> = g1
+        .iter()
+        .zip(&g2)
         .map(|((s1, _), (s2, _))| (edge(s1, true) + edge(s2, false)) / 2.0)
         .collect();
     let n = d.len().max(2) as f64;
@@ -1095,7 +1089,11 @@ pub fn paired_gate(
     let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
     let wa: f64 = g1.iter().map(|(_, r)| wins(r, true)).sum::<f64>()
         + g2.iter().map(|(_, r)| wins(r, false)).sum::<f64>();
-    let wall: f64 = g1.iter().chain(&g2).map(|(_, r)| r.iter().filter(|&&k| k == 0).count() as f64).sum();
+    let wall: f64 = g1
+        .iter()
+        .chain(&g2)
+        .map(|(_, r)| r.iter().filter(|&&k| k == 0).count() as f64)
+        .sum();
     (mean, 1.96 * (var / n).sqrt(), wa / wall.max(1.0))
 }
 
@@ -1106,10 +1104,7 @@ fn arena_4p_games(
     seed: u64,
     max_moves: u32,
 ) -> Vec<(Vec<u8>, Vec<usize>)> {
-    assert!(
-        (2..=4).contains(&agents.len()),
-        "arena needs 2..=4 seats"
-    );
+    assert!((2..=4).contains(&agents.len()), "arena needs 2..=4 seats");
     let nthreads = worker_threads(games);
     let chunk = (games as usize).div_ceil(nthreads).max(1);
     let per_game: Vec<(Vec<u8>, Vec<usize>)> = std::thread::scope(|scope| {
@@ -1162,7 +1157,10 @@ fn standings(agents: &[Agent4p], per_game: &[(Vec<u8>, Vec<usize>)]) -> Vec<Agen
         .enumerate()
         .map(|(seat, a)| {
             let name = match a {
-                Agent4p::Puct(c) => format!("puct(sims={},depth={},child={})", c.sims, c.max_depth, c.max_children),
+                Agent4p::Puct(c) => format!(
+                    "puct(sims={},depth={},child={})",
+                    c.sims, c.max_depth, c.max_children
+                ),
                 Agent4p::Az { cfg, net } => format!(
                     "az(sims={},depth={},child={},a={:.2},{})",
                     cfg.sims,
@@ -1198,9 +1196,8 @@ fn play_arena_game(
         .iter()
         .enumerate()
         .map(|(i, a)| match a {
-            Agent4p::Puct(c) => {
-                Box::new(Puct::new(*c, seed ^ (0xA1 + i as u64 * 0x9E37))) as Box<dyn Strategy<TigrisAndEuphrates>>
-            }
+            Agent4p::Puct(c) => Box::new(Puct::new(*c, seed ^ (0xA1 + i as u64 * 0x9E37)))
+                as Box<dyn Strategy<TigrisAndEuphrates>>,
             Agent4p::Az { cfg, net } => Box::new(crate::az::AzAgent::new(
                 *cfg,
                 net.as_ref().map(|n| (**n).clone()),
@@ -1289,7 +1286,12 @@ pub enum Opponent {
 }
 
 /// Iterative-deepening alpha-beta over the engine evaluator (2p).
-pub(crate) fn build_engine(depth: u8, time_ms: u64, seed: u64, weights: EngineWeights) -> IterativeSearch<EngineEvaluator> {
+pub(crate) fn build_engine(
+    depth: u8,
+    time_ms: u64,
+    seed: u64,
+    weights: EngineWeights,
+) -> IterativeSearch<EngineEvaluator> {
     let opts = IterativeOptions::new()
         .with_countermoves()
         .with_countermove_history()
@@ -1362,7 +1364,11 @@ pub fn head_to_head_agent(
                     let start = t as usize * chunk;
                     let end = (start + chunk).min(games as usize);
                     (start..end)
-                        .map(|g| play_head_to_head_game(&map, a_kind, opponent, seed, max_moves, g as u32))
+                        .map(|g| {
+                            play_head_to_head_game(
+                                &map, a_kind, opponent, seed, max_moves, g as u32,
+                            )
+                        })
                         .collect::<Vec<f64>>()
                 })
             })
@@ -1413,7 +1419,9 @@ fn play_head_to_head_game(
     g: u32,
 ) -> f64 {
     let a_is_p1 = g % 2 == 0;
-    let game_seed = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(g as u64 + 1);
+    let game_seed = seed
+        .wrapping_mul(0x9E3779B97F4A7C15)
+        .wrapping_add(g as u64 + 1);
     let mut game = map.start_game(2, game_seed);
 
     let mut a: Box<dyn Strategy<TigrisAndEuphrates>> = match a_kind {
@@ -1499,7 +1507,11 @@ impl MatchResult {
             self.a_score() * 100.0,
             lo * 100.0,
             hi * 100.0,
-            if self.a_beats_b_significantly() { ", significant" } else { "" },
+            if self.a_beats_b_significantly() {
+                ", significant"
+            } else {
+                ""
+            },
             self.elo_a,
             self.elo_b,
             self.elo_a - self.elo_b
@@ -1546,19 +1558,43 @@ mod tests {
 
     #[test]
     fn selfplay_2p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 2, 7, 400, None, false);
+        let rec = play_game(
+            &MapSpec::default_map(),
+            &[fast_cfg()],
+            2,
+            7,
+            400,
+            None,
+            false,
+        );
         assert!(rec.moves > 0);
     }
 
     #[test]
     fn selfplay_3p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 3, 11, 400, None, false);
+        let rec = play_game(
+            &MapSpec::default_map(),
+            &[fast_cfg()],
+            3,
+            11,
+            400,
+            None,
+            false,
+        );
         assert!(rec.moves > 0);
     }
 
     #[test]
     fn selfplay_4p_terminates() {
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 42, 600, None, false);
+        let rec = play_game(
+            &MapSpec::default_map(),
+            &[fast_cfg()],
+            4,
+            42,
+            600,
+            None,
+            false,
+        );
         assert!(rec.moves > 0);
     }
 
@@ -1582,48 +1618,56 @@ mod tests {
     /// rate over a few dozen games cannot distinguish a real improvement from
     /// noise.
     #[test]
-fn head_to_head_reports_a_confidence_interval() {
-    let mk = |games: u32, a: u32, b: u32, d: u32| MatchResult {
-        games,
-        a_wins: a,
-        b_wins: b,
-        draws: d,
-        elo_a: 1500.0,
-        elo_b: 1500.0,
-    };
+    fn head_to_head_reports_a_confidence_interval() {
+        let mk = |games: u32, a: u32, b: u32, d: u32| MatchResult {
+            games,
+            a_wins: a,
+            b_wins: b,
+            draws: d,
+            elo_a: 1500.0,
+            elo_b: 1500.0,
+        };
 
-    // A dead heat must never read as a win, however many games.
-    let tie = mk(400, 200, 200, 0);
-    assert!(!tie.a_beats_b_significantly());
+        // A dead heat must never read as a win, however many games.
+        let tie = mk(400, 200, 200, 0);
+        assert!(!tie.a_beats_b_significantly());
 
-    // A narrow edge over few games must not read as a win either.
-    let noisy = mk(28, 16, 11, 1);
-    assert!(
-        !noisy.a_beats_b_significantly(),
-        "16-11-1 over 28 games must not be significant"
-    );
+        // A narrow edge over few games must not read as a win either.
+        let noisy = mk(28, 16, 11, 1);
+        assert!(
+            !noisy.a_beats_b_significantly(),
+            "16-11-1 over 28 games must not be significant"
+        );
 
-    // The same 57% edge over 400 games should be decisive.
-    let solid = mk(400, 232, 168, 0);
-    assert!(solid.a_beats_b_significantly());
+        // The same 57% edge over 400 games should be decisive.
+        let solid = mk(400, 232, 168, 0);
+        assert!(solid.a_beats_b_significantly());
 
-    // The interval must actually narrow as evidence accumulates.
-    let few = mk(28, 16, 11, 1).a_score_ci95();
-    let many = mk(400, 232, 168, 0).a_score_ci95();
-    assert!(
-        (many.1 - many.0) < (few.1 - few.0),
-        "wider sample must give a narrower interval"
-    );
+        // The interval must actually narrow as evidence accumulates.
+        let few = mk(28, 16, 11, 1).a_score_ci95();
+        let many = mk(400, 232, 168, 0).a_score_ci95();
+        assert!(
+            (many.1 - many.0) < (few.1 - few.0),
+            "wider sample must give a narrower interval"
+        );
 
-    // It must contain the point estimate.
-    let (lo, hi) = solid.a_score_ci95();
-    assert!(lo <= 0.58 && 0.58 <= hi, "CI {lo}..{hi} must contain 0.58");
-}
+        // It must contain the point estimate.
+        let (lo, hi) = solid.a_score_ci95();
+        assert!(lo <= 0.58 && 0.58 <= hi, "CI {lo}..{hi} must contain 0.58");
+    }
 
-#[test]
-fn gate_is_statistical() {
+    #[test]
+    fn gate_is_statistical() {
         // Too few games -> never rejected on fairness.
-        let rec = play_game(&MapSpec::default_map(), &[fast_cfg()], 4, 3, 200, None, false);
+        let rec = play_game(
+            &MapSpec::default_map(),
+            &[fast_cfg()],
+            4,
+            3,
+            200,
+            None,
+            false,
+        );
         let m = compute_metrics_with(&[rec], 4, Gate::default());
         assert!(!m.rejected, "gate must not reject below min games");
     }
@@ -1686,7 +1730,16 @@ fn gate_is_statistical() {
 
     #[test]
     fn seat_blocks_force_every_starter_once() {
-        let recs = evaluate_map(&MapSpec::default_map(), &[fast_cfg()], 4, 4, 5, 400, true, false);
+        let recs = evaluate_map(
+            &MapSpec::default_map(),
+            &[fast_cfg()],
+            4,
+            4,
+            5,
+            400,
+            true,
+            false,
+        );
         let starts: Vec<usize> = recs.iter().map(|r| r.start_seat).collect();
         assert_eq!(starts, vec![0, 1, 2, 3]);
     }
@@ -1839,7 +1892,12 @@ fn gate_is_statistical() {
             vec!["default", "twin-bends", "long-bend", "the-fork"]
         );
         for m in crate::maps::builtin_maps() {
-            assert!(m.is_playable(4).is_ok(), "{}: {:?}", m.name, m.is_playable(4));
+            assert!(
+                m.is_playable(4).is_ok(),
+                "{}: {:?}",
+                m.name,
+                m.is_playable(4)
+            );
             assert_eq!(m.geometry().pond_count, 1, "{}", m.name);
         }
     }

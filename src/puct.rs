@@ -8,14 +8,14 @@
 //!
 //! PRD refs: 003 §4–§7.
 
-#[cfg(target_arch = "wasm32")]
-use instant::Instant;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
 use crate::eval::{self, DomainEvaluator};
 use crate::game::{Action, Player, PlayerAction, Rng, TnEGame};
 use crate::solver::TigrisAndEuphrates;
+#[cfg(target_arch = "wasm32")]
+use instant::Instant;
 use minimax::{Game, Strategy};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Extra plies the search may run past a depth cap to finish an in-progress
 /// turn (PRD-AI-STRENGTH A1). Real turns are a couple of plies plus any
@@ -252,7 +252,11 @@ impl Puct {
             self.evaluator
                 .shallow_prior_weights(&arena[node_idx].state, &actions)
         } else {
-            eval::prior_weights(&arena[node_idx].state, &actions, &eval::PriorWeights::default())
+            eval::prior_weights(
+                &arena[node_idx].state,
+                &actions,
+                &eval::PriorWeights::default(),
+            )
         };
         let mut priors = eval::normalize_priors(&weights, self.config.epsilon);
 
@@ -281,7 +285,10 @@ impl Puct {
 
             // Keys computed once. The comparator used to rebuild a `Factor`
             // and hash it on *both* sides of every one of ~2000 comparisons.
-            let keys: Vec<u32> = actions.iter().map(|a| eval::Factor::from(a).key()).collect();
+            let keys: Vec<u32> = actions
+                .iter()
+                .map(|a| eval::Factor::from(a).key())
+                .collect();
             let mut order: Vec<usize> = (0..actions.len()).collect();
             order.sort_by(|&a, &b| {
                 priors[b]
@@ -757,7 +764,12 @@ mod bench {
         for sims in [400u32, 1500] {
             EXPANSIONS.store(0, std::sync::atomic::Ordering::Relaxed);
             let mut p = Puct::new(
-                PuctConfig { sims, max_depth: 6, max_children: 150, ..Default::default() },
+                PuctConfig {
+                    sims,
+                    max_depth: 6,
+                    max_children: 150,
+                    ..Default::default()
+                },
                 7,
             );
             let moves = 12;
@@ -778,14 +790,25 @@ mod bench {
 
         // select_child in isolation, on a synthetic tree.
         let mut p2 = Puct::new(
-            PuctConfig { sims: 8, max_depth: 6, max_children: 150, ..Default::default() },
+            PuctConfig {
+                sims: 8,
+                max_depth: 6,
+                max_children: 150,
+                ..Default::default()
+            },
             7,
         );
         let n_nodes = 400usize;
         let n_kids = 150usize;
         let mut arena: Vec<Node> = Vec::with_capacity(n_nodes);
         for i in 0..n_nodes {
-            let mut nd = Node::new(g.clone(), Player::Player1, i as u32 / n_kids as u32, NO_PARENT, i as u64);
+            let mut nd = Node::new(
+                g.clone(),
+                Player::Player1,
+                i as u32 / n_kids as u32,
+                NO_PARENT,
+                i as u64,
+            );
             nd.actions = vec![Action::Pass; n_kids];
             nd.priors = vec![1.0 / n_kids as f32; n_kids];
             nd.children = vec![usize::MAX; n_kids];
@@ -831,13 +854,23 @@ mod bench {
         let d_hash = t.elapsed();
         std::hint::black_box(acc2);
 
-        println!("PROFILE expand()           {:>8.2} us", d_exp.as_secs_f64() * 1e6 / exp_reps as f64);
-        println!("PROFILE state_hash()       {:>8.2} us", d_hash.as_secs_f64() * 1e6 / exp_reps as f64);
+        println!(
+            "PROFILE expand()           {:>8.2} us",
+            d_exp.as_secs_f64() * 1e6 / exp_reps as f64
+        );
+        println!(
+            "PROFILE state_hash()       {:>8.2} us",
+            d_hash.as_secs_f64() * 1e6 / exp_reps as f64
+        );
 
         let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / reps as f64;
         let per_sel = d_sel.as_secs_f64() * 1e6 / sel_reps as f64;
         println!("PROFILE prior_weights      {:>8.2} us", per(d_prior));
         println!("PROFILE +normalize        {:>8.2} us", per(d_norm));
-        println!("PROFILE select_child(150)  {:>8.3} us  x~3 levels = {:.2} us/sim", per_sel, per_sel * 3.0);
+        println!(
+            "PROFILE select_child(150)  {:>8.3} us  x~3 levels = {:.2} us/sim",
+            per_sel,
+            per_sel * 3.0
+        );
     }
 }

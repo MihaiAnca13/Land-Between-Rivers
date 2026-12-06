@@ -25,8 +25,8 @@ pub mod eval;
 pub mod features;
 pub mod gen;
 pub mod lbr;
-pub mod mapsearch;
 pub mod maps;
+pub mod mapsearch;
 pub mod nn;
 pub mod puct;
 pub mod replay;
@@ -112,7 +112,11 @@ fn main() {
                 "play: {players}p on map '{}', you are {me:?} (--seat {seat} is a 0-based index), \
                  {sims} sims/agent, seed {seed}, alpha={alpha}, net={}",
                 map.name,
-                if net.is_some() { net_path.as_str() } else { "(none)" }
+                if net.is_some() {
+                    net_path.as_str()
+                } else {
+                    "(none)"
+                }
             );
             visualizer::play_against(game, me, cfg, net, seed, map.name.clone());
         }
@@ -215,9 +219,7 @@ fn fresh_seed() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    nanos
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (std::process::id() as u64).rotate_left(32)
+    nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64).rotate_left(32)
 }
 
 #[cfg(feature = "game")]
@@ -324,8 +326,16 @@ fn cmd_selfplay(args: &[String]) {
     };
     let agents = vec![arena::Agent4p::Puct(cfg)];
     let finish_round = args.iter().any(|a| a == "--finish-round");
-    let records =
-        arena::evaluate_map(&map, &agents, players, games, seed, max_moves, true, finish_round);
+    let records = arena::evaluate_map(
+        &map,
+        &agents,
+        players,
+        games,
+        seed,
+        max_moves,
+        true,
+        finish_round,
+    );
     let metrics = arena::compute_metrics(&records, players);
 
     for (i, s) in records.iter().enumerate() {
@@ -339,8 +349,14 @@ fn cmd_selfplay(args: &[String]) {
         );
     }
     println!();
-    println!("win rate by seat: {:?}", &metrics.win_rate_by_seat[..players as usize]);
-    println!("avg score by seat: {:?}", &metrics.avg_score_by_seat[..players as usize]);
+    println!(
+        "win rate by seat: {:?}",
+        &metrics.win_rate_by_seat[..players as usize]
+    );
+    println!(
+        "avg score by seat: {:?}",
+        &metrics.avg_score_by_seat[..players as usize]
+    );
     println!(
         "avg moves={:.1} conflict_rate={:.2} monument_rate={:.2} runaway_rate={:.2}",
         metrics.avg_moves, metrics.conflict_rate, metrics.monument_rate, metrics.runaway_rate
@@ -500,7 +516,11 @@ fn cmd_arena4(args: &[String]) {
     let games = arg_u64(args, "--games", 40) as u32;
     let seed = arg_u64(args, "--seed", 7);
     let max_moves = arg_u64(args, "--max-moves", 600) as u32;
-    let seats_arg = arg_str(args, "--seats", "random,puct:400:6:100,puct:400:6:100,puct:400:6:100");
+    let seats_arg = arg_str(
+        args,
+        "--seats",
+        "random,puct:400:6:100,puct:400:6:100,puct:400:6:100",
+    );
 
     let agents: Vec<arena::Agent4p> = seats_arg
         .split(',')
@@ -512,7 +532,10 @@ fn cmd_arena4(args: &[String]) {
             } else if let Some(rest) = s.strip_prefix("puct") {
                 let parts: Vec<&str> = rest.trim_start_matches(':').split(':').collect();
                 let n = |i: usize, d: u32| {
-                    parts.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(d)
+                    parts
+                        .get(i)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(d)
                 };
                 // Optional 5th field selects the leaf evaluator:
                 // `incumbent` (default) or `tuned`.
@@ -559,7 +582,13 @@ fn cmd_arena4(args: &[String]) {
         };
         println!("  seat {i}: {d}");
     }
-    let res = arena::arena_4p(&maps::MapSpec::default_map(), games, &agents, seed, max_moves);
+    let res = arena::arena_4p(
+        &maps::MapSpec::default_map(),
+        games,
+        &agents,
+        seed,
+        max_moves,
+    );
     print!("{}", arena::arena_4p_summary(&res));
 }
 
@@ -662,7 +691,10 @@ fn cmd_tune(args: &[String]) {
         }
     }
 
-    println!("\nbest delta = {best_score:+.3}\n{}", eval::leaf_weights_literal(&best));
+    println!(
+        "\nbest delta = {best_score:+.3}\n{}",
+        eval::leaf_weights_literal(&best)
+    );
     if !out.is_empty() {
         let _ = std::fs::write(&out, eval::leaf_weights_literal(&best));
         println!("wrote {out}");
@@ -759,7 +791,11 @@ fn cmd_gen(args: &[String]) {
     // Any entry may carry `=alpha`. Repeating an entry up-weights it.
     let pool_arg = arg_str(args, "--pool", "self,heur");
     let mut opponents: Vec<gen::AgentSpec> = Vec::new();
-    for tok in pool_arg.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+    for tok in pool_arg
+        .split(',')
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+    {
         let (name, a) = match tok.split_once('=') {
             Some((n, v)) => (n.trim(), v.trim().parse::<f32>().ok()),
             None => (tok, None),
@@ -814,7 +850,11 @@ fn cmd_gen(args: &[String]) {
             })
         },
     };
-    let workers = if threads > 0 { threads } else { arena::worker_threads(games) };
+    let workers = if threads > 0 {
+        threads
+    } else {
+        arena::worker_threads(games)
+    };
     let pool_desc: Vec<String> = cfg
         .opponents
         .iter()
@@ -823,8 +863,15 @@ fn cmd_gen(args: &[String]) {
     println!(
         "gen: {} games, {}p, sims={}, depth={}, children={}, learner_alpha={:.2} x{} seats, \
          pool=[{}], workers={} -> {out}",
-        games, players, sims, depth, children, alpha, learner_seats,
-        pool_desc.join(" "), workers
+        games,
+        players,
+        sims,
+        depth,
+        children,
+        alpha,
+        learner_seats,
+        pool_desc.join(" "),
+        workers
     );
     let t = std::time::Instant::now();
     let (path, st) = gen::generate(&cfg, workers, &out).expect("gen");
@@ -866,18 +913,16 @@ fn parse_seat_agents(
     net: &Option<az::SharedNet>,
     net_b: &Option<az::SharedNet>,
 ) -> Vec<arena::Agent4p> {
-    let azcfg = |sims: u32, alpha: f32, depth: u32, children: usize, descend: bool| {
-        az::AzConfig {
-            sims,
-            alpha_policy: alpha,
-            alpha_value: alpha,
-            max_depth: depth,
-            max_children: children,
-            dirichlet_alpha: 0.0,
-            dirichlet_eps: 0.0,
-            descend_to_horizon: descend,
-            ..az::AzConfig::default()
-        }
+    let azcfg = |sims: u32, alpha: f32, depth: u32, children: usize, descend: bool| az::AzConfig {
+        sims,
+        alpha_policy: alpha,
+        alpha_value: alpha,
+        max_depth: depth,
+        max_children: children,
+        dirichlet_alpha: 0.0,
+        dirichlet_eps: 0.0,
+        descend_to_horizon: descend,
+        ..az::AzConfig::default()
     };
     seats_arg
         .split(',')
@@ -907,9 +952,7 @@ fn parse_seat_agents(
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(alpha);
                 let f = |i: usize| s.split(':').nth(i).map(|v| v.trim().to_string());
-                let desc = f(5)
-                    .map(|v| v != "0" && v != "no")
-                    .unwrap_or(descend);
+                let desc = f(5).map(|v| v != "0" && v != "no").unwrap_or(descend);
                 let av = f(6).and_then(|v| v.parse::<f32>().ok()).unwrap_or(a);
                 let src = match f(7).as_deref() {
                     Some("1") | Some("win") => az::ValueSource::Win,
@@ -941,7 +984,10 @@ fn parse_seat_agents(
             } else if let Some(rest) = s.strip_prefix("puct") {
                 let parts: Vec<&str> = rest.trim_start_matches(':').split(':').collect();
                 let n = |i: usize, d: u32| {
-                    parts.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(d)
+                    parts
+                        .get(i)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(d)
                 };
                 arena::Agent4p::Puct(puct::PuctConfig {
                     sims: n(0, sims),
@@ -981,14 +1027,17 @@ fn cmd_nnladder(args: &[String]) {
         eprintln!("unknown map '{map_name}'");
         std::process::exit(2);
     });
-    println!("seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>");
-    let agents: Vec<arena::Agent4p> =
-        parse_seat_agents(&seats_arg, sims, alpha, depth, children, descend, &net, &net_b);
+    println!(
+        "seat spec: az|heur:<sims>:<alpha>:<depth>:<children>, puct:<sims>:<depth>:<children>"
+    );
+    let agents: Vec<arena::Agent4p> = parse_seat_agents(
+        &seats_arg, sims, alpha, depth, children, descend, &net, &net_b,
+    );
     if agents.len() == 2 {
         // Two seat specs = paired gate: A,B,A,B and B,A,B,A on the same setups.
         let t = std::time::Instant::now();
-        let (edge, hw, wshare) = arena::paired_gate(
-            &map, games, &agents[0], &agents[1], seed, max_moves);
+        let (edge, hw, wshare) =
+            arena::paired_gate(&map, games, &agents[0], &agents[1], seed, max_moves);
         println!(
             "gate: {} setups x2  A-B score edge {:+.3} ± {:.3} (95%)  A win share {:.1}%  {}  ({:.1}s)",
             games, edge, hw, 100.0 * wshare,
@@ -997,15 +1046,14 @@ fn cmd_nnladder(args: &[String]) {
         );
         return;
     }
-    println!("nnladder: games={} seed={} net={}", games, seed, if net.is_some() { "yes" } else { "no" });
-    let t = std::time::Instant::now();
-    let res = arena::arena_4p(
-        &map,
+    println!(
+        "nnladder: games={} seed={} net={}",
         games,
-        &agents,
         seed,
-        max_moves,
+        if net.is_some() { "yes" } else { "no" }
     );
+    let t = std::time::Instant::now();
+    let res = arena::arena_4p(&map, games, &agents, seed, max_moves);
     print!("{}", arena::arena_4p_summary(&res));
     println!("({:.1}s)", t.elapsed().as_secs_f64());
 }
@@ -1109,8 +1157,14 @@ fn cmd_nnbench(args: &[String]) {
                 features::extract(&g, &mut f);
                 let mut s = nn::Scratch::default();
                 let o = n.forward(&f, &mut s);
-                println!("  net utility {:?}", o.utility.map(|v| (v * 1000.0).round() / 1000.0));
-                println!("  net win     {:?}", o.win.map(|v| (v * 1000.0).round() / 1000.0));
+                println!(
+                    "  net utility {:?}",
+                    o.utility.map(|v| (v * 1000.0).round() / 1000.0)
+                );
+                println!(
+                    "  net win     {:?}",
+                    o.win.map(|v| (v * 1000.0).round() / 1000.0)
+                );
                 println!("  net own_score {:.3}", o.own_score);
                 let mut scored: Vec<(f32, &game::Action)> = actions
                     .iter()
@@ -1127,7 +1181,8 @@ fn cmd_nnbench(args: &[String]) {
                 }
             }
             let w = eval::prior_weights(&g, &actions, &eval::PriorWeights::default());
-            let mut hs: Vec<(f32, &game::Action)> = actions.iter().zip(w.iter()).map(|(a, v)| (*v, a)).collect();
+            let mut hs: Vec<(f32, &game::Action)> =
+                actions.iter().zip(w.iter()).map(|(a, v)| (*v, a)).collect();
             hs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
             println!("  top 6 by hand-written prior:");
             for (v, a) in hs.iter().take(6) {
@@ -1173,7 +1228,11 @@ fn cmd_search_maps(args: &[String]) {
     );
     let t = std::time::Instant::now();
     let elites = mapsearch::search(iterations, players, seed);
-    println!("{} elites ({:.1}s)", elites.len(), t.elapsed().as_secs_f64());
+    println!(
+        "{} elites ({:.1}s)",
+        elites.len(),
+        t.elapsed().as_secs_f64()
+    );
     for e in elites.iter().take(top) {
         println!("  {}", mapsearch::describe(e));
     }
@@ -1298,14 +1357,7 @@ fn cmd_eval_maps(args: &[String]) {
 
     let seats_arg = arg_str(args, "--seats", &format!("az:{sims}"));
     let mut agents = parse_seat_agents(
-        &seats_arg,
-        sims,
-        alpha,
-        depth,
-        children,
-        descend,
-        &net,
-        &None,
+        &seats_arg, sims, alpha, depth, children, descend, &net, &None,
     );
     for a in &mut agents {
         if let arena::Agent4p::Az { cfg, .. } = a {
@@ -1363,7 +1415,10 @@ fn cmd_eval_maps(args: &[String]) {
     for spec in &specs {
         match spec.is_playable(players) {
             Ok(()) => {}
-            Err(e) => println!("  warning: {} is not playable at {}p: {}", spec.name, players, e),
+            Err(e) => println!(
+                "  warning: {} is not playable at {}p: {}",
+                spec.name, players, e
+            ),
         }
     }
 
@@ -1472,10 +1527,7 @@ fn cmd_why(path: &str, args: &[String]) {
         .map(|(i, _)| (i, weights[i]))
         .collect();
     cats.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    println!(
-        "\nheuristic catastrophe ranking ({} squares):",
-        cats.len()
-    );
+    println!("\nheuristic catastrophe ranking ({} squares):", cats.len());
     for (i, w) in cats.iter() {
         println!("  {w:8.3}  {:?}", legal[*i]);
     }
@@ -1494,8 +1546,16 @@ fn cmd_why(path: &str, args: &[String]) {
             probe.redeal_hidden(actor, &mut rng);
         }
         println!("\nhidden-hand deal used by the search:");
-        for p in [Player::Player1, Player::Player2, Player::Player3, Player::Player4] {
-            if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
+        for p in [
+            Player::Player1,
+            Player::Player2,
+            Player::Player3,
+            Player::Player4,
+        ] {
+            if p.index()
+                .map(|i| i >= game.num_players as usize)
+                .unwrap_or(true)
+            {
                 continue;
             }
             let sampled = probe.players.get(p);
@@ -1503,8 +1563,14 @@ fn cmd_why(path: &str, args: &[String]) {
             println!(
                 "  {:?}: sampled R{} B{} G{} K{}   real R{} B{} G{} K{}",
                 p,
-                sampled.hand_red, sampled.hand_blue, sampled.hand_green, sampled.hand_black,
-                real.hand_red, real.hand_blue, real.hand_green, real.hand_black
+                sampled.hand_red,
+                sampled.hand_blue,
+                sampled.hand_green,
+                sampled.hand_black,
+                real.hand_red,
+                real.hand_blue,
+                real.hand_green,
+                real.hand_black
             );
         }
     }
@@ -1610,8 +1676,15 @@ fn cmd_why(path: &str, args: &[String]) {
                 netv = o.utility[actor.index().unwrap_or(0)];
             }
         }
-        let blend = if netv.is_nan() { heur } else { a * netv + (1.0 - a) * heur };
-        println!("  {blend:7.3} {heur:7.3} {netv:7.3}  {:?}", res.root_actions[j]);
+        let blend = if netv.is_nan() {
+            heur
+        } else {
+            a * netv + (1.0 - a) * heur
+        };
+        println!(
+            "  {blend:7.3} {heur:7.3} {netv:7.3}  {:?}",
+            res.root_actions[j]
+        );
     }
 
     assert!(res.visits.len() == res.root_actions.len());
@@ -1684,7 +1757,10 @@ fn inspect_dump(path: &str) {
         Player::Player3,
         Player::Player4,
     ] {
-        if p.index().map(|i| i >= game.num_players as usize).unwrap_or(true) {
+        if p.index()
+            .map(|i| i >= game.num_players as usize)
+            .unwrap_or(true)
+        {
             continue;
         }
         let ps = game.players.get(p);

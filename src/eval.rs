@@ -3,7 +3,7 @@
 //!
 //! PRD refs: 003 §2 (factorization), §3 (priors), §6 (evaluator).
 
-use crate::game::{Action, Bitboard, Leader, Player, Pos, TileType, Tiles, TnEGame, W, H};
+use crate::game::{Action, Bitboard, Leader, Player, Pos, TileType, Tiles, TnEGame, H, W};
 
 /// Index into the `[red, blue, green, black]` arrays the game stores scores in.
 fn colour_index(l: Leader) -> usize {
@@ -372,18 +372,14 @@ pub const TUNED: LeafWeights = LeafWeights {
 /// `PlayerState::get_eval`, which now delegates here with the default weights.
 pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
     let ps = state.players.get(player);
-    let min_colour = *[
-        ps.score_red, ps.score_blue, ps.score_green, ps.score_black,
-    ]
-    .iter()
-    .min()
-    .unwrap_or(&0);
-    let max_colour = *[
-        ps.score_red, ps.score_blue, ps.score_green, ps.score_black,
-    ]
-    .iter()
-    .max()
-    .unwrap_or(&0);
+    let min_colour = *[ps.score_red, ps.score_blue, ps.score_green, ps.score_black]
+        .iter()
+        .min()
+        .unwrap_or(&0);
+    let max_colour = *[ps.score_red, ps.score_blue, ps.score_green, ps.score_black]
+        .iter()
+        .max()
+        .unwrap_or(&0);
 
     let min_score = ps.calculate_score() as f32;
     let mut s = w.min_score * min_score;
@@ -439,8 +435,7 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
                 };
                 s += w.colour_tiles * tiles as f32;
                 if leader == Leader::Green {
-                    s += w.green_treasure
-                        * (kingdom & state.board.treasures).count_ones() as f32;
+                    s += w.green_treasure * (kingdom & state.board.treasures).count_ones() as f32;
                 }
             }
         }
@@ -477,7 +472,9 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
     }
 
     for m in &state.monuments {
-        let kingdom = state.board.find_kingdom_map_fast(m.pos_top_left, connectable);
+        let kingdom = state
+            .board
+            .find_kingdom_map_fast(m.pos_top_left, connectable);
         for l in m.monument_type.unpack() {
             if let Some(pos) = ps.get_leader(l) {
                 if kingdom.get(pos) {
@@ -605,8 +602,11 @@ impl From<&Action> for Factor {
                     (TileType::Green, t.green),
                     (TileType::Black, t.black),
                 ];
-                let non_zero: Vec<(TileType, u8)> =
-                    singles.iter().filter(|(_, n)| *n > 0).map(|(c, n)| (*c, *n)).collect();
+                let non_zero: Vec<(TileType, u8)> = singles
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(c, n)| (*c, *n))
+                    .collect();
                 match non_zero.as_slice() {
                     [(c, n)] => Factor {
                         kind: ActionKind::ReplaceTile,
@@ -759,11 +759,7 @@ impl DomainEvaluator {
                 Some(self.raw_utility(&child, actor))
             })
             .collect();
-        let min = raw
-            .iter()
-            .flatten()
-            .copied()
-            .fold(f32::INFINITY, f32::min);
+        let min = raw.iter().flatten().copied().fold(f32::INFINITY, f32::min);
         let min = if min.is_finite() { min } else { 0.0 };
         raw.into_iter()
             .map(|r| match r {
@@ -783,11 +779,11 @@ impl DomainEvaluator {
 #[derive(Clone, Copy, Debug)]
 pub struct PriorWeights {
     // PlaceTile
-    pub tile_base: f32,             // 10.0
-    pub tile_our_kingdom: f32,      // 8.0
-    pub tile_weak_color: f32,       // 8.0
-    pub tile_opp_denial: f32,       // 1.0
-    pub tile_red_bonus: f32,        // 1.0 (temple utility)
+    pub tile_base: f32,        // 10.0
+    pub tile_our_kingdom: f32, // 8.0
+    pub tile_weak_color: f32,  // 8.0
+    pub tile_opp_denial: f32,  // 1.0
+    pub tile_red_bonus: f32,   // 1.0 (temple utility)
 
     // PlaceLeader
     pub leader_base: f32,           // 4.0
@@ -797,31 +793,31 @@ pub struct PriorWeights {
     pub leader_kingdom_size: f32,   // 0.2 per cell
 
     // WithdrawLeader
-    pub withdraw: f32,              // -5.0
+    pub withdraw: f32, // -5.0
 
     // PlaceCatastrophe
-    pub catastrophe_base: f32,           // 0.0: a catastrophe earns prior only through its effect
-    pub catastrophe_split: f32,          // 1.0 per tile cut off from a leader
+    pub catastrophe_base: f32, // 0.0: a catastrophe earns prior only through its effect
+    pub catastrophe_split: f32, // 1.0 per tile cut off from a leader
     /// Breaking the last temple supporting a leader removes that leader.
     /// Applied positively to an opponent's leader and negatively to our own.
-    pub catastrophe_leader_kill: f32,    // 10.0
+    pub catastrophe_leader_kill: f32, // 10.0
     /// Per opposing kingdom whose frontier this square removes.
     pub catastrophe_enemy_frontier: f32, // 1.0
     /// Penalty for wasting a square our own kingdom could still score on.
-    pub catastrophe_own_frontier: f32,   // -0.5
+    pub catastrophe_own_frontier: f32, // -0.5
 
     // Treasures & monuments
-    pub take_treasure: f32,         // 8.0
-    pub build_monument: f32,        // 5.0
-    pub decline_monument: f32,      // -1.0
+    pub take_treasure: f32,    // 8.0
+    pub build_monument: f32,   // 5.0
+    pub decline_monument: f32, // -1.0
 
     // Catch-alls
-    pub replace_tile: f32,          // 0.5
-    pub pass_value: f32,            // -2.0
+    pub replace_tile: f32, // 0.5
+    pub pass_value: f32,   // -2.0
 
     // Prior on moves that start a conflict, per point of expected margin
     // (base + matching tiles in hand, mine minus theirs). 0 = off.
-    pub attack_odds: f32,           // 0.0
+    pub attack_odds: f32, // 0.0
 }
 
 impl Default for PriorWeights {
@@ -869,13 +865,14 @@ impl PriorWeights {
             if pair.is_empty() {
                 continue;
             }
-            let (k, v) = pair.split_once('=').ok_or_else(|| {
-                format!("expected key=value, got '{pair}'")
-            })?;
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("expected key=value, got '{pair}'"))?;
             let k = k.trim();
-            let v: f32 = v.trim().parse().map_err(|_| {
-                format!("invalid f32 for key '{k}': '{v}'")
-            })?;
+            let v: f32 = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid f32 for key '{k}': '{v}'"))?;
             let slot = match k {
                 "tile_base" => &mut out.tile_base,
                 "tile_our_kingdom" => &mut out.tile_our_kingdom,
@@ -973,16 +970,13 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
             .find(|(kp, _)| *kp == p)
             .and_then(|(_, ks)| ks.iter().find(|(kl, _)| *kl == l).map(|(_, k)| *k))
     };
-    let opponent_kingdom_touching =
-        |_pos: Pos, neigh: Bitboard| -> Option<Player> {
-            kingdoms
-                .iter()
-                .filter(|(kp, _)| *kp != actor)
-                .find(|(_, ks)| {
-                    ks.iter().any(|(_, k)| (neigh & *k).count_ones() > 0)
-                })
-                .map(|(kp, _)| *kp)
-        };
+    let opponent_kingdom_touching = |_pos: Pos, neigh: Bitboard| -> Option<Player> {
+        kingdoms
+            .iter()
+            .filter(|(kp, _)| *kp != actor)
+            .find(|(_, ks)| ks.iter().any(|(_, k)| (neigh & *k).count_ones() > 0))
+            .map(|(kp, _)| *kp)
+    };
 
     let mut placement_cache: Vec<(Pos, Bitboard)> = Vec::new();
     actions
@@ -996,8 +990,8 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     // denial of an opponent's score.
                     let leader = tile_type.as_leader_via_type();
                     let neighbours = pos.neighbors();
-                    let our_kingdom = kingdom_of(actor, leader)
-                        .filter(|k| (neighbours & *k).count_ones() > 0);
+                    let our_kingdom =
+                        kingdom_of(actor, leader).filter(|k| (neighbours & *k).count_ones() > 0);
 
                     let our_score = leader_score(ps, tile_type);
                     w += pw.tile_base;
@@ -1011,14 +1005,18 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     if let Some(opp) = opponent_kingdom_touching(pos, neighbours) {
                         let _ = opp;
                         w += pw.tile_opp_denial;
-                        if pw.attack_odds != 0.0 { w += pw.attack_odds * attack_margin(state, *a, actor); }
+                        if pw.attack_odds != 0.0 {
+                            w += pw.attack_odds * attack_margin(state, *a, actor);
+                        }
                     }
                     if tile_type == TileType::Red {
                         w += pw.tile_red_bonus; // temple utility (leader support/defence)
                     }
                 }
                 Action::PlaceLeader { pos, leader } => {
-                    if pw.attack_odds != 0.0 { w += pw.attack_odds * attack_margin(state, *a, actor); }
+                    if pw.attack_odds != 0.0 {
+                        w += pw.attack_odds * attack_margin(state, *a, actor);
+                    }
                     if ps.get_leader(leader).is_some() {
                         w += pw.leader_already_placed;
                     } else {
@@ -1069,7 +1067,8 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                                 }
                                 let now = state.board.find_kingdom_map_fast(lp, after);
                                 // -1: the catastrophe square itself is not a cut.
-                                let cut = before.count_ones() as f32 - now.count_ones() as f32 - 1.0;
+                                let cut =
+                                    before.count_ones() as f32 - now.count_ones() as f32 - 1.0;
                                 w += sign * cut * pw.catastrophe_split;
                             }
                         }
@@ -1088,7 +1087,8 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                                 };
                                 let adjacent = leader_pos.neighbors().get(pos);
                                 if adjacent
-                                    && (leader_pos.neighbors() & state.board.red_tiles).count_ones() == 1
+                                    && (leader_pos.neighbors() & state.board.red_tiles).count_ones()
+                                        == 1
                                 {
                                     if owner == actor {
                                         w -= pw.catastrophe_leader_kill;
@@ -1169,7 +1169,11 @@ fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
     }
     let c = match (&child.internal_conflict, &child.external_conflict) {
         (Some(c), _) => *c,
-        (None, Some(e)) => match e.conflicts.iter().find(|c| c.attacker == actor || c.defender == actor) {
+        (None, Some(e)) => match e
+            .conflicts
+            .iter()
+            .find(|c| c.attacker == actor || c.defender == actor)
+        {
             Some(c) => *c,
             None => return 0.0,
         },
@@ -1187,7 +1191,11 @@ fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
     };
     let att = c.attacker_base_strength as f32 + hand(c.attacker);
     let def = c.defender_base_strength as f32 + hand(c.defender);
-    let m = if c.attacker == actor { att - def - 1.0 } else { def - att };
+    let m = if c.attacker == actor {
+        att - def - 1.0
+    } else {
+        def - att
+    };
     m.clamp(-4.0, 4.0)
 }
 
@@ -1232,11 +1240,36 @@ pub fn normalize_priors(weights: &[f32], epsilon: f32) -> Vec<f32> {
 /// Compatibility helper: build a `Tiles` from a single colour count.
 pub fn tiles_of(t: TileType, n: u8) -> Tiles {
     match t {
-        TileType::Red => Tiles { red: n, black: 0, green: 0, blue: 0 },
-        TileType::Black => Tiles { red: 0, black: n, green: 0, blue: 0 },
-        TileType::Green => Tiles { red: 0, black: 0, green: n, blue: 0 },
-        TileType::Blue => Tiles { red: 0, black: 0, green: 0, blue: n },
-        TileType::Empty => Tiles { red: 0, black: 0, green: 0, blue: 0 },
+        TileType::Red => Tiles {
+            red: n,
+            black: 0,
+            green: 0,
+            blue: 0,
+        },
+        TileType::Black => Tiles {
+            red: 0,
+            black: n,
+            green: 0,
+            blue: 0,
+        },
+        TileType::Green => Tiles {
+            red: 0,
+            black: 0,
+            green: n,
+            blue: 0,
+        },
+        TileType::Blue => Tiles {
+            red: 0,
+            black: 0,
+            green: 0,
+            blue: n,
+        },
+        TileType::Empty => Tiles {
+            red: 0,
+            black: 0,
+            green: 0,
+            blue: 0,
+        },
     }
 }
 
@@ -1344,7 +1377,11 @@ mod tests {
     fn catastrophe_prior_rewards_splitting_a_kingdom() {
         let mut game = MapSpec::default_map().start_game(2, 0);
         let actor = game.next_player();
-        let enemy = if actor == Player::Player1 { Player::Player2 } else { Player::Player1 };
+        let enemy = if actor == Player::Player1 {
+            Player::Player2
+        } else {
+            Player::Player1
+        };
         // Row 7: L T B B B B, with a second temple under the leader so the
         // catastrophe cannot kill it. Cutting at (7,3) strands (7,4..6).
         let leader = pos!(7, 1);
@@ -1360,6 +1397,9 @@ mod tests {
         let split = Action::PlaceCatastrophe(pos!(7, 3));
         let tail = Action::PlaceCatastrophe(pos!(7, 6));
         let w = prior_weights(&game, &[split, tail], &pw);
-        assert!((w[0] - w[1] - 3.0 * pw.catastrophe_split).abs() < 1e-6, "{w:?}");
+        assert!(
+            (w[0] - w[1] - 3.0 * pw.catastrophe_split).abs() < 1e-6,
+            "{w:?}"
+        );
     }
 }

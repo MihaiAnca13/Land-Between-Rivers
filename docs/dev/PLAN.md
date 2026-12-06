@@ -272,7 +272,7 @@ is the only lever that addresses the actual constraint.
 - [x] N6 `nnladder` — 4p strength gate with two weight files on the board at once.
 - [x] N7 First iteration trained and measured. **Result: the network is weaker
       than the hand-written evaluator at 4 000 games, so the shipped agent uses
-      the evaluator.** Full evidence in [`neural-agent.md`](neural-agent.md).
+      the evaluator.** Full evidence in [`neural-agent.md`](../neural-agent.md).
 - [x] N8 First long run (2026-10-11): ~6 h, 12 000 games, 4 iterations, with
       TD(λ) targets and a league of opponents. **The network overtook the
       hand-written evaluator** — ~+0.4 mean score per seat and 0.25 rank
@@ -884,7 +884,7 @@ Promotion run complete.
       command.
 - [~] Record the harness numbers in `docs/` with seeds and budgets so the claim
       is reproducible. Control run 1 is recorded above; the harness method is
-      in [`map-harness.md`](map-harness.md).
+      in [`map-harness.md`](../map-harness.md).
 
 ## Non-goals for this phase
 

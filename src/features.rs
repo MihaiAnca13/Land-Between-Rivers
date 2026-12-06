@@ -10,9 +10,7 @@
 //! what a feature means; only the architecture has to be mirrored, and that is
 //! written into the weight file header.
 
-use crate::game::{
-    Leader, MonumentType, Player, PlayerAction, Pos, TnEGame, TileType, H, W,
-};
+use crate::game::{Leader, MonumentType, Player, PlayerAction, Pos, TileType, TnEGame, H, W};
 
 /// Board cells, plus one slot for "this action has no position".
 pub const NPOS: usize = W * H + 1;
@@ -153,7 +151,11 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
                 (TileType::Green, t.green),
                 (TileType::Black, t.black),
             ];
-            let nz: Vec<(TileType, u8)> = singles.iter().filter(|(_, n)| *n > 0).map(|(c, n)| (*c, *n)).collect();
+            let nz: Vec<(TileType, u8)> = singles
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(c, n)| (*c, *n))
+                .collect();
             let (c, m) = match nz.as_slice() {
                 [(c, n)] => (Some(*c), *n),
                 _ => (None, t.red + t.blue + t.green + t.black),
@@ -238,7 +240,9 @@ fn build_cache(state: &TnEGame) -> BoardCache {
         .map(|m| {
             (
                 m.monument_type,
-                state.board.find_kingdom_map_fast(m.pos_top_left, connectable),
+                state
+                    .board
+                    .find_kingdom_map_fast(m.pos_top_left, connectable),
             )
         })
         .collect();
@@ -292,14 +296,9 @@ fn leader_info_for(state: &TnEGame, cache: &BoardCache, seat: usize, leader: Lea
         info.kingdom_size = k.map.count_ones() as f32;
         info.own_tiles = (k.map & own_bitboard).count_ones() as f32;
         info.treasures = (k.map & state.board.treasures).count_ones() as f32;
-        for holder in [
-            k.red_leader,
-            k.blue_leader,
-            k.green_leader,
-            k.black_leader,
-        ]
-        .into_iter()
-        .flatten()
+        for holder in [k.red_leader, k.blue_leader, k.green_leader, k.black_leader]
+            .into_iter()
+            .flatten()
         {
             if holder.0.index() != Some(seat) {
                 info.enemy_leaders += 1.0;
@@ -340,10 +339,18 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     let bag = state.bag();
     let bag_total = bag.sum().max(1) as f32;
     // Tiles `me` cannot see, in hand-feature order (red, blue, green, black).
-    let mut unseen = [bag.red as f32, bag.blue as f32, bag.green as f32, bag.black as f32];
+    let mut unseen = [
+        bag.red as f32,
+        bag.blue as f32,
+        bag.green as f32,
+        bag.black as f32,
+    ];
     for i in (0..n).filter(|&i| i != me_i) {
         let p = &state.players.0[i];
-        for (u, h) in unseen.iter_mut().zip([p.hand_red, p.hand_blue, p.hand_green, p.hand_black]) {
+        for (u, h) in unseen
+            .iter_mut()
+            .zip([p.hand_red, p.hand_blue, p.hand_green, p.hand_black])
+        {
             *u += h as f32;
         }
     }
@@ -394,7 +401,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
         leader_info_for(state, &cache, me_i, Leader::Black),
     ];
     for i in 0..4 {
-        push(if my_leader_info[i].present { 1.0 } else { -1.0 }, out, &mut k);
+        push(
+            if my_leader_info[i].present { 1.0 } else { -1.0 },
+            out,
+            &mut k,
+        );
     }
     for i in 0..4 {
         push(sc(my_leader_info[i].adj_own, 4.0), out, &mut k);
@@ -424,8 +435,16 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
             }
         }
         let others = if n > 1 { n - 1 } else { 1 };
-        push(sc((my_scores[c] as f32 - sum / others as f32) / 6.0, 1.0), out, &mut k);
-        push(sc((my_scores[c] as f32 - best as f32) / 6.0, 1.0), out, &mut k);
+        push(
+            sc((my_scores[c] as f32 - sum / others as f32) / 6.0, 1.0),
+            out,
+            &mut k,
+        );
+        push(
+            sc((my_scores[c] as f32 - best as f32) / 6.0, 1.0),
+            out,
+            &mut k,
+        );
     }
     let mut best_opp_calc = i16::MIN;
     let mut best_opp_min = i16::MIN;
@@ -442,8 +461,19 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
             best_opp_min = m;
         }
     }
-    push(sc((my.calculate_score() as i16 - best_opp_calc) as f32 / 4.0, 1.0), out, &mut k);
-    push(sc((my_min as i16 - best_opp_min) as f32 / 4.0, 1.0), out, &mut k);
+    push(
+        sc(
+            (my.calculate_score() as i16 - best_opp_calc) as f32 / 4.0,
+            1.0,
+        ),
+        out,
+        &mut k,
+    );
+    push(
+        sc((my_min as i16 - best_opp_min) as f32 / 4.0, 1.0),
+        out,
+        &mut k,
+    );
     push(sc((my_max - my_min) as f32, 12.0), out, &mut k);
 
     // --- block 5: opponents ----------------------------------------------
@@ -480,7 +510,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
         // Opponent hand colours are hidden: feed the expected count given the
         // tiles `me` cannot see, so the net never learns to rely on them.
         for c in unseen {
-            push(sc(ps.hand_sum() as f32 * c / unseen_total, 6.0), out, &mut k);
+            push(
+                sc(ps.hand_sum() as f32 * c / unseen_total, 6.0),
+                out,
+                &mut k,
+            );
         }
         push(sc(ps.hand_sum() as f32, 24.0), out, &mut k);
         let infos: [LeaderInfo; 4] = [
@@ -516,11 +550,31 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     push(bag.black as f32 / bag_total, out, &mut k);
 
     // --- block 7: board ---------------------------------------------------
-    push(sc(state.board.treasures.count_ones() as f32, 10.0), out, &mut k);
-    push(sc(state.board.red_tiles.count_ones() as f32, 70.0), out, &mut k);
-    push(sc(state.board.blue_tiles.count_ones() as f32, 45.0), out, &mut k);
-    push(sc(state.board.green_tiles.count_ones() as f32, 40.0), out, &mut k);
-    push(sc(state.board.black_tiles.count_ones() as f32, 40.0), out, &mut k);
+    push(
+        sc(state.board.treasures.count_ones() as f32, 10.0),
+        out,
+        &mut k,
+    );
+    push(
+        sc(state.board.red_tiles.count_ones() as f32, 70.0),
+        out,
+        &mut k,
+    );
+    push(
+        sc(state.board.blue_tiles.count_ones() as f32, 45.0),
+        out,
+        &mut k,
+    );
+    push(
+        sc(state.board.green_tiles.count_ones() as f32, 40.0),
+        out,
+        &mut k,
+    );
+    push(
+        sc(state.board.black_tiles.count_ones() as f32, 40.0),
+        out,
+        &mut k,
+    );
     push(sc(state.monuments.len() as f32, 6.0), out, &mut k);
     push(sc(state.available_monuments.len() as f32, 6.0), out, &mut k);
     push(sc(state.board.river.count_ones() as f32, 60.0), out, &mut k);
@@ -541,23 +595,41 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     // The conflict being decided right now: a revolt, or the war colour whose
     // support is being added. Strength = base (temples / kingdom tiles) +
     // committed support, which is exactly what the rules compare.
-    let active = state.internal_conflict.or_else(|| match (&state.external_conflict, pa) {
-        (Some(ec), PlayerAction::AddSupport(t)) => {
-            ec.conflicts.iter().find(|c| c.conflict_leader.as_tile_type() == t).copied()
-        }
-        _ => None,
-    });
+    let active = state
+        .internal_conflict
+        .or_else(|| match (&state.external_conflict, pa) {
+            (Some(ec), PlayerAction::AddSupport(t)) => ec
+                .conflicts
+                .iter()
+                .find(|c| c.conflict_leader.as_tile_type() == t)
+                .copied(),
+            _ => None,
+        });
     if let Some(c) = active {
         let i_am_attacker = c.attacker == me;
         let (my_base, my_sup, their_base, their_sup) = if i_am_attacker {
-            (c.attacker_base_strength, c.attacker_support, c.defender_base_strength, c.defender_support)
+            (
+                c.attacker_base_strength,
+                c.attacker_support,
+                c.defender_base_strength,
+                c.defender_support,
+            )
         } else {
-            (c.defender_base_strength, c.defender_support, c.attacker_base_strength, c.attacker_support)
+            (
+                c.defender_base_strength,
+                c.defender_support,
+                c.attacker_base_strength,
+                c.attacker_support,
+            )
         };
         let mine = (my_base + my_sup) as f32;
         let theirs = (their_base + their_sup) as f32;
         // Ties go to the defender.
-        let ahead = if i_am_attacker { mine > theirs } else { mine >= theirs };
+        let ahead = if i_am_attacker {
+            mine > theirs
+        } else {
+            mine >= theirs
+        };
         push(if i_am_attacker { 1.0 } else { -1.0 }, out, &mut k);
         push(sc(my_base as f32, 10.0), out, &mut k);
         push(sc(their_base as f32, 10.0), out, &mut k);
@@ -565,7 +637,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
         push(sc(their_sup as f32, 10.0), out, &mut k);
         push(sc(mine - theirs, 6.0), out, &mut k);
         push(if ahead { 1.0 } else { -1.0 }, out, &mut k);
-        push(colour_idx(Some(c.conflict_leader.as_tile_type())) as f32 / 4.0 - 0.5, out, &mut k);
+        push(
+            colour_idx(Some(c.conflict_leader.as_tile_type())) as f32 / 4.0 - 0.5,
+            out,
+            &mut k,
+        );
     } else {
         for _ in 0..8 {
             push(0.0, out, &mut k);
@@ -587,7 +663,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
         push(sc(mine, 4.0), out, &mut k);
         push(sc(theirs, 4.0), out, &mut k);
         push(sc(mine - theirs, 4.0), out, &mut k);
-        push(colour_idx(Some(ec.unification_tile_type)) as f32 / 4.0 - 0.5, out, &mut k);
+        push(
+            colour_idx(Some(ec.unification_tile_type)) as f32 / 4.0 - 0.5,
+            out,
+            &mut k,
+        );
     } else {
         for _ in 0..5 {
             push(0.0, out, &mut k);
@@ -601,7 +681,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     for i in 0..4 {
         push(if i == me_i { 1.0 } else { 0.0 }, out, &mut k);
     }
-    push(if me == state.start_player { 1.0 } else { -1.0 }, out, &mut k);
+    push(
+        if me == state.start_player { 1.0 } else { -1.0 },
+        out,
+        &mut k,
+    );
     let standings = state.standings();
     let rank = standings
         .iter()
@@ -629,15 +713,10 @@ fn opponent_calc_score(state: &TnEGame, seat: usize) -> u8 {
 #[inline]
 fn opponent_min_colour(state: &TnEGame, seat: usize) -> u8 {
     let ps = &state.players.0[seat];
-    *[
-        ps.score_red,
-        ps.score_blue,
-        ps.score_green,
-        ps.score_black,
-    ]
-    .iter()
-    .min()
-    .unwrap_or(&0)
+    *[ps.score_red, ps.score_blue, ps.score_green, ps.score_black]
+        .iter()
+        .min()
+        .unwrap_or(&0)
 }
 
 #[cfg(test)]
@@ -676,7 +755,11 @@ mod tests {
         use crate::game::{Conflict, Player};
         let mut g = MapSpec::default_map().start_game(2, 11);
         let me = g.next_player();
-        let other = if me == Player::Player1 { Player::Player2 } else { Player::Player1 };
+        let other = if me == Player::Player1 {
+            Player::Player2
+        } else {
+            Player::Player1
+        };
         let revolt = |att_base, def_base, def_sup| Conflict {
             is_internal: true,
             conflict_leader: Leader::Red,

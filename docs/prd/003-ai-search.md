@@ -109,7 +109,7 @@ of the current baseline, not the target.
 - A23: Output normalised to `[0,1]^P` via a monotone squash (e.g. logistic on
   the difference from the field mean). Must be **personality-free**: same
   weights for all seats (per-seat weights MAY be supplied for validation in
-  [004](map-evaluation.md)).
+  [004](004-map-evaluation.md)).
 
 ## 7. Budgets & determinism
 
@@ -128,7 +128,7 @@ of the current baseline, not the target.
 
 - A28: A `head_to_head` CLI runs PUCT vs legacy `Negamax<Evaluator>` with seat
   rotation and seeds; reports win rate + Elo delta.
-- A29: Acceptance AC-5 in [000](overview.md).
+- A29: Acceptance AC-5 in [000](000-overview.md).
 
 ## 9. Open questions
 

@@ -219,9 +219,7 @@ impl MapSpec {
         }
         let edge = temples
             .iter()
-            .filter(|p| {
-                p.x == 0 || p.x + 1 == h || p.y == 0 || p.y + 1 == w
-            })
+            .filter(|p| p.x == 0 || p.x + 1 == h || p.y == 0 || p.y + 1 == w)
             .count();
 
         MapGeometry {
@@ -443,8 +441,7 @@ impl MapGeometry {
         let spread_target = 1.0 - ((self.mean_temple_nn - 5.0).abs() / 5.0).clamp(0.0, 1.0);
         let temple_slots = (self.min_temple_slots as f64 / 3.0).min(1.0);
         let connectivity = 1.0
-            - (self.land_components_without_temple as f64
-                / self.land_components.max(1) as f64)
+            - (self.land_components_without_temple as f64 / self.land_components.max(1) as f64)
                 .min(1.0);
         let span = self.width as f64 + self.height as f64;
         let water = self.river_cells as f64;
@@ -790,9 +787,14 @@ fn thin_ponds(rng: &mut Rng, river: &mut Bitboard, w: u8, h: u8) {
         let block = blocks[rng.below(blocks.len() as u64) as usize];
         let before = components(river, w, h).len();
         let mut order: Vec<Pos> = block.to_vec();
-        order.sort_by_key(|p| std::cmp::Reverse(
-            neighbours(*p, w, h).iter().filter(|n| river.get(**n)).count(),
-        ));
+        order.sort_by_key(|p| {
+            std::cmp::Reverse(
+                neighbours(*p, w, h)
+                    .iter()
+                    .filter(|n| river.get(**n))
+                    .count(),
+            )
+        });
         let mut removed = false;
         for p in order {
             river.reset(p);
@@ -834,13 +836,7 @@ fn adjacent_to_river(river: &Bitboard, p: Pos, w: u8, h: u8) -> bool {
 /// Shortest open-land path from an edge cell to a cell adjacent to the river.
 /// Intermediate cells stay clear of the water so the branch does not run
 /// alongside the course; the final cell is the junction.
-fn bfs_to_river(
-    river: &Bitboard,
-    start: Pos,
-    w: u8,
-    h: u8,
-    rng: &mut Rng,
-) -> Option<Vec<Pos>> {
+fn bfs_to_river(river: &Bitboard, start: Pos, w: u8, h: u8, rng: &mut Rng) -> Option<Vec<Pos>> {
     let idx = |p: Pos| p.x as usize * 16 + p.y as usize;
     let mut parent: Vec<Option<Pos>> = vec![None; 176];
     let mut seen = vec![false; 176];

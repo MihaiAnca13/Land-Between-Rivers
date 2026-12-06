@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::game::{
     Action, Bitboard, Leader, MonumentType, Player, PlayerAction, Pos, TileType, Tiles, TnEGame, H,
-    W, RIVER,
+    RIVER, W,
 };
 use crate::pos;
 
@@ -298,8 +298,16 @@ impl Textures {
 
     /// Leaders are square disks, centred in the (taller) cell.
     fn draw_leader_at_logical(&self, texture: Texture2D, pos: Vec2) {
-        let pos = logical_to_physical(pos - Vec2 { x: 0., y: SCALE * 0.5 });
-        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_W });
+        let pos = logical_to_physical(
+            pos - Vec2 {
+                x: 0.,
+                y: SCALE * 0.5,
+            },
+        );
+        let size = logical_to_physical(Vec2 {
+            x: TILE_W,
+            y: TILE_W,
+        });
         draw_texture_ex(
             texture,
             pos.x,
@@ -333,7 +341,10 @@ impl Textures {
 
     fn draw_texture_at_logical(&self, texture: Texture2D, pos: Vec2) {
         let pos = logical_to_physical(pos - Vec2 { x: 0., y: SCALE });
-        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
+        let size = logical_to_physical(Vec2 {
+            x: TILE_W,
+            y: TILE_H,
+        });
         draw_texture_ex(
             texture,
             pos.x,
@@ -348,7 +359,10 @@ impl Textures {
 
     fn draw_texture_at_grid(&self, texture: Texture2D, pos: Pos) {
         let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
-        let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
+        let size = logical_to_physical(Vec2 {
+            x: TILE_W,
+            y: TILE_H,
+        });
         draw_texture_ex(
             texture,
             pos.x,
@@ -380,7 +394,9 @@ impl Textures {
                 .iter()
                 .filter(|m| m.pos_top_left == pos)
                 .next();
-            if m.is_none() { return; }
+            if m.is_none() {
+                return;
+            }
             let m = m.unwrap();
             let texture = match m.monument_type {
                 MonumentType::RedBlue => self.monument_red_blue,
@@ -392,7 +408,10 @@ impl Textures {
             };
 
             let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
-            let size = logical_to_physical(Vec2 { x: 25. * SCALE, y: 24. * SCALE });
+            let size = logical_to_physical(Vec2 {
+                x: 25. * SCALE,
+                y: 24. * SCALE,
+            });
             draw_texture_ex(
                 texture,
                 pos.x,
@@ -760,7 +779,10 @@ impl GameUIState {
         if let Some(Err(leader)) = self.selected {
             if let Some(from) = game.players.get(game.next_player()).get_leader(leader) {
                 let p = logical_to_physical(grid_to_logical(from) - Vec2 { x: 0., y: SCALE });
-                let size = logical_to_physical(Vec2 { x: TILE_W, y: TILE_H });
+                let size = logical_to_physical(Vec2 {
+                    x: TILE_W,
+                    y: TILE_H,
+                });
                 draw_rectangle_lines(p.x, p.y, size.x, size.y, 2.0, YELLOW);
             }
         }
@@ -874,7 +896,14 @@ async fn player_setup(
         let box_h = 40.;
         let box_x = (sw - box_w) / 2.;
         let box_y = 105.;
-        draw_rectangle_lines(box_x, box_y, box_w, box_h, 2., Color::new(0.85, 0.72, 0.35, 0.9));
+        draw_rectangle_lines(
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            2.,
+            Color::new(0.85, 0.72, 0.35, 0.9),
+        );
         let cursor = if get_time() % 1.0 < 0.5 { "|" } else { " " };
         let (shown, shown_colour) = if name.is_empty() {
             (format!("name{cursor}"), LIGHTGRAY)
@@ -883,7 +912,13 @@ async fn player_setup(
         };
         draw_text(&shown, box_x + 10., box_y + 27., 20., shown_colour);
         if name.is_empty() {
-            draw_text("(empty = you)", box_x + box_w + 12., box_y + 27., 14., LIGHTGRAY);
+            draw_text(
+                "(empty = you)",
+                box_x + box_w + 12.,
+                box_y + 27.,
+                14.,
+                LIGHTGRAY,
+            );
         }
 
         // Icon choices: arrows or a click.
@@ -1398,10 +1433,7 @@ async fn run(
 
                         let action = match holding_type {
                             Ok(tile_type) => Action::PlaceTile { pos, tile_type },
-                            Err(leader) => Action::PlaceLeader {
-                            pos: pos,
-                            leader,
-                        },
+                            Err(leader) => Action::PlaceLeader { pos: pos, leader },
                         };
 
                         if let Ok(()) = game.validate_action(action, game.next_state()) {
@@ -1486,7 +1518,8 @@ async fn run(
                 .validate_action(Action::PlaceCatastrophe(pos), game.next_state())
                 .is_ok()
             {
-                ui.textures.draw_texture_at_grid(ui.textures.catastrophe, pos);
+                ui.textures
+                    .draw_texture_at_grid(ui.textures.catastrophe, pos);
             }
         }
 
@@ -1573,10 +1606,13 @@ async fn run(
             }
         }
 
-// The human takes `human_seat`; every other seat is played by the agent.
+        // The human takes `human_seat`; every other seat is played by the agent.
         let should_ai_play = self_play || game.next_player() != human_seat;
 
-        if my_turn && human_turn && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::U)) {
+        if my_turn
+            && human_turn
+            && (is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::U))
+        {
             if let Some(prev) = undo.pop() {
                 game = prev;
                 ui.selected = None;
@@ -1858,7 +1894,10 @@ fn prompt(game: &TnEGame) -> Option<String> {
                 .enumerate()
                 .map(|(i, m)| format!("{}={}", i + 1, monument_name(*m)))
                 .collect();
-            format!("2x2 formed — build [{}]  or press N to decline", opts.join("  "))
+            format!(
+                "2x2 formed — build [{}]  or press N to decline",
+                opts.join("  ")
+            )
         }
     })
 }
@@ -1994,11 +2033,7 @@ fn opponents_toggle_rect() -> (f32, f32, f32, f32) {
 fn toggle_opponents_clicked() -> bool {
     let (x, y, w, h) = opponents_toggle_rect();
     let (mx, my) = mouse_position();
-    is_mouse_button_pressed(MouseButton::Left)
-        && mx >= x
-        && mx <= x + w
-        && my >= y
-        && my <= y + h
+    is_mouse_button_pressed(MouseButton::Left) && mx >= x && mx <= x + w && my >= y && my <= y + h
 }
 
 fn draw_status(
@@ -2103,14 +2138,7 @@ fn draw_status(
             "opponents: hidden [H]"
         };
         draw_rectangle(bx, by, bw, bh, Color::new(0.14, 0.12, 0.10, 1.0));
-        draw_rectangle_lines(
-            bx,
-            by,
-            bw,
-            bh,
-            1.0,
-            Color::new(0.85, 0.72, 0.35, 0.9),
-        );
+        draw_rectangle_lines(bx, by, bw, bh, 1.0, Color::new(0.85, 0.72, 0.35, 0.9));
         draw_text(
             label,
             bx + 5.0,
@@ -2120,7 +2148,13 @@ fn draw_status(
         );
         bx + bw + 14.0
     };
-    draw_text(&key_help(game, human_seat), help_x, sh - 7.0, 13.0, LIGHTGRAY);
+    draw_text(
+        &key_help(game, human_seat),
+        help_x,
+        sh - 7.0,
+        13.0,
+        LIGHTGRAY,
+    );
     let w = measure_text(&status, None, 15, 1.0).width;
     draw_text(&status, (sw - w - 12.0).max(320.0), sh - 6.0, 15.0, colour);
 }
@@ -2179,11 +2213,7 @@ fn draw_end_screen(game: &TnEGame, ui: &GameUIState) {
             x + 34.0,
             top,
             19.0,
-            if *p == ui.human_seat {
-                YELLOW
-            } else {
-                WHITE
-            },
+            if *p == ui.human_seat { YELLOW } else { WHITE },
         );
         draw_text(
             &cube_line(game.players.get(*p)),
@@ -2431,7 +2461,10 @@ mod prompt_tests {
                     }
                     PlayerAction::BuildMonument(_, avail) => {
                         seen_monument = true;
-                        assert!(p.contains("N"), "monument prompt lacks the decline key: {p:?}");
+                        assert!(
+                            p.contains("N"),
+                            "monument prompt lacks the decline key: {p:?}"
+                        );
                         for m in avail.iter() {
                             assert!(
                                 p.contains(monument_name(*m)),
@@ -2566,8 +2599,10 @@ mod display_tests {
                 for chosen in SeatMark::ALL {
                     let marks = SeatMarks::for_human(human, chosen, n);
                     assert_eq!(marks.of(human), Some(chosen));
-                    let used: Vec<SeatMark> =
-                        Player::seats(n).iter().map(|p| marks.of(*p).unwrap()).collect();
+                    let used: Vec<SeatMark> = Player::seats(n)
+                        .iter()
+                        .map(|p| marks.of(*p).unwrap())
+                        .collect();
                     for (i, a) in used.iter().enumerate() {
                         for b in &used[i + 1..] {
                             assert_ne!(a, b, "{n}p {human:?} chose {chosen:?}");

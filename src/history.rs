@@ -9,7 +9,9 @@ pub struct HistoryBuffer {
 
 impl HistoryBuffer {
     pub fn new() -> Self {
-        Self { history: vec![TnEGame::new()] }
+        Self {
+            history: vec![TnEGame::new()],
+        }
     }
 
     pub fn push(&mut self, game: TnEGame) {
