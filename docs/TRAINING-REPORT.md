@@ -1,5 +1,10 @@
 # Training report — runs/best.bin
 
+> **Historical note.** This report covers the 193-feature checkpoint trained in
+> October. The shipped `runs/best.bin` is now the 243-feature model shared with
+> OnlineBoardGamers, so the `w1.bin` comparisons below are not the current
+> shipped weights.
+
 **Wall-clock window:** 2026-10-11 22:00 → 2026-10-12 04:00 (CEST).
 **Hardware:** 32-core machine, CUDA available.
 **Best checkpoint:** `runs/w1.bin` (after iteration 1 of the AlphaZero-style loop).

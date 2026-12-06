@@ -113,7 +113,7 @@ diverse, which is expected), value MSE 0.027 → 0.019, win BCE 0.50 → 0.48.
 
 **Conclusion: the loop works and beats the bootstrap, but saturates at this
 scale.** The plateau says the next lever is volume or capacity — a bigger
-network, more simulations per move, or features the current 193 do not carry —
+network, more simulations per move, or features the current 243 do not carry —
 not more iterations of the same size. The promoted checkpoint is
 `runs/best.bin` (identical to `runs/w1.bin`).
 
