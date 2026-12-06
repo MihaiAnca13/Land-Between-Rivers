@@ -23,6 +23,9 @@ use crate::eval::{self, DomainEvaluator};
 use crate::features::{self, ActionSlot, NFEAT};
 use crate::game::{Action, Player, Rng, TnEGame};
 use crate::nn::{Net, NetOut, Scratch};
+#[cfg(target_arch = "wasm32")]
+use instant::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 /// Which head of the network feeds the search.
@@ -198,6 +201,7 @@ impl AzNode {
 /// What one search produced: the move, plus the visit distribution that is the
 /// policy training target.
 #[derive(Clone)]
+#[cfg_attr(all(target_arch = "wasm32", feature = "wasm"), derive(serde::Serialize, serde::Deserialize))]
 pub struct SearchResult {
     pub action: Action,
     pub root_actions: Vec<Action>,
@@ -224,7 +228,7 @@ pub struct SearchResult {
 /// the ensemble: one unlucky hidden-hand deal cannot keep inflating an action's
 /// visit count and win the vote, and a deal that never explored an action does
 /// not dilute it.
-fn combine_deals(deals: &[SearchResult], actor: usize, per_deal_sims: u32) -> SearchResult {
+pub(crate) fn combine_deals(deals: &[SearchResult], actor: usize, per_deal_sims: u32) -> SearchResult {
     let mut actions: Vec<Action> = Vec::new();
     for d in deals {
         for a in &d.root_actions {
@@ -304,6 +308,15 @@ fn combine_deals(deals: &[SearchResult], actor: usize, per_deal_sims: u32) -> Se
         sims: deals.iter().map(|d| d.sims).sum(),
         elapsed_ms: deals.iter().map(|d| d.elapsed_ms).sum(),
     }
+}
+
+pub(crate) fn fresh_root(state: &TnEGame, rng: &mut Rng, hide_hands: bool) -> TnEGame {
+    let mut root = state.clone();
+    root.rng = Rng(rng.next_u64());
+    if hide_hands {
+        root.redeal_hidden(state.next_player(), rng);
+    }
+    root
 }
 
 /// Snapshot of the root node that workers clone before doing their own
@@ -883,14 +896,7 @@ impl AzAgent {
                 self.reuse_hits += 1;
                 t
             }
-            _ => {
-                let mut root = state.clone();
-                root.rng = Rng(self.rng.next_u64());
-                if self.cfg.hide_hands {
-                    root.redeal_hidden(state.next_player(), &mut self.rng);
-                }
-                vec![AzNode::new(root, actor, 0)]
-            }
+            _ => vec![AzNode::new(fresh_root(state, &mut self.rng, self.cfg.hide_hands), actor, 0)],
         };
         self.expand(&mut arena, 0);
         if arena[0].actions.is_empty() {

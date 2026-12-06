@@ -229,7 +229,10 @@ impl Net {
     }
 
     pub fn load(path: &str) -> std::io::Result<Self> {
-        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        Self::read_from(std::io::BufReader::new(std::fs::File::open(path)?))
+    }
+
+    pub(crate) fn read_from(mut r: impl BufRead) -> std::io::Result<Self> {
         let mut head = String::new();
         loop {
             let mut line = String::new();

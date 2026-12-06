@@ -8,6 +8,10 @@
 //!
 //! PRD refs: 003 §4–§7.
 
+#[cfg(target_arch = "wasm32")]
+use instant::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 use crate::eval::{self, DomainEvaluator};
 use crate::game::{Action, Player, PlayerAction, Rng, TnEGame};
 use crate::solver::TigrisAndEuphrates;
@@ -515,7 +519,7 @@ impl Puct {
     }
 
     fn run(&mut self, root: TnEGame) -> Option<RootInfo> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         self.rng = Rng::new(self.seed); // deterministic fixed-simulation mode
         let actor = root.next_player();
         let root_hash = state_hash(&root);

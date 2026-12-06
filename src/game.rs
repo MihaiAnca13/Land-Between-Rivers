@@ -1969,6 +1969,7 @@ impl PartialEq for Conflict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(target_arch = "wasm32", feature = "wasm"), derive(Serialize, Deserialize))]
 pub enum Action {
     WarSelectLeader(Leader),
     AddSupport(u8),

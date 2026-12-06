@@ -12,6 +12,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::az::{self, AzAgent, AzConfig, SharedNet};
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[path = "lbr_wasm.rs"]
+mod wasm;
 use crate::game::{
     Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType, MoveHistory,
     Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, W,
@@ -518,7 +522,12 @@ fn choose_with_donor(
     net: Option<&Net>,
     seed: u64,
 ) -> Option<crate::game::Action> {
-    let cfg = AzConfig {
+    let mut agent = AzAgent::new(lbr_config(sims, alpha), net.cloned(), seed);
+    agent.search(game).map(|result| result.action)
+}
+
+fn lbr_config(sims: u32, alpha: f32) -> AzConfig {
+    AzConfig {
         sims,
         alpha_policy: alpha,
         alpha_value: alpha,
@@ -529,9 +538,7 @@ fn choose_with_donor(
         // OBG runs LBR_AI_SIMS=2000: 4 deals keeps 500 sims per deal.
         determinizations: 4,
         ..AzConfig::default()
-    };
-    let mut agent = AzAgent::new(cfg, net.cloned(), seed);
-    agent.search(game).map(|result| result.action)
+    }
 }
 
 fn fallback_action(state: &LbrState) -> Value {
