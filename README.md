@@ -30,7 +30,7 @@ sudo apt install build-essential pkg-config libasound2-dev libudev-dev \
 macOS and Windows need only a stable Rust toolchain. Then:
 
 ```sh
-git clone https://github.com/MihaiAnca13/tigris
+git clone https://github.com/MihaiAnca13/Land-Between-Rivers
 cd tigris/tigris-and-euphrates
 
 cargo run --release --features game -- play
