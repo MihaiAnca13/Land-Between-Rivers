@@ -120,7 +120,7 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
             game.process(Action::Pass).map_err(|error| error_text(error))?;
         }
     } else if kind == "treasure" {
-        apply_treasure(game, seat, action)?;
+        apply_treasure(game, action)?;
     } else {
         let donor = to_donor_action(game, seat, action)?;
         game.process(donor).map_err(|error| error_text(error))?;
@@ -134,7 +134,7 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
     })
 }
 
-fn apply_treasure(game: &mut TnEGame, _seat: i32, action: &Value) -> Result<(), String> {
+fn apply_treasure(game: &mut TnEGame, action: &Value) -> Result<(), String> {
     let keep = action
         .get("keep")
         .and_then(Value::as_i64)
@@ -208,17 +208,15 @@ fn primary_row(
         "endTurn" => vec![json!({"s": seat, "a": "endTurn"})],
         "treasure" => {
             let keep = action.get("keep").and_then(Value::as_i64).unwrap_or(-1);
-            let keeper = before
+            let taken = before
                 .next_player()
                 .index()
-                .map(|index| before.players.0[index].score_treasure)
+                .map(|index| {
+                    after.players.0[index]
+                        .score_treasure
+                        .saturating_sub(before.players.0[index].score_treasure)
+                })
                 .unwrap_or(0);
-            let after_keep = before
-                .next_player()
-                .index()
-                .map(|index| after.players.0[index].score_treasure)
-                .unwrap_or(0);
-            let taken = after_keep.saturating_sub(keeper).max(1);
             vec![json!({"s": seat, "a": "treasure", "keep": keep, "n": taken})]
         }
         "warOrder" => vec![json!({
@@ -478,6 +476,8 @@ pub fn finish(state: &View, reason: &str) -> Result<View, String> {
     let mut game = load_game(state)?;
     game.state.clear();
     game.play_action_stack.clear();
+    game.internal_conflict = None;
+    game.external_conflict = None;
     let mut history = state.history.clone();
     history.push(json!({"s": -1, "a": "over", "r": reason}));
     let mut view = from_game(
@@ -536,6 +536,12 @@ pub fn replay_positions(
                     let _ = outcome;
                 }
             }
+        }
+        if entry.get("a").and_then(Value::as_str) == Some("over") {
+            game.state.clear();
+            game.play_action_stack.clear();
+            game.internal_conflict = None;
+            game.external_conflict = None;
         }
         snapshots.push(snapshot(&game, state));
     }

@@ -669,6 +669,9 @@ pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
     let Some(state) = game.state.last() else {
         return Ok(None);
     };
+    if game.play_action_stack.is_empty() {
+        return Ok(None);
+    }
     let seat = game.next_player().index().unwrap_or(0) as i32;
     let pending = match state {
         GameState::Normal => return Ok(None),
