@@ -31,7 +31,7 @@ macOS and Windows need only a stable Rust toolchain. Then:
 
 ```sh
 git clone https://github.com/MihaiAnca13/Land-Between-Rivers
-cd tigris/tigris-and-euphrates
+cd Land-Between-Rivers
 
 cargo run --release --features game -- play
 ```
