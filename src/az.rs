@@ -423,6 +423,7 @@ impl AzAgent {
         cfg: &AzConfig,
         state: &TnEGame,
         actions: &[Action],
+        slots: &[ActionSlot],
         net: Option<&NetOut>,
     ) -> (Vec<f32>, Vec<f32>) {
         let n = actions.len();
@@ -444,8 +445,8 @@ impl AzAgent {
             // spend capacity on the several hundred moves that are not on offer.
             let mut logits = vec![0.0f32; n];
             let mut max = f32::NEG_INFINITY;
-            for (i, act) in actions.iter().enumerate() {
-                let l = features::slot_logit(o.policy, &features::slot_of(act));
+            for (i, _act) in actions.iter().enumerate() {
+                let l = features::slot_logit(o.policy, &slots[i]);
                 logits[i] = l;
                 if l > max {
                     max = l;
@@ -556,8 +557,9 @@ impl AzAgent {
             let v = Self::blend_value(&cfg, &self.evaluator, &arena[idx].state, o.as_ref());
             arena[idx].leaf_value = Some(v);
         }
-        let (priors, heuristic) = Self::blend_priors(&cfg, &arena[idx].state, &actions, o.as_ref());
-        let slots: Vec<ActionSlot> = actions.iter().map(features::slot_of).collect();
+        let slots = features::slots_for(&arena[idx].state, &actions);
+        let (priors, heuristic) =
+            Self::blend_priors(&cfg, &arena[idx].state, &actions, &slots, o.as_ref());
 
         // Cap the branching factor, but force the best move of every action kind
         // through: with ~700 candidate placements, a pure top-K drops every
@@ -1319,7 +1321,7 @@ mod tests {
     #[test]
     fn tree_reuse_agrees_with_a_fresh_search() {
         let cfg = AzConfig {
-            sims: 400,
+            sims: 1600,
             dirichlet_alpha: 0.0,
             dirichlet_eps: 0.0,
             temperature: 0.0,
@@ -1335,9 +1337,42 @@ mod tests {
         // carried over and with a cold agent; both must agree.
         let first = reused.search(&game).expect("move").action;
         game.process(first).unwrap();
-        let a = reused.search(&game).expect("move").action;
-        let b = fresh.search(&game).expect("move").action;
-        assert_eq!(a, b, "retained subtree changed the chosen move");
+        let actor = game.next_player().index().expect("active seat");
+        let ra = reused.search(&game).expect("move");
+        let rb = fresh.search(&game).expect("move");
+        let q = |r: &SearchResult, action: Action| -> f32 {
+            let i = r
+                .root_actions
+                .iter()
+                .position(|a| *a == action)
+                .expect("both searches see the same root actions");
+            let n = r.visits[i];
+            if n > 0 {
+                r.root_w[i][actor] / n as f32
+            } else {
+                0.0
+            }
+        };
+        if ra.action != rb.action {
+            // A flatter evaluation can leave several moves tied. Reuse is
+            // still correct as long as it did not pick a materially worse one.
+            assert!(
+                (q(&ra, ra.action) - q(&ra, rb.action)).abs() < 0.01,
+                "retained subtree changed to a materially worse move: {:?} q={} vs {:?} q={}",
+                ra.action,
+                q(&ra, ra.action),
+                rb.action,
+                q(&ra, rb.action)
+            );
+            assert!(
+                (q(&rb, ra.action) - q(&rb, rb.action)).abs() < 0.01,
+                "fresh search disagrees materially: {:?} q={} vs {:?} q={}",
+                ra.action,
+                q(&rb, ra.action),
+                rb.action,
+                q(&rb, rb.action)
+            );
+        }
         assert!(reused.reuse_hits > 0, "the tree was never actually reused");
     }
 

@@ -383,7 +383,13 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
 
     let min_score = ps.calculate_score() as f32;
     let mut s = w.min_score * min_score;
-    s -= w.imbalance * (max_colour as f32 - min_colour as f32);
+    // The first cube in any colour is progress, not imbalance: a colour at 0
+    // has to reach 1 before it can count at all. Penalising the full spread
+    // made the first point in a non-minimum colour look negative (score_sum +2
+    // against imbalance -5), so the search preferred non-scoring placements.
+    // Measure the spread above that first cube.
+    let spread = (max_colour.saturating_sub(min_colour)).saturating_sub(1);
+    s -= w.imbalance * spread as f32;
     s += w.treasure * ps.score_treasure as f32;
 
     // Leader presence, weighted toward the colour you are weakest in.
@@ -1299,6 +1305,43 @@ mod tests {
     /// graded, monotone function of the score margin. The old MAD-normalised
     /// squash collapsed every non-tied 2p position to the same pair of values
     /// (≈0.12/0.88), so the search had no gradient and played at random.
+    #[test]
+    fn first_cube_is_not_penalised_as_imbalance() {
+        // With every colour at 0 the first cube is progress, not over-balance.
+        // The old full-spread penalty made it worth -3 (score_sum +2, imbalance
+        // -5), so the search preferred a non-scoring placement.
+        let w = LeafWeights {
+            min_score: 0.0,
+            imbalance: 5.0,
+            treasure: 0.0,
+            leader_present: 0.0,
+            leaders_placed: 0.0,
+            leader_weak: 0.0,
+            no_leader_weak: 0.0,
+            hand_red: 0.0,
+            hand_leader_colour: 0.0,
+            nearby_red: 0.0,
+            kingdom_size: 0.0,
+            colour_tiles: 0.0,
+            green_treasure: 0.0,
+            catastrophe: 0.0,
+            score_sum: 2.0,
+            scarcity: 0.0,
+            weak_scarce: 0.0,
+            endgame: 0.0,
+            monument: 0.0,
+        };
+        let mut game = MapSpec::default_map().start_game(2, 4);
+        let p = Player::Player1;
+        let zero = tuned_value(&game, p, &w);
+        game.players.get_mut(p).score_red = 1;
+        let one = tuned_value(&game, p, &w);
+        assert!(
+            one > zero,
+            "the first cube must be worth more than no cube: {zero} -> {one}"
+        );
+    }
+
     #[test]
     fn two_player_utility_is_graded_in_margin() {
         let ev = DomainEvaluator::new();

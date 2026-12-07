@@ -50,12 +50,13 @@ POLICY_KIND = NKIND
 POLICY_POSCOL = NPOS * NCOL
 POLICY_KINDCOL = NKIND * NCOL
 POLICY_MAG = NMAG
-POLICY_OUT = POLICY_KIND + POLICY_POSCOL + POLICY_KINDCOL + POLICY_MAG
-REC_FLOATS = NFEAT + 4 * NACT + NACT + 4 + 4 + 4 + 1 + 1 + 1 + 1 + 1
+POLICY_SCORE = 5
+POLICY_OUT = POLICY_KIND + POLICY_POSCOL + POLICY_KINDCOL + POLICY_MAG + POLICY_SCORE
+REC_FLOATS = NFEAT + 5 * NACT + NACT + 4 + 4 + 4 + 1 + 1 + 1 + 1 + 1
 
 # Record field offsets, mirroring replay.rs::off.
 O_SLOT = NFEAT
-O_POLICY = O_SLOT + 4 * NACT
+O_POLICY = O_SLOT + 5 * NACT
 O_VALUE = O_POLICY + NACT
 O_WIN = O_VALUE + 4
 O_SEARCH_VALUE = O_WIN + 4
@@ -115,7 +116,7 @@ def load_replay(paths):
         n = data.size // REC_FLOATS
         data = data.reshape(n, REC_FLOATS)
         feats.append(data[:, :NFEAT])
-        slots.append(data[:, O_SLOT:O_POLICY].reshape(n, NACT, 4).astype(np.int64))
+        slots.append(data[:, O_SLOT:O_POLICY].reshape(n, NACT, 5).astype(np.int64))
         pol.append(data[:, O_POLICY:O_VALUE])
         value.append(data[:, O_VALUE:O_WIN])
         win.append(data[:, O_WIN:O_SEARCH_VALUE])
@@ -210,7 +211,7 @@ def td_lambda_targets(v_search, outcome, gid, file_starts, lam):
 def policy_loss(logits, slots, target, mask):
     """Cross-entropy over each position's legal moves only.
 
-    `logits` is [B, POLICY_OUT]; a move's logit is the sum of the four factorised
+    `logits` is [B, POLICY_OUT]; a move's logit is the sum of the five factorised
     head entries recorded for it, so gather once per component and add.
     """
     comp = (
@@ -218,6 +219,7 @@ def policy_loss(logits, slots, target, mask):
         + logits.gather(1, slots[:, :, 1])
         + logits.gather(1, slots[:, :, 2])
         + logits.gather(1, slots[:, :, 3])
+        + logits.gather(1, slots[:, :, 4])
     )  # [B, NACT]
     comp = comp.masked_fill(mask < 0.5, -1e30)
     logp = F.log_softmax(comp, dim=1)

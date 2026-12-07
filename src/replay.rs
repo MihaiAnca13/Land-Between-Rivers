@@ -7,12 +7,12 @@
 //! Record layout (REC_FLOATS `f32`):
 //!
 //! ```text
-//! [ NFEAT features | NACT*4 slot indices | NACT policy | value[4] | win[4]
+//! [ NFEAT features | NACT*5 slot indices | NACT policy | value[4] | win[4]
 //!   | search_value[4] | own_score | to_play | n_actions | game_len
 //!   | game_index ]
 //! ```
 //!
-//! The slot indices are the four offsets into the policy head that
+//! The slot indices are the five offsets into the policy head that
 //! `features::slot_logit` sums, so the trainer never has to know the action
 //! vocabulary — but the vocabulary is therefore frozen at record time, and a
 //! checkpoint can only be trained against data recorded by the same feature
@@ -28,7 +28,7 @@ use std::io::Write;
 
 /// Moves kept per record.
 pub const NACT: usize = 40;
-pub const REC_FLOATS: usize = NFEAT + 4 * NACT + NACT + 4 + 4 + 4 + 1 + 1 + 1 + 1 + 1;
+pub const REC_FLOATS: usize = NFEAT + 5 * NACT + NACT + 4 + 4 + 4 + 1 + 1 + 1 + 1 + 1;
 
 const MAGIC: &str = "TNERPLY";
 
@@ -76,7 +76,7 @@ pub mod off {
     use super::{NACT, NFEAT, REC_FLOATS};
     pub const FEAT: usize = 0;
     pub const SLOT: usize = NFEAT;
-    pub const POLICY: usize = SLOT + 4 * NACT;
+    pub const POLICY: usize = SLOT + 5 * NACT;
     pub const VALUE: usize = POLICY + NACT;
     pub const WIN: usize = VALUE + 4;
     /// The search's own value estimate per seat, the bootstrapping term for the

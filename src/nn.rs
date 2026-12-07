@@ -258,7 +258,12 @@ impl Net {
         let ht = get("trunk").unwrap_or(0);
         let hv = get("value_hidden").unwrap_or(0);
         let po = get("policy_out").unwrap_or(0);
-        if nf != NFEAT || ht != H_TRUNK || hv != H_VALUE || po != POLICY_OUT {
+        // A checkpoint from before the immediate-score feature has one fewer
+        // policy factor. Read its existing rows and zero the new score rows, so
+        // play still works while the new net trains.
+        let old_policy = POLICY_OUT - crate::features::POLICY_SCORE;
+        let legacy_policy = po == old_policy;
+        if nf != NFEAT || ht != H_TRUNK || hv != H_VALUE || (po != POLICY_OUT && !legacy_policy) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -267,11 +272,23 @@ impl Net {
                 ),
             ));
         }
+        let l1 = Dense::read_from(&mut r, (H_TRUNK, NFEAT, true))?;
+        let l2 = Dense::read_from(&mut r, (H_TRUNK, H_TRUNK, true))?;
+        let l3 = Dense::read_from(&mut r, (H_TRUNK, H_TRUNK, true))?;
+        let head_policy = if legacy_policy {
+            let old = Dense::read_from(&mut r, (old_policy, H_TRUNK, false))?;
+            let mut head = Dense::zeros(POLICY_OUT, H_TRUNK, false);
+            head.w[..old.w.len()].copy_from_slice(&old.w);
+            head.b[..old.b.len()].copy_from_slice(&old.b);
+            head
+        } else {
+            Dense::read_from(&mut r, (POLICY_OUT, H_TRUNK, false))?
+        };
         let n = Net {
-            l1: Dense::read_from(&mut r, (H_TRUNK, NFEAT, true))?,
-            l2: Dense::read_from(&mut r, (H_TRUNK, H_TRUNK, true))?,
-            l3: Dense::read_from(&mut r, (H_TRUNK, H_TRUNK, true))?,
-            head_policy: Dense::read_from(&mut r, (POLICY_OUT, H_TRUNK, false))?,
+            l1,
+            l2,
+            l3,
+            head_policy,
             head_value1: Dense::read_from(&mut r, (H_VALUE, H_TRUNK, true))?,
             head_value2: Dense::read_from(&mut r, (4, H_VALUE, false))?,
             head_win1: Dense::read_from(&mut r, (32, H_TRUNK, true))?,

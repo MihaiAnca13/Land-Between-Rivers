@@ -3356,6 +3356,16 @@ impl Board {
 
     /// find all the kingdoms on the board
     pub fn kingdoms(&self) -> Vec<Kingdom> {
+        self.kingdoms_all()
+            .into_iter()
+            .filter(Kingdom::has_leader)
+            .collect()
+    }
+
+    /// Every connected tile/leader group, including leaderless ones. The
+    /// leader-bearing subset is what [`Self::kingdoms`] returns; this full set
+    /// is what the placement rules and action-scoring features need.
+    pub fn kingdoms_all(&self) -> Vec<Kingdom> {
         let mut visited = Bitboard::new();
         let mut kingdoms = vec![];
         for x in 0..self.height {
@@ -3365,7 +3375,7 @@ impl Board {
                     continue;
                 }
                 let kingdom = self.find_kingdom(pos, &mut visited);
-                if kingdom.has_leader() {
+                if kingdom.map.count_ones() > 0 {
                     kingdoms.push(kingdom);
                 }
             }
@@ -3682,7 +3692,7 @@ impl From<u8> for TileType {
 }
 
 impl TileType {
-    fn as_leader(&self) -> Leader {
+    pub(crate) fn as_leader(&self) -> Leader {
         match self {
             TileType::Blue => Leader::Blue,
             TileType::Green => Leader::Green,

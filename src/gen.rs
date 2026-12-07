@@ -185,7 +185,7 @@ fn play_game(
     let mut f = [0f32; NFEAT];
     struct Sample {
         feats: [f32; NFEAT],
-        slots: Vec<[usize; 4]>,
+        slots: Vec<[usize; 5]>,
         pol: Vec<f32>,
         search_value: [f32; 4],
         to_play: u8,
@@ -234,9 +234,10 @@ fn play_game(
                 let take = order.len().min(NACT);
                 let mut slots = Vec::with_capacity(take);
                 let mut pol = Vec::with_capacity(take);
+                let root_slots = features::slots_for(&state, &r.root_actions);
                 for &i in order.iter().take(take) {
-                    let idx = features::slot_indices(&features::slot_of(&r.root_actions[i]));
-                    slots.push([idx.kind, idx.poscol, idx.kindcol, idx.mag]);
+                    let idx = features::slot_indices(&root_slots[i]);
+                    slots.push([idx.kind, idx.poscol, idx.kindcol, idx.mag, idx.score]);
                     pol.push(r.target[i]);
                 }
                 let sum: f32 = pol.iter().sum();
@@ -289,8 +290,8 @@ fn play_game(
         let mut r = [0f32; REC_FLOATS];
         r[off::FEAT..off::FEAT + NFEAT].copy_from_slice(&s.feats);
         for (j, sl) in s.slots.iter().enumerate() {
-            for k in 0..4 {
-                r[off::SLOT + j * 4 + k] = sl[k] as f32;
+            for k in 0..5 {
+                r[off::SLOT + j * 5 + k] = sl[k] as f32;
             }
         }
         r[off::POLICY..off::POLICY + s.slots.len()].copy_from_slice(&s.pol);

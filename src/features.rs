@@ -23,11 +23,15 @@ pub const NMAG: usize = 8;
 
 /// Head sizes. The policy head is a *factorised* decomposition — the full action
 /// space is ~700 at a mid-game node and the product of kind x pos x colour would
-/// need ~10^4 outputs, so instead a move scores as the sum of four small terms:
+/// need ~10^4 outputs, so instead a move scores as the sum of five small terms:
 ///
 /// ```text
-/// logit(a) = kind[k] + poscolour[pos*5 + c] + kindcolour[k*5 + c] + mag[m]
+/// logit(a) = kind[k] + poscolour[pos*5 + c] + kindcolour[k*5 + c]
+///          + mag[m] + score[s]
 /// ```
+///
+/// `score` is an action feature: whether the move banks a cube now and, if so,
+/// which colour.
 ///
 /// `poscolour` carries the interaction that actually matters ("a black leader
 /// on *this* square"), which an additive kind+position model cannot express.
@@ -35,12 +39,19 @@ pub const POLICY_KIND: usize = NKIND;
 pub const POLICY_POSCOL: usize = NPOS * NCOL;
 pub const POLICY_KINDCOL: usize = NKIND * NCOL;
 pub const POLICY_MAG: usize = NMAG;
-pub const POLICY_OUT: usize = POLICY_KIND + POLICY_POSCOL + POLICY_KINDCOL + POLICY_MAG;
+/// Immediate-scoring category of the action: 0 = scores nothing, 1..4 = scores
+/// red/blue/green/black right now. This is an action feature, not a board cell:
+/// it lets the policy head learn that a placement which banks a cube is worth
+/// more than an equally shaped placement that does not.
+pub const POLICY_SCORE: usize = 5;
+pub const POLICY_OUT: usize =
+    POLICY_KIND + POLICY_POSCOL + POLICY_KINDCOL + POLICY_MAG + POLICY_SCORE;
 
 pub const KIND_OFF: usize = 0;
 pub const POSCOL_OFF: usize = KIND_OFF + POLICY_KIND;
 pub const KINDCOL_OFF: usize = POSCOL_OFF + POLICY_POSCOL;
 pub const MAG_OFF: usize = KINDCOL_OFF + POLICY_KINDCOL;
+pub const SCORE_OFF: usize = MAG_OFF + POLICY_MAG;
 
 /// Number of scalar features. Fixed; asserted by a unit test so a silent change
 /// cannot desynchronise a trained checkpoint.
@@ -82,6 +93,8 @@ pub struct ActionSlot {
     pub pos: usize,
     pub colour: usize,
     pub mag: usize,
+    /// `POLICY_SCORE` category: 0 = no immediate cube, 1..4 = colour banked.
+    pub score: usize,
 }
 
 /// Decompose an action into its factorised head slots.
@@ -95,54 +108,63 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
             pos: pos_idx(Some(pos)),
             colour: colour_idx(Some(tile_type)),
             mag: 0,
+            score: 0,
         },
         Action::PlaceLeader { pos, leader } => ActionSlot {
             kind: 1,
             pos: pos_idx(Some(pos)),
             colour: colour_idx(Some(leader.as_tile_type())),
             mag: 0,
+            score: 0,
         },
         Action::WithdrawLeader(pos) => ActionSlot {
             kind: 2,
             pos: pos_idx(Some(pos)),
             colour: 0,
             mag: 0,
+            score: 0,
         },
         Action::PlaceCatastrophe(pos) => ActionSlot {
             kind: 3,
             pos: pos_idx(Some(pos)),
             colour: 0,
             mag: 0,
+            score: 0,
         },
         Action::TakeTreasure(pos) => ActionSlot {
             kind: 4,
             pos: pos_idx(Some(pos)),
             colour: 0,
             mag: 0,
+            score: 0,
         },
         Action::BuildMonument(m) => ActionSlot {
             kind: 5,
             pos: NPOS - 1,
             colour: 0,
             mag: (m as usize).min(NMAG - 1),
+            score: 0,
         },
         Action::DeclineMonument => ActionSlot {
             kind: 6,
             pos: NPOS - 1,
             colour: 0,
             mag: 0,
+            score: 0,
         },
         Action::WarSelectLeader(l) => ActionSlot {
             kind: 7,
             pos: NPOS - 1,
             colour: colour_idx(Some(l.as_tile_type())),
             mag: 0,
+            score: 0,
         },
         Action::AddSupport(n) => ActionSlot {
             kind: 8,
             pos: NPOS - 1,
             colour: 0,
             mag: (n as usize).min(NMAG - 1),
+            score: 0,
         },
         Action::ReplaceTile(t) => {
             let singles = [
@@ -165,6 +187,7 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
                 pos: NPOS - 1,
                 colour: colour_idx(c),
                 mag: (m as usize).min(NMAG - 1),
+                score: 0,
             }
         }
         Action::Pass => ActionSlot {
@@ -172,8 +195,79 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
             pos: NPOS - 1,
             colour: 0,
             mag: 0,
+            score: 0,
         },
     }
+}
+
+/// Per-node lookup of every connected group, used to fill the immediate-score
+/// policy feature without re-flooding the board once per action.
+struct ScoreContext {
+    kingdom_of: [usize; W * H],
+    kingdoms: Vec<crate::game::Kingdom>,
+}
+
+impl ScoreContext {
+    fn new(state: &TnEGame) -> Self {
+        let kingdoms = state.board.kingdoms_all();
+        let mut kingdom_of = [usize::MAX; W * H];
+        for (i, k) in kingdoms.iter().enumerate() {
+            for p in k.map.iter() {
+                kingdom_of[p.x as usize * W + p.y as usize] = i;
+            }
+        }
+        ScoreContext {
+            kingdom_of,
+            kingdoms,
+        }
+    }
+
+    /// Which cube a tile placed at `pos` banks right now, or 0 for none.
+    ///
+    /// A tile that joins two groups scores nothing (L61/L78); otherwise it
+    /// scores when the group contains the matching or a black leader. This is
+    /// the same rule `PlaceTile` processing uses, reduced to the action feature.
+    fn score(&self, pos: Pos, tile_type: TileType) -> usize {
+        let mut ids = [usize::MAX; 4];
+        let mut n = 0usize;
+        for nb in pos.neighbors().iter() {
+            let id = self.kingdom_of[nb.x as usize * W + nb.y as usize];
+            if id != usize::MAX && !ids[..n].contains(&id) {
+                ids[n] = id;
+                n += 1;
+            }
+        }
+        if n >= 2 {
+            return 0;
+        }
+        for &id in &ids[..n] {
+            let k = &self.kingdoms[id];
+            if k.get_leader_info(tile_type.as_leader()).is_some()
+                || k.get_leader_info(Leader::Black).is_some()
+            {
+                return colour_idx(Some(tile_type));
+            }
+        }
+        0
+    }
+}
+
+/// Factorise every action in one pass, filling the immediate-score feature from
+/// a single board cache. `slot_of` alone leaves that feature at 0.
+pub fn slots_for(state: &TnEGame, actions: &[crate::game::Action]) -> Vec<ActionSlot> {
+    let mut slots: Vec<ActionSlot> = actions.iter().map(slot_of).collect();
+    if actions
+        .iter()
+        .any(|a| matches!(a, crate::game::Action::PlaceTile { .. }))
+    {
+        let ctx = ScoreContext::new(state);
+        for (a, s) in actions.iter().zip(slots.iter_mut()) {
+            if let crate::game::Action::PlaceTile { pos, tile_type } = *a {
+                s.score = ctx.score(pos, tile_type);
+            }
+        }
+    }
+    slots
 }
 
 /// The flat policy-logit indices summed to score one action.
@@ -183,6 +277,7 @@ pub struct SlotIndices {
     pub poscol: usize,
     pub kindcol: usize,
     pub mag: usize,
+    pub score: usize,
 }
 
 #[inline]
@@ -192,6 +287,7 @@ pub fn slot_indices(s: &ActionSlot) -> SlotIndices {
         poscol: POSCOL_OFF + s.pos * NCOL + s.colour,
         kindcol: KINDCOL_OFF + s.kind * NCOL + s.colour,
         mag: MAG_OFF + s.mag,
+        score: SCORE_OFF + s.score.min(POLICY_SCORE - 1),
     }
 }
 
@@ -199,7 +295,7 @@ pub fn slot_indices(s: &ActionSlot) -> SlotIndices {
 #[inline]
 pub fn slot_logit(logits: &[f32], s: &ActionSlot) -> f32 {
     let i = slot_indices(s);
-    logits[i.kind] + logits[i.poscol] + logits[i.kindcol] + logits[i.mag]
+    logits[i.kind] + logits[i.poscol] + logits[i.kindcol] + logits[i.mag] + logits[i.score]
 }
 
 /// Per-leader, per-seat summary of everything the network needs about one
@@ -790,6 +886,32 @@ mod tests {
     }
 
     #[test]
+    fn immediate_score_policy_feature_is_set() {
+        use crate::game::{Action, Leader, TileType};
+
+        let mut g = MapSpec::default_map().start_game(2, 3);
+        g.process(Action::PlaceLeader {
+            pos: Pos { x: 1, y: 0 },
+            leader: Leader::Red,
+        })
+        .unwrap();
+
+        let actions = [
+            Action::PlaceTile {
+                pos: Pos { x: 0, y: 1 },
+                tile_type: TileType::Red,
+            },
+            Action::PlaceTile {
+                pos: Pos { x: 0, y: 1 },
+                tile_type: TileType::Green,
+            },
+        ];
+        let slots = slots_for(&g, &actions);
+        assert_eq!(slots[0].score, 3, "red tile scores for the red leader");
+        assert_eq!(slots[1].score, 0, "green tile has no matching leader");
+    }
+
+    #[test]
     fn every_board_cell_has_its_own_slot() {
         assert_eq!(pos_idx(Some(Pos { x: 0, y: 15 })), 15);
         assert_eq!(pos_idx(Some(Pos { x: 10, y: 15 })), W * H - 1);
@@ -800,13 +922,15 @@ mod tests {
     #[test]
     fn slot_indices_are_in_range() {
         let g = MapSpec::default_map().start_game(4, 12);
-        for a in crate::puct::legal_actions(&g) {
-            let s = slot_of(&a);
-            let i = slot_indices(&s);
+        let actions = crate::puct::legal_actions(&g);
+        let slots = slots_for(&g, &actions);
+        for s in slots.iter() {
+            let i = slot_indices(s);
             assert!(i.kind < POLICY_OUT);
             assert!(i.poscol < POLICY_OUT);
             assert!(i.kindcol < POLICY_OUT);
             assert!(i.mag < POLICY_OUT);
+            assert!(i.score < POLICY_OUT);
         }
     }
 }

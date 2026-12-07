@@ -62,11 +62,12 @@ pins this: reuse must not change the chosen move.
 
 **Factorised policy head.** The move set is several hundred strong at a
 mid-game node; the full product of kind × position × colour would need ~10⁴
-outputs, so a move scores as the sum of four small terms, and the
-position × colour term carries the interaction that matters:
+outputs, so a move scores as the sum of five small terms, and the
+position × colour term carries the interaction that matters. The fifth term,
+`score`, says whether the action banks a cube immediately and in which colour:
 
 ```
-logit(a) = kind[k] + poscolour[pos][c] + kindcolour[k][c] + mag[m]
+logit(a) = kind[k] + poscolour[pos][c] + kindcolour[k][c] + mag[m] + score[s]
 ```
 
 **Graded value targets.** A 4p win flag is a quarter of the signal and nearly
