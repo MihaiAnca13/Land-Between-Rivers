@@ -300,6 +300,25 @@ def main():
         blob = open(args.init, "rb").read()
         end = blob.index(b"\n\n") + 2
         arr = np.frombuffer(blob[end:], dtype="<f4")
+        header = blob[:end].decode().split()
+        got_policy = int(header[header.index("policy_out") + 1])
+        if got_policy == POLICY_OUT - POLICY_SCORE:
+            # A checkpoint from before the immediate-score term has a shorter
+            # policy head. Copy its rows and insert zeros for the new ones, so
+            # the old behaviour carries over unchanged and only the new rows
+            # have to be learned.
+            trunk_n = TRUNK * NFEAT + TRUNK + 2 * (TRUNK * TRUNK + TRUNK)
+            pw = got_policy * TRUNK
+            pb = got_policy
+            arr = np.concatenate([
+                arr[:trunk_n],
+                arr[trunk_n:trunk_n + pw],
+                np.zeros(POLICY_SCORE * TRUNK, dtype="<f4"),
+                arr[trunk_n + pw:trunk_n + pw + pb],
+                np.zeros(POLICY_SCORE, dtype="<f4"),
+                arr[trunk_n + pw + pb:],
+            ])
+            print(f"{args.init}: policy head grown by {POLICY_SCORE} score rows")
         expect = sum(t.numel() for t in [
             net.l1.weight, net.l1.bias, net.l2.weight, net.l2.bias,
             net.l3.weight, net.l3.bias, net.head_policy.weight, net.head_policy.bias,
