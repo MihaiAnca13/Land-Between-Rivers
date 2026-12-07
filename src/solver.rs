@@ -5,98 +5,14 @@ use crate::{
 
 pub struct TigrisAndEuphrates;
 
-fn mix_hash(h: &mut u64, x: u64) {
-    *h ^= x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    *h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
-    *h ^= *h >> 31;
-}
-
-/// Hash the full game state (all 64-bit words of every bitboard, plus leader
-/// owners/hands and the side to move). Using only `low_u64()` collapsed the
-/// top rows and caused spurious repetition detection.
+/// Full state hash used by the transposition table and repetition detector.
+///
+/// Delegates to `TnEGame::position_hash`, which covers every field that can
+/// affect future play (treasures, stack payloads, conflict details, monument
+/// lists, turn fields) but not the RNG stream. Keeping one implementation
+/// stops the search hash and the identity hash from drifting apart.
 fn compute_zobrist_hash(state: &TnEGame) -> u64 {
-    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
-
-    for bb in [
-        &state.board.red_tiles,
-        &state.board.blue_tiles,
-        &state.board.green_tiles,
-        &state.board.black_tiles,
-        &state.board.catastrophes,
-        &state.board.monuments,
-        &state.board.leader_red,
-        &state.board.leader_blue,
-        &state.board.leader_green,
-        &state.board.leader_black,
-    ] {
-        for &w in bb.0 .0.iter() {
-            mix_hash(&mut h, w);
-        }
-    }
-
-    for i in 0..state.num_players as usize {
-        let ps = &state.players.0[i];
-        for l in [
-            ps.placed_red_leader,
-            ps.placed_blue_leader,
-            ps.placed_green_leader,
-            ps.placed_black_leader,
-        ] {
-            let v = l
-                .map(|p| ((p.x as u64) << 8) | p.y as u64)
-                .unwrap_or(u64::MAX);
-            mix_hash(&mut h, v);
-        }
-        let hand = ps.hand_red as u64
-            | ((ps.hand_blue as u64) << 8)
-            | ((ps.hand_green as u64) << 16)
-            | ((ps.hand_black as u64) << 24);
-        mix_hash(&mut h, hand);
-        mix_hash(&mut h, ps.score_treasure as u64);
-        // Tunable colour scores and catastrophes must be part of the key, or a
-        // transposition table can reuse a value from a state with a different
-        // score (the evaluator depends on them).
-        let scores = ps.score_red as u64
-            | ((ps.score_blue as u64) << 8)
-            | ((ps.score_green as u64) << 16)
-            | ((ps.score_black as u64) << 24);
-        mix_hash(&mut h, scores);
-        mix_hash(&mut h, ps.num_catastrophes as u64);
-    }
-
-    // Turn machinery: T&E has several actions per turn and conflict resolution
-    // sub-states, so two states can share a board yet be at different points in
-    // a turn (different legal moves and, with `same_player_continues`, a
-    // different value sign). Include it all. Terminal states (empty stack) are
-    // hashed defensively too, since the principal-variation walk hashes them.
-    mix_hash(&mut h, state.play_action_stack.len() as u64);
-    mix_hash(
-        &mut h,
-        state
-            .last_action_player
-            .index()
-            .map(|i| i as u64 + 1)
-            .unwrap_or(0),
-    );
-    if let Some(gs) = state.state.last() {
-        mix_hash(&mut h, *gs as u64);
-    }
-    if let Some((p, _)) = state.play_action_stack.last() {
-        mix_hash(&mut h, p.index().map(|i| i as u64 + 1).unwrap_or(0));
-    }
-    let conflicts = state.internal_conflict.is_some() as u64
-        + ((state.external_conflict.is_some() as u64) << 1);
-    mix_hash(&mut h, conflicts);
-
-    // Remaining bag: future draws depend on it.
-    let bag = state.bag();
-    let bag_bits = bag.red as u64
-        | ((bag.blue as u64) << 8)
-        | ((bag.green as u64) << 16)
-        | ((bag.black as u64) << 24);
-    mix_hash(&mut h, bag_bits);
-
-    h
+    state.position_hash()
 }
 
 impl minimax::Game for TigrisAndEuphrates {
@@ -134,10 +50,16 @@ impl minimax::Game for TigrisAndEuphrates {
 
     fn get_winner(state: &Self::S) -> Option<minimax::Winner> {
         if state.state.is_empty() {
+            // Terminal value is read from the seat queued to move, not from the
+            // last seat that acted. They differ when the game ends on a war
+            // support or a treasure grab: the action belongs to the previous
+            // turn, but `set_next_player_if_player_turn_over` has already
+            // queued the next turn for the other seat.
+            let to_move = state.play_action_stack.last().map(|(p, _)| *p);
             match state.winner() {
                 Player::None => Some(minimax::Winner::Draw),
-                t if t == state.last_player => Some(minimax::Winner::PlayerJustMoved),
-                _ => Some(minimax::Winner::PlayerToMove),
+                t if Some(t) == to_move => Some(minimax::Winner::PlayerToMove),
+                _ => Some(minimax::Winner::PlayerJustMoved),
             }
         } else {
             None
@@ -790,6 +712,46 @@ mod tests {
         );
     }
 
+    /// A terminal value belongs to the seat queued to move, not the seat that
+    /// took the last sub-action. When a war support or treasure grab ends the
+    /// turn, the two are the same seat in 2p, which used to invert the sign.
+    #[test]
+    fn terminal_value_is_signed_from_the_next_seat() {
+        let mut game = TnEGame::with_start(2, 7, Player::Player1);
+        game.players.0[0].score_red = 3;
+        game.players.0[0].score_blue = 3;
+        game.players.0[0].score_green = 3;
+        game.players.0[0].score_black = 3;
+        game.players.0[1].score_red = 1;
+        game.players.0[1].score_blue = 1;
+        game.players.0[1].score_green = 1;
+        game.players.0[1].score_black = 1;
+        game.state.clear();
+        game.player_turn = Player::Player2;
+        game.last_player = Player::Player2;
+        game.last_action_player = Player::Player2;
+        game.play_action_stack = vec![
+            (Player::Player2, PlayerAction::Normal),
+            (Player::Player2, PlayerAction::Normal),
+        ];
+
+        assert_eq!(
+            <TigrisAndEuphrates as minimax::Game>::get_winner(&game),
+            Some(minimax::Winner::PlayerJustMoved),
+            "P1 won, so the value is a loss for the player to move (P2)"
+        );
+
+        game.players.0[1].score_red = 5;
+        game.players.0[1].score_blue = 5;
+        game.players.0[1].score_green = 5;
+        game.players.0[1].score_black = 5;
+        assert_eq!(
+            <TigrisAndEuphrates as minimax::Game>::get_winner(&game),
+            Some(minimax::Winner::PlayerToMove),
+            "P2 won and is also the player to move"
+        );
+    }
+
     /// The engine's chosen move must always be applicable, including from
     /// forced-conflict sub-states (the ones that used to emit the illegal
     /// `Pass`).
@@ -1236,16 +1198,18 @@ mod tests {
     #[test]
     fn placing_a_green_trader_onto_treasures_collects_them() {
         let mut game = TnEGame::new();
-        // Two tiles each holding a treasure, with an empty cell between them.
-        // Dropping the trader on that cell is what joins them into one
-        // kingdom — and is exactly the case the old ordering missed, because
-        // the treasure check ran before the leader reached the board.
+        // One kingdom holding two treasures, with a red temple next to the
+        // empty square the trader moves onto. The setup used to leave an
+        // empty cell between the treasures and have the leader join the two
+        // groups, which L45-49 forbids now that leaderless groups count.
         game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_tile_type(pos!(3, 6), TileType::Red);
         game.board.set_tile_type(pos!(3, 7), TileType::Black);
+        game.board.set_tile_type(pos!(3, 8), TileType::Red);
         game.board.set_treasure(pos!(3, 5), true);
         game.board.set_treasure(pos!(3, 7), true);
 
-        let target = pos!(3, 6);
+        let target = pos!(3, 9);
         assert_eq!(game.board.get_leader(target), Leader::None);
         assert_eq!(game.board.get_tile_type(target), TileType::Empty);
 

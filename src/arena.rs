@@ -195,7 +195,17 @@ fn finalize(
         ];
     }
     let standings = game.standings();
-    let winner_seat = standings.first().and_then(|(p, _)| p.index());
+    let winner_seat = if hit_cap {
+        // A game cut off at `max_moves` has no winner; counting its current
+        // standings as a win biases every metric that uses win rate.
+        None
+    } else if game.num_players == 2 {
+        // `standings()` always has a first element because it breaks ties by
+        // seat index. Two-player games call an equal score a draw (R13.3).
+        game.winner().index()
+    } else {
+        standings.first().and_then(|(p, _)| p.index())
+    };
     let best = standings.first().map(|(_, s)| *s as i32).unwrap_or(0);
     let second = standings.get(1).map(|(_, s)| *s as i32).unwrap_or(best);
 
@@ -1529,6 +1539,26 @@ mod tests {
             sims: 24,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn two_player_draws_and_capped_games_have_no_winner() {
+        let mut game = TnEGame::with_start(2, 9, Player::Player1);
+        for i in 0..2 {
+            game.players.0[i].score_red = 3;
+            game.players.0[i].score_blue = 3;
+            game.players.0[i].score_green = 3;
+            game.players.0[i].score_black = 3;
+        }
+        let record = finalize(&game, 0, 10, 0, 0, Vec::new(), false, [-1; 3]);
+        assert_eq!(record.winner_seat, None, "2p equal score is a draw");
+
+        game.players.0[0].score_red = 4;
+        game.players.0[0].score_blue = 4;
+        game.players.0[0].score_green = 4;
+        game.players.0[0].score_black = 4;
+        let record = finalize(&game, 0, 10, 0, 0, Vec::new(), true, [-1; 3]);
+        assert_eq!(record.winner_seat, None, "a capped game has no winner");
     }
 
     #[test]

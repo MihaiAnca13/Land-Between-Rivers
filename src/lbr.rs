@@ -434,6 +434,20 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
         finish_round: state.finish_round,
     };
 
+    // A pending decision is a sub-action, not the whole turn. The donor search
+    // must still see the normal actions the active player has left, or it ends
+    // the turn the moment the war/monument resolves. Queue them underneath the
+    // pending action.
+    let pending_actions_left = 2u32.saturating_sub(state.actions_used);
+    let with_remaining_actions = |pending: Vec<(Player, PlayerAction)>| {
+        let mut stack = Vec::with_capacity(pending.len() + pending_actions_left as usize);
+        for _ in 0..pending_actions_left {
+            stack.push((active, PlayerAction::Normal));
+        }
+        stack.extend(pending);
+        stack
+    };
+
     match &state.pending {
         None => {
             let actions_left = 2u32.saturating_sub(state.actions_used).max(1);
@@ -452,10 +466,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     .iter()
                     .map(|code| monument_type(code))
                     .collect::<Result<Vec<_>, _>>()?;
-                game.play_action_stack = vec![(
+                game.play_action_stack = with_remaining_actions(vec![(
                     player_of(pending.seat)?,
                     PlayerAction::BuildMonument(pos_of(offer.at)?, types),
-                )];
+                )]);
                 game.state = vec![GameState::BuildMonument];
             }
             "warOrder" => {
@@ -494,7 +508,8 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.play_action_stack = vec![(player_of(pending.seat)?, flags)];
+                game.play_action_stack =
+                    with_remaining_actions(vec![(player_of(pending.seat)?, flags)]);
                 game.state = vec![GameState::WarSelectLeader];
             }
             "warSupport" => {
@@ -515,8 +530,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.play_action_stack =
-                    vec![(player_of(pending.seat)?, PlayerAction::AddSupport(colour))];
+                game.play_action_stack = with_remaining_actions(vec![(
+                    player_of(pending.seat)?,
+                    PlayerAction::AddSupport(colour),
+                )]);
                 game.state = vec![GameState::AddSupport];
             }
             "revoltSupport" => {
@@ -525,10 +542,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     .as_ref()
                     .ok_or("revoltSupport without a revolt")?;
                 game.internal_conflict = Some(revolt_conflict(revolt, &game.board)?);
-                game.play_action_stack = vec![(
+                game.play_action_stack = with_remaining_actions(vec![(
                     player_of(pending.seat)?,
                     PlayerAction::AddSupport(TileType::Red),
-                )];
+                )]);
                 game.state = vec![GameState::AddSupport];
             }
             other => return Err(format!("unsupported pending kind {other}")),
@@ -750,6 +767,31 @@ mod tests {
             .play_action_stack
             .iter()
             .all(|(p, a)| *p == Player::Player1 && *a == PlayerAction::Normal));
+    }
+
+    #[test]
+    fn pending_decision_keeps_the_turns_remaining_action() {
+        let mut state = opening_state();
+        state["actionsUsed"] = json!(1);
+        state["pending"] = json!({
+            "kind": "monument",
+            "seat": 1,
+            "colour": "R",
+            "offers": [{"at": 20, "types": ["RG", "RB"]}],
+        });
+        let request = json!({"state": state, "seat": 1});
+        let parsed: LbrState = serde_json::from_value(request["state"].clone()).unwrap();
+        let game = lbr_to_donor(&parsed, 3).unwrap();
+
+        assert_eq!(game.play_action_stack.len(), 2);
+        assert_eq!(
+            game.play_action_stack[0],
+            (Player::Player1, PlayerAction::Normal)
+        );
+        assert!(matches!(
+            game.play_action_stack[1].1,
+            PlayerAction::BuildMonument(..)
+        ));
     }
 
     #[test]

@@ -545,14 +545,22 @@ impl TnEGame {
 }
 
 impl TnEGame {
-    /// A hash covering *every* field that can affect future play.
-    ///
-    /// Distinct from `compute_zobrist_hash`, which is tuned for search and skips
-    /// some rarely-changing state (treasure positions, monument list, the RNG
-    /// stream). Both are 64-bit, so neither is collision-free — but a search
-    /// that reuses a node keyed on identity cannot tolerate a collision in the
-    /// fields it omits, so the tree-reuse path gets its own complete hash.
+    /// A hash covering every field that can affect future play except the RNG
+    /// stream. Used by the transposition table and repetition detector, which
+    /// must not treat two positions as different just because their next bag
+    /// draw differs.
+    pub fn position_hash(&self) -> u64 {
+        self.hash_state(false)
+    }
+
+    /// A hash covering *every* field that can affect future play, including the
+    /// RNG stream. The retained search tree uses this: a reused subtree must
+    /// share the exact future draws it was built on.
     pub fn identity_hash(&self) -> u64 {
+        self.hash_state(true)
+    }
+
+    fn hash_state(&self, include_rng: bool) -> u64 {
         let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut mix = |v: u64| {
             h ^= v
@@ -707,7 +715,10 @@ impl TnEGame {
         } else {
             mix(0xBEEF);
         }
-        mix(self.rng.0);
+        mix(self.finish_round as u64);
+        if include_rng {
+            mix(self.rng.0);
+        }
         h
     }
 }
@@ -882,6 +893,9 @@ impl TnEGame {
                 if self.board.get_treasure(to) {
                     return Err(Error::CannotPlaceOverTreasure);
                 }
+                if self.board.get_catastrophe(to) {
+                    return Err(Error::CannotPlaceCatastropheOnCatastrophe);
+                }
             }
             Action::PlaceTile { pos: to, tile_type } => {
                 if self.board.get_tile_type(to) != TileType::Empty {
@@ -889,6 +903,17 @@ impl TnEGame {
                 }
                 if self.board.get_leader(to) != Leader::None {
                     return Err(Error::CannotPlaceOverLeader);
+                }
+                // Monument and catastrophe cells are stored as Empty so the
+                // board can draw them; they are still not legal tile squares.
+                if self.board.get_monument(to) {
+                    return Err(Error::CannotPlaceTileOnMonument);
+                }
+                if self.board.get_catastrophe(to) {
+                    return Err(Error::CannotPlaceTileOnCatastrophe);
+                }
+                if self.board.get_treasure(to) {
+                    return Err(Error::CannotPlaceOverTreasure);
                 }
                 if curr_player_state.get_hand(tile_type) == 0 {
                     return Err(Error::NotEnoughTiles);
@@ -1285,7 +1310,15 @@ impl TnEGame {
                                 .unwrap()
                                 .unification_tile_type;
                             self.check_treasure_at(uni_pos, &mut extra_actions);
-                            self.check_monument(uni_pos, uni_tile_type, &mut extra_actions);
+                            // The monument belongs to the player whose turn
+                            // placed the unification tile, not to whichever
+                            // seat happened to send the last war support.
+                            self.check_monument(
+                                uni_pos,
+                                uni_tile_type,
+                                self.player_turn,
+                                &mut extra_actions,
+                            );
 
                             self.external_conflict = None;
 
@@ -1499,7 +1532,7 @@ impl TnEGame {
                         }
                     }
                     self.check_treasure_at(to, &mut extra_actions);
-                    self.check_monument(to, tile_type, &mut extra_actions);
+                    self.check_monument(to, tile_type, current_player, &mut extra_actions);
                     Some(GameState::Normal)
                 }
             }
@@ -1772,6 +1805,7 @@ impl TnEGame {
         &self,
         pos: Pos,
         color: TileType,
+        owner: Player,
         extra_actions: &mut Vec<(Player, PlayerAction, GameState)>,
     ) {
         // monument can be built on a 2x2 square made of same tiles
@@ -1832,7 +1866,7 @@ impl TnEGame {
 
         if monument && !avail.is_empty() {
             extra_actions.push((
-                self.last_player_normal_action,
+                owner,
                 PlayerAction::BuildMonument(top_left.unwrap(), avail),
                 GameState::BuildMonument,
             ))
@@ -3041,13 +3075,15 @@ impl Board {
         let mut kingdoms = vec![];
         let mut visited = Bitboard::new();
         for neighbor in to.neighbors().iter() {
-            if visited.get(neighbor) {
+            if visited.get(neighbor) || !self.is_connectable(neighbor) {
                 continue;
             }
             let k = self.find_kingdom(neighbor, &mut visited);
-            if k.has_leader() {
-                kingdoms.push(k);
-            }
+            // Leaderless groups are kingdoms too: L61/L78 count them when
+            // deciding whether a tile joins two kingdoms, and R8.1 counts them
+            // for the three-kingdom limit. Callers that need leaders (conflicts,
+            // scoring) read the leader fields, which are `None` here.
+            kingdoms.push(k);
         }
         kingdoms
     }
@@ -3107,7 +3143,6 @@ impl Board {
     /// border `pos` without containing it.
     pub fn nearby_kingdoms_at(&self, pos: Pos) -> u8 {
         let connectable = self.connectable_bitboard();
-        let leaders = self.leader_red | self.leader_blue | self.leader_green | self.leader_black;
         let mut seen = Bitboard::new();
         let mut n = 0;
         for nb in pos.neighbors().iter() {
@@ -3116,7 +3151,7 @@ impl Board {
             }
             let k = self.find_kingdom_map_fast(nb, connectable);
             seen = seen | k;
-            if (k & leaders).count_ones() > 0 && !k.get(pos) {
+            if !k.get(pos) {
                 n += 1;
             }
         }
@@ -3127,17 +3162,16 @@ impl Board {
         // for each grid cell, count number of neighboring kingdoms
         let mut count = [[0_u8; W]; H];
 
-        // Only start from positions with leaders - kingdoms without leaders are skipped anyway
-        let mut remaining_leaders =
-            self.leader_red | self.leader_blue | self.leader_green | self.leader_black;
-
-        // Precompute connectable positions once
+        // Start from every connectable component, not only leader-bearing
+        // ones: a leaderless group still counts for the two-kingdom join rule
+        // (L61/L78) and the three-kingdom limit (R8.1).
         let connectable = self.connectable_bitboard();
+        let mut remaining = connectable;
 
-        while let Some(pos) = remaining_leaders.first_set_pos() {
+        while let Some(pos) = remaining.first_set_pos() {
             // Find kingdom map using fast bitboard flood-fill
             let kingdom_map = self.find_kingdom_map_fast(pos, connectable);
-            remaining_leaders &= !kingdom_map;
+            remaining &= !kingdom_map;
 
             // find surrounding empty cells using bitboard dilate
             let neighbor_mask = kingdom_map.dilate();
@@ -3790,6 +3824,9 @@ pub enum Error {
     CannotPlaceOverTreasure,
     MonumentNot2x2,
     CannotPlaceCatastropheOnMonument,
+    CannotPlaceCatastropheOnCatastrophe,
+    CannotPlaceTileOnMonument,
+    CannotPlaceTileOnCatastrophe,
     CannotPlaceLeaderOnMonument,
     CannotWithdrawLeader,
     OutOfBounds,
@@ -4324,6 +4361,56 @@ mod tests {
         assert_eq!(game.players.get_mut(Player::Player2).score_red, 0);
     }
 
+    /// A leaderless group is still a kingdom for L61/L78. The old join test
+    /// used only leader-bearing groups, so a tile joining a leaderless group to
+    /// a black leader's kingdom scored a point the rules forbid.
+    #[test]
+    fn place_tile_joining_a_leaderless_group_scores_nothing() {
+        let mut game = TnEGame::new();
+        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_tile_type(pos!(3, 8), TileType::Red);
+
+        game.board.set_leader(pos!(3, 7), Leader::Black);
+        game.board.set_player(pos!(3, 7), Player::Player1);
+        game.players.0[0].placed_black_leader = Some(pos!(3, 7));
+        game.players.0[0].hand_red = 1;
+
+        game.process(Action::PlaceTile {
+            pos: pos!(3, 6),
+            tile_type: TileType::Red,
+        })
+        .unwrap();
+
+        assert_eq!(
+            game.players.0[0].score_red, 0,
+            "the tile joined a leaderless group to the leader's kingdom; L61/L78 award no point"
+        );
+    }
+
+    /// R8.1: a tile may not join three kingdoms. A leaderless group counts, so
+    /// the old leader-only `nearby_kingdoms_at` let a three-way join through.
+    #[test]
+    fn place_tile_joining_three_groups_is_rejected_when_one_is_leaderless() {
+        let mut game = TnEGame::new();
+        game.players.0[0].hand_red = 1;
+
+        // Target 1B is empty; its neighbours are two new tiles and the
+        // starting temple at 2B, three separate groups.
+        game.board.set_tile_type(pos!(0, 0), TileType::Red);
+        game.board.set_tile_type(pos!(0, 2), TileType::Red);
+        assert_eq!(game.board.nearby_kingdoms_at(pos!(0, 1)), 3);
+        assert_eq!(
+            game.validate_action(
+                Action::PlaceTile {
+                    pos: pos!(0, 1),
+                    tile_type: TileType::Red
+                },
+                GameState::Normal
+            ),
+            Err(Error::CannotJoinThreeKingdoms)
+        );
+    }
+
     /// The complement of the above: a tile joining a **single** kingdom still
     /// scores for a matching leader, and for a black leader otherwise.
     #[test]
@@ -4834,6 +4921,50 @@ mod tests {
         assert_eq!(ret.unwrap_err(), Error::CannotPlaceCatastropheOnMonument);
     }
 
+    #[test]
+    fn catastrophe_cannot_be_placed_on_another_catastrophe() {
+        let mut game = TnEGame::new();
+        game.board.set_catastrophe(pos!(0, 0), true);
+        assert_eq!(
+            game.validate_action(Action::PlaceCatastrophe(pos!(0, 0)), GameState::Normal),
+            Err(Error::CannotPlaceCatastropheOnCatastrophe)
+        );
+    }
+
+    /// Monument and catastrophe cells are stored as `Empty` so the board can
+    /// draw them. `validate_action` checked only `get_tile_type`, so the human
+    /// UI's click gate accepted a tile on top of either even though the agent's
+    /// `can_place_tile` never offered it.
+    #[test]
+    fn tile_cannot_be_placed_on_monument_or_catastrophe() {
+        let mut game = TnEGame::new();
+        game.players.0[0].hand_red = 1;
+        game.board.set_monument(pos!(0, 0), true);
+        assert_eq!(
+            game.validate_action(
+                Action::PlaceTile {
+                    pos: pos!(0, 0),
+                    tile_type: TileType::Red
+                },
+                GameState::Normal
+            ),
+            Err(Error::CannotPlaceTileOnMonument)
+        );
+
+        game.board.set_monument(pos!(0, 0), false);
+        game.board.set_catastrophe(pos!(0, 0), true);
+        assert_eq!(
+            game.validate_action(
+                Action::PlaceTile {
+                    pos: pos!(0, 0),
+                    tile_type: TileType::Red
+                },
+                GameState::Normal
+            ),
+            Err(Error::CannotPlaceTileOnCatastrophe)
+        );
+    }
+
     /// R11.1: a catastrophe may be placed on an empty space as well as on a
     /// tiled one. `find_catastrophe_positions` used to require a tile, so the
     /// agent's move list (and the old Python availability plane) offered a
@@ -4861,6 +4992,10 @@ mod tests {
     #[test]
     fn test_catastrophe_only_evicts_leader_without_adjacent_temple() {
         let mut game = TnEGame::new();
+
+        // Connect (0,0) to the pre-existing temple at (1,1) first: a leader
+        // may not join two separate kingdoms, and leaderless groups count.
+        game.board.set_tile_type(pos!(0, 1), TileType::Red);
 
         // Place a red tile (temple) at (0,0)
         game.players.0[0].hand_red = 2;
@@ -6541,11 +6676,46 @@ mod multiplayer_tests {
 
 #[cfg(test)]
 mod identity_hash_tests {
+    use super::*;
     use crate::maps::MapSpec;
 
     /// The tree-reuse path keys on this hash, so a collision between two
     /// different positions is not a performance bug — it makes the search
     /// continue from a subtree describing a game that is no longer being played.
+    #[test]
+    fn position_hash_covers_treasures_and_stack_payloads() {
+        let mut a = TnEGame::with_start(2, 3, Player::Player1);
+        let b = a.clone();
+        let treasure = a
+            .board
+            .treasures
+            .iter()
+            .next()
+            .expect("a starting treasure");
+        a.board.set_treasure(treasure, false);
+        assert_ne!(
+            a.position_hash(),
+            b.position_hash(),
+            "a removed treasure changes the position"
+        );
+
+        let mut c = TnEGame::with_start(2, 3, Player::Player1);
+        let mut d = c.clone();
+        c.play_action_stack = vec![(
+            Player::Player1,
+            PlayerAction::TakeTreasure(vec![pos!(0, 0), pos!(0, 1)]),
+        )];
+        d.play_action_stack = vec![(
+            Player::Player1,
+            PlayerAction::TakeTreasure(vec![pos!(0, 1), pos!(0, 2)]),
+        )];
+        assert_ne!(
+            c.position_hash(),
+            d.position_hash(),
+            "different treasure choices are different positions"
+        );
+    }
+
     #[test]
     fn identity_hash_separates_reachable_states() {
         let mut g = MapSpec::default_map().start_game(4, 99);
