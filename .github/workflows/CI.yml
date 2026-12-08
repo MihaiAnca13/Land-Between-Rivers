@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Override .cargo/config.toml's target-cpu=native: cached proc-macro libraries
+# built for one runner's CPU crash rustc (SIGILL) on another.
+env:
+  RUSTFLAGS: -C target-cpu=generic
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -18,7 +23,7 @@ jobs:
           sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxi-dev libgl1-mesa-dev pkg-config
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
+        run: rustup toolchain install  # the version, components and target come from rust-toolchain.toml
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -27,7 +32,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}-v2
 
       - name: Format
         run: cargo fmt --check
