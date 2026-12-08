@@ -15,7 +15,7 @@ The donor engine remains the single rules implementation.
 
 ```sh
 ./build_native.sh   # writes <OBG>/LBR/lbr_rules.so for Django
-./build_wasm.sh     # writes <OBG>/LBR/static/LBR/engine/ for the browser
+./build_wasm.sh     # writes <OBG>/LBR/static/LBR/engine/ and the AI policy + default net to <OBG>/LBR/static/LBR/ai/
 ```
 
 The engine repository's `.cargo/config.toml` sets `-C target-cpu=native`. The
