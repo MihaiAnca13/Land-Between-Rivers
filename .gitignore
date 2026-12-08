@@ -27,3 +27,7 @@ flamegraph_*.svg
 
 # Python caches
 __pycache__/
+
+# LBR web binding build output
+/lbr-web/target
+/lbr-web/out

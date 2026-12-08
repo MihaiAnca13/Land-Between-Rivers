@@ -28,7 +28,7 @@ getrandom = { version = "0.2", features = ["js"] }
 debug = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 name = "tne"
 
 [features]

@@ -245,6 +245,12 @@ pub struct Kingdom {
 }
 
 impl Kingdom {
+    /// Treasures in this kingdom, for callers that need to offer the green
+    /// trader's "take all but one" choice.
+    pub fn treasures(&self) -> &[Pos] {
+        &self.treasures
+    }
+
     fn has_leader(&self) -> bool {
         self.red_leader.is_some()
             || self.black_leader.is_some()
