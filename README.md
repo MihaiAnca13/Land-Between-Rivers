@@ -17,6 +17,7 @@ scores procedural boards, and includes a browser WebAssembly policy used by
 - **Training** — self-play generation and the PyTorch trainer in `train/`.
 - **Maps** — the rulebook board, generated boards, and a MAP-Elites map search.
 - **LBR policy** — a WebAssembly bridge for the OnlineBoardGamers browser AI.
+- **Web bindings** — `lbr-web/`, a thin LBR JSON adapter with PyO3 and Wasm bindings; it contains no rules.
 
 ## Play
 
@@ -56,6 +57,13 @@ cargo run --release --features game -- play --map twin-bends
 ![A portfolio of generated boards](docs/maps/portfolio.png)
 
 ## Build and test
+
+Build the Django and Wasm LBR bindings:
+
+```sh
+lbr-web/build_native.sh   # writes <OBG>/LBR/lbr_rules.so
+lbr-web/build_wasm.sh     # writes <OBG>/LBR/static/LBR/engine/
+```
 
 ```sh
 cargo test --release
