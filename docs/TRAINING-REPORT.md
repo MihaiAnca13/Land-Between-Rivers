@@ -145,7 +145,7 @@ sims, unrecorded): 2000 games ≈ 51–69 min on 32 cores, ~37k rows. Reproduce:
         --seats az:400:0.7,azb:400:0.7
 
 Profile of the arena at 400 sims (perf, 30 s): network forward 28–34%,
-`nearby_kingdom_count` 11–20% (now avoided in `validate_action`), kingdom
+`kingdoms_near_count` 11–20% (now avoided in `check_action`), kingdom
 flood fills ~8%, malloc/free ~6%.
 
 Known oddity, not investigated: low-sim heuristic agents (sims ≤ 30) score

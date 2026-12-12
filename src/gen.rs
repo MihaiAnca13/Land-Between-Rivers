@@ -264,7 +264,7 @@ fn play_game(
             Action::TakeTreasure(_) => treasures_taken += 1,
             _ => {}
         }
-        if state.process(r.action).is_err() {
+        if state.try_step(r.action).is_err() {
             break;
         }
         plies += 1;
@@ -279,7 +279,7 @@ fn play_game(
     // quarter of the signal and almost constant until the endgame, whereas the
     // margin the game is actually scored on moves from the first turn.
     let scores: Vec<u8> = (0..np)
-        .map(|i| state.players.0[i].calculate_score())
+        .map(|i| state.players.0[i].total_score())
         .collect();
     let mean = scores.iter().map(|s| *s as f32).sum::<f32>() / scores.len() as f32;
     let top = *scores.iter().max().unwrap_or(&0);

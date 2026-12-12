@@ -1,9 +1,9 @@
 use game::Action;
 use game::Leader;
 use game::Pos;
-use game::TileType;
-use history::GameDump;
-use history::HistoryBuffer;
+use game::TileKind;
+use history::SaveFile;
+use history::Timeline;
 use minimax::perft;
 use minimax::Game;
 use minimax::Negamax;
@@ -11,8 +11,8 @@ use minimax::Strategy;
 
 use crate::game::Player;
 use crate::{
-    game::TnEGame,
-    solver::{EngineWeights, Evaluator, TigrisAndEuphrates},
+    game::Match,
+    solver::{EngineWeights, Evaluator, SearchGame},
 };
 
 pub mod game;
@@ -118,7 +118,7 @@ fn main() {
                     "(none)"
                 }
             );
-            visualizer::play_against(game, me, cfg, net, seed, map.name.clone());
+            visualizer::play_vs_ai(game, me, cfg, net, seed, map.name.clone());
         }
         "selfplay" => {
             // Visual self-play when launched from the game build with no flags;
@@ -126,10 +126,10 @@ fn main() {
             #[cfg(feature = "game")]
             {
                 if !args.iter().any(|a| a.starts_with("--")) {
-                    // 4-player, not `TnEGame::new()`: the rulebook is "a game
+                    // 4-player, not `Match::new()`: the rulebook is "a game
                     // for 3 to 4 players", and the 2-player default also hid the
                     // seats whose leader pieces used to be missing entirely.
-                    visualizer::play_self_play(
+                    visualizer::watch_self_play(
                         maps::MapSpec::default_map().start_game(4, fresh_seed()),
                     );
                     return;
@@ -1131,7 +1131,7 @@ fn cmd_nnbench(args: &[String]) {
                 println!("  ply {moves}: identity={:016x}", game.identity_hash());
             }
             if let Some(r) = agent.search(&game) {
-                if game.process(r.action).is_err() {
+                if game.try_step(r.action).is_err() {
                     break;
                 }
                 moves += 1;
@@ -1462,25 +1462,25 @@ fn cmd_eval_maps(args: &[String]) {
 
 #[cfg(feature = "game")]
 pub fn view_custom() {
-    let mut game = HistoryBuffer::new();
-    game.process(Action::PlaceTile {
+    let mut game = Timeline::new();
+    game.try_step(Action::PlaceTile {
         pos: pos!(0, 0),
-        tile_type: TileType::Red,
+        tile_type: TileKind::Red,
     })
     .unwrap();
-    visualizer::history_viewer(game.history);
+    visualizer::replay_viewer(game.history);
 }
 
 #[cfg(feature = "game")]
 pub fn view_history_json(path: &str) {
-    let buf = HistoryBuffer::load(path).unwrap();
-    visualizer::history_viewer(buf.history);
+    let buf = Timeline::load(path).unwrap();
+    visualizer::replay_viewer(buf.history);
 }
 
 /// Run the shipped agent on a dumped position and explain the root: which
 /// actions survived the child cap, their blended priors and their visit counts.
 fn cmd_why(path: &str, args: &[String]) {
-    let dump = GameDump::load(path).unwrap_or_else(|e| {
+    let dump = SaveFile::load(path).unwrap_or_else(|e| {
         eprintln!("could not load dump {path}: {e}");
         std::process::exit(1);
     });
@@ -1667,7 +1667,7 @@ fn cmd_why(path: &str, args: &[String]) {
     println!("  {:>7} {:>7} {:>7}  action", "blend", "heur", "net");
     for &j in &sample {
         let mut succ = game.clone();
-        if succ.process(res.root_actions[j]).is_err() {
+        if succ.try_step(res.root_actions[j]).is_err() {
             continue;
         }
         let heur = evaluator.utility_vector(&succ)[actor.index().unwrap_or(0)];
@@ -1700,7 +1700,7 @@ fn cmd_why(path: &str, args: &[String]) {
 /// non-Normal pending state whose generator yields nothing, or a Normal state
 /// with no placement, is a stuck position and the dump says so outright.
 fn inspect_dump(path: &str) {
-    let dump = GameDump::load(path).unwrap_or_else(|e| {
+    let dump = SaveFile::load(path).unwrap_or_else(|e| {
         eprintln!("could not load dump {path}: {e}");
         std::process::exit(1);
     });
@@ -1725,7 +1725,7 @@ fn inspect_dump(path: &str) {
         "ui: swap_mode={} catastrophe_mode={} pending_support={:?} selected={:?}",
         dump.swap_mode, dump.catastrophe_mode, dump.pending_support, dump.selected
     );
-    println!("action_stack: {:?}", game.play_action_stack);
+    println!("action_stack: {:?}", game.prompt_stack);
     println!("game state stack: {:?}", game.state);
 
     let actions = puct::legal_actions(game);
@@ -1749,8 +1749,8 @@ fn inspect_dump(path: &str) {
         }
     }
     println!(
-        "internal_conflict: {:?}\nexternal_conflict: {:?}",
-        game.internal_conflict, game.external_conflict
+        "pending_revolt: {:?}\nexternal_conflict: {:?}",
+        game.pending_revolt, game.pending_wars
     );
 
     println!("\nhands / scores:");
@@ -1770,16 +1770,16 @@ fn inspect_dump(path: &str) {
         println!(
             "  {:?}: hand R{} B{} G{} K{}   score R{} B{} G{} K{} +{} = {}   catastrophes {}",
             p,
-            ps.get_hand(TileType::Red),
-            ps.get_hand(TileType::Blue),
-            ps.get_hand(TileType::Green),
-            ps.get_hand(TileType::Black),
+            ps.get_hand(TileKind::Red),
+            ps.get_hand(TileKind::Blue),
+            ps.get_hand(TileKind::Green),
+            ps.get_hand(TileKind::Black),
             ps.score_red,
             ps.score_blue,
             ps.score_green,
             ps.score_black,
             ps.score_treasure,
-            ps.calculate_score(),
+            ps.total_score(),
             ps.num_catastrophes,
         );
     }
@@ -1790,7 +1790,7 @@ fn inspect_dump(path: &str) {
 
 /// A compact text rendering of the board, one character per tile and one per
 /// leader, so a snapshot is readable without the window.
-fn render_board(game: &TnEGame) -> String {
+fn render_board(game: &Match) -> String {
     let w = game.board.width as usize;
     let h = game.board.height as usize;
     let mut out = String::new();
@@ -1809,11 +1809,11 @@ fn render_board(game: &TnEGame) -> String {
                 y: y as u8,
             };
             let tile = match game.board.get_tile_type(pos) {
-                TileType::Red => 'R',
-                TileType::Blue => 'B',
-                TileType::Green => 'G',
-                TileType::Black => 'K',
-                TileType::Empty => {
+                TileKind::Red => 'R',
+                TileKind::Blue => 'B',
+                TileKind::Green => 'G',
+                TileKind::Black => 'K',
+                TileKind::Empty => {
                     if game.board.river.get(pos) {
                         '~'
                     } else {
@@ -1853,23 +1853,23 @@ fn render_board(game: &TnEGame) -> String {
 }
 
 fn test_play() {
-    let mut history = HistoryBuffer::new();
+    let mut history = Timeline::new();
 
     // Depth 4 for stronger AI play (looks 4 plies ahead)
     let mut p1_strat = Negamax::new(Evaluator::default(), 4);
     let mut p2_strat = Negamax::new(Evaluator::default(), 4);
 
-    while TigrisAndEuphrates::get_winner(history.last_mut()).is_none() {
+    while SearchGame::get_winner(history.last_mut()).is_none() {
         let curr_player = history.last_mut().next_player();
         let strategy = match curr_player {
-            Player::Player1 => &mut p1_strat as &mut dyn Strategy<TigrisAndEuphrates>,
-            Player::Player2 => &mut p2_strat as &mut dyn Strategy<TigrisAndEuphrates>,
+            Player::Player1 => &mut p1_strat as &mut dyn Strategy<SearchGame>,
+            Player::Player2 => &mut p2_strat as &mut dyn Strategy<SearchGame>,
             _ => unreachable!(),
         };
         match strategy.choose_move(&mut history.last_mut()) {
             Some(m) => {
                 println!("{:?}: {:?}", curr_player, &m);
-                let ret = history.process(m);
+                let ret = history.try_step(m);
                 if ret.is_err() {
                     history.save("out.json").unwrap();
                     ret.unwrap();
@@ -1882,16 +1882,16 @@ fn test_play() {
         }
         println!(
             "[score {}:{}]",
-            history.last_mut().players.0[0].calculate_score(),
-            history.last_mut().players.0[1].calculate_score()
+            history.last_mut().players.0[0].total_score(),
+            history.last_mut().players.0[1].total_score()
         );
     }
 }
 
 fn test_perft() {
     // Deterministic starting position (fixed seed) so the benchmark is stable.
-    let mut state = TnEGame::with_start(2, 0x5EED, Player::Player1);
-    perft::<TigrisAndEuphrates>(&mut state, 4, false);
+    let mut state = Match::with_start(2, 0x5EED, Player::Player1);
+    perft::<SearchGame>(&mut state, 4, false);
 }
 
 #[cfg(test)]

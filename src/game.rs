@@ -55,30 +55,30 @@ static POS_TO_BITBOARD: Lazy<[[Bitboard; W]; H]> = Lazy::new(|| {
 });
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Players(pub [PlayerState; 4]);
+pub struct Players(pub [SeatState; 4]);
 impl Players {
-    pub fn get(&self, player: Player) -> &PlayerState {
+    pub fn get(&self, player: Player) -> &SeatState {
         &self.0[player.index().expect("inactive player")]
     }
-    pub fn get_mut(&mut self, player: Player) -> &mut PlayerState {
+    pub fn get_mut(&mut self, player: Player) -> &mut SeatState {
         &mut self.0[player.index().expect("inactive player")]
     }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Monument {
-    pub monument_type: MonumentType,
+    pub monument_type: MonumentKind,
     pub pos_top_left: Pos,
 }
 
 /// record last N moves
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MoveHistory<const N: usize> {
+pub struct MoveLog<const N: usize> {
     pub last_placed_tiles: Vec<Option<Pos>>,
     pub last_moved_leaders: Vec<Option<Pos>>,
 }
 
-impl<const N: usize> MoveHistory<N> {
+impl<const N: usize> MoveLog<N> {
     pub fn new() -> Self {
         Self {
             last_placed_tiles: vec![None; N],
@@ -104,19 +104,22 @@ impl<const N: usize> MoveHistory<N> {
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TnEGame {
+pub struct Match {
     pub board: Board,
     pub players: Players,
-    pub move_history: MoveHistory<6>,
+    pub move_history: MoveLog<6>,
     pub bag: Tiles,
 
-    pub available_monuments: Vec<MonumentType>,
+    pub available_monuments: Vec<MonumentKind>,
     pub monuments: Vec<Monument>,
 
-    pub state: Vec<GameState>,
+    pub state: Vec<Stage>,
 
-    pub play_action_stack: Vec<(Player, PlayerAction)>,
-    pub player_turn: Player,
+    #[serde(rename = "play_action_stack")]
+
+    pub prompt_stack: Vec<(Player, Prompt)>,
+    #[serde(rename = "player_turn")]
+    pub active_seat: Player,
 
     /// the last player who executed 2 actions
     pub last_player: Player,
@@ -128,10 +131,12 @@ pub struct TnEGame {
     pub last_action_player: Player,
 
     /// Revolt
-    pub internal_conflict: Option<Conflict>,
+    #[serde(rename = "internal_conflict")]
+    pub pending_revolt: Option<Conflict>,
 
     /// War
-    pub external_conflict: Option<ExternalConflict>,
+    #[serde(rename = "external_conflict")]
+    pub pending_wars: Option<WarSet>,
 
     /// Number of active players (2, 3 or 4).
     #[serde(default = "default_num_players")]
@@ -210,18 +215,18 @@ impl Rng {
     }
 }
 
-impl std::fmt::Debug for TnEGame {
+impl std::fmt::Debug for Match {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TnE")
             .field("board", &self.board)
             .field("players", &self.players)
             .field("bag", &self.bag)
             .field("state", &self.state)
-            .field("play_action_stack", &self.play_action_stack)
-            .field("player_turn", &self.player_turn)
+            .field("prompt_stack", &self.prompt_stack)
+            .field("active_seat", &self.active_seat)
             .field("last_player", &self.last_player)
-            .field("internal_conflict", &self.internal_conflict)
-            .field("external_conflict", &self.external_conflict)
+            .field("pending_revolt", &self.pending_revolt)
+            .field("pending_wars", &self.pending_wars)
             .finish()
     }
 }
@@ -252,7 +257,7 @@ impl Kingdom {
             || self.blue_leader.is_some()
     }
 
-    pub fn get_leader_info(&self, leader: Leader) -> Option<(Player, Pos, u8)> {
+    pub fn leader_info(&self, leader: Leader) -> Option<(Player, Pos, u8)> {
         match leader {
             Leader::Red => self.red_leader.map(|(p, pos)| (p, pos, self.red_tiles)),
             Leader::Black => self.black_leader.map(|(p, pos)| (p, pos, self.black_tiles)),
@@ -263,14 +268,14 @@ impl Kingdom {
     }
 }
 
-impl Default for TnEGame {
+impl Default for Match {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TnEGame {
-    /// Seed used by the test-build constructor of [`TnEGame::new`].
+impl Match {
+    /// Seed used by the test-build constructor of [`Match::new`].
     #[cfg(test)]
     pub const TEST_SEED: u64 = 0x5EED_C0DE;
 
@@ -288,7 +293,7 @@ impl TnEGame {
     /// Test-build constructor: same game, fixed seed.
     ///
     /// The runtime constructor is time-seeded, so every test written against it
-    /// got a *random* starting hand and could fail intermittently — `TnEGame::new`
+    /// got a *random* starting hand and could fail intermittently — `Match::new`
     /// is called 47 times in this module's tests alone, and
     /// `tests::test_generate_move` (which places a red tile straight from the
     /// opening hand) failed 3 times in 60 runs on unmodified code. A test that
@@ -340,18 +345,18 @@ impl TnEGame {
         let rng = Rng::new(seed);
         let starting_temples = board.temple_count();
 
-        let mut game = TnEGame {
+        let mut game = Match {
             board,
-            players: Players([PlayerState::new(); 4]),
-            state: vec![GameState::Normal],
-            move_history: MoveHistory::new(),
+            players: Players([SeatState::new(); 4]),
+            state: vec![Stage::Normal],
+            move_history: MoveLog::new(),
             available_monuments: vec![
-                MonumentType::RedGreen,
-                MonumentType::RedBlue,
-                MonumentType::GreenBlue,
-                MonumentType::BlackRed,
-                MonumentType::BlackGreen,
-                MonumentType::BlackBlue,
+                MonumentKind::RedGreen,
+                MonumentKind::RedBlue,
+                MonumentKind::GreenBlue,
+                MonumentKind::BlackRed,
+                MonumentKind::BlackGreen,
+                MonumentKind::BlackBlue,
             ],
             monuments: vec![],
             // Rulebook L13-14: 153 civilization tiles total (57 red, 36 blue,
@@ -372,13 +377,13 @@ impl TnEGame {
                 green: 30,
                 blue: 36,
             },
-            play_action_stack: vec![
-                (start_player, PlayerAction::Normal),
-                (start_player, PlayerAction::Normal),
+            prompt_stack: vec![
+                (start_player, Prompt::Normal),
+                (start_player, Prompt::Normal),
             ],
-            player_turn: start_player,
-            internal_conflict: None,
-            external_conflict: None,
+            active_seat: start_player,
+            pending_revolt: None,
+            pending_wars: None,
             last_player: Player::None,
             last_action_player: Player::None,
             last_player_normal_action: Player::None,
@@ -426,7 +431,7 @@ impl TnEGame {
     }
 
     /// Copy everything `viewer` cannot see (other hands, bag, RNG) from `other`.
-    pub fn copy_hidden_from(&mut self, other: &TnEGame, viewer: Player) {
+    pub fn copy_hidden_from(&mut self, other: &Match, viewer: Player) {
         for i in 0..self.num_players as usize {
             if Some(i) != viewer.index() {
                 let (o, p) = (&other.players.0[i], &mut self.players.0[i]);
@@ -450,7 +455,7 @@ impl TnEGame {
 /// recomputes them.
 #[derive(Clone, Copy, Debug)]
 pub struct ConflictStanding {
-    pub colour: TileType,
+    pub colour: TileKind,
     pub is_internal: bool,
     pub attacker: Player,
     pub attacker_base: u8,
@@ -481,23 +486,23 @@ impl ConflictStanding {
     }
 }
 
-impl TnEGame {
+impl Match {
     /// Every conflict currently on the board, in resolution order.
     pub fn conflict_standings(&self) -> Vec<ConflictStanding> {
         let mut out = Vec::new();
 
-        let count_in_kingdom = |at: Pos, t: TileType| -> u8 {
+        let count_in_kingdom = |at: Pos, t: TileKind| -> u8 {
             // As in the resolution: measure each leader's own kingdom, not the
             // one produced by treating the pending unification tile as a tile.
             let k = self
                 .board
-                .find_kingdom_excluding(at, self.board.unification_tile);
+                .kingdom_at_excluding(at, self.board.unification_tile);
             let bb = match t {
-                TileType::Red => k.map & self.board.red_tiles,
-                TileType::Blue => k.map & self.board.blue_tiles,
-                TileType::Green => k.map & self.board.green_tiles,
-                TileType::Black => k.map & self.board.black_tiles,
-                TileType::Empty => Bitboard::new(),
+                TileKind::Red => k.map & self.board.red_tiles,
+                TileKind::Blue => k.map & self.board.blue_tiles,
+                TileKind::Green => k.map & self.board.green_tiles,
+                TileKind::Black => k.map & self.board.black_tiles,
+                TileKind::Empty => Bitboard::new(),
             };
             bb.count_ones()
         };
@@ -532,10 +537,10 @@ impl TnEGame {
             });
         };
 
-        if let Some(c) = self.internal_conflict.as_ref() {
+        if let Some(c) = self.pending_revolt.as_ref() {
             push(c, true);
         }
-        if let Some(ec) = self.external_conflict.as_ref() {
+        if let Some(ec) = self.pending_wars.as_ref() {
             for c in ec.conflicts.iter() {
                 push(c, false);
             }
@@ -544,7 +549,7 @@ impl TnEGame {
     }
 }
 
-impl TnEGame {
+impl Match {
     /// A hash covering every field that can affect future play except the RNG
     /// stream. Used by the transposition table and repetition detector, which
     /// must not treat two positions as different just because their next bag
@@ -636,11 +641,11 @@ impl TnEGame {
         for (i, s) in self.state.iter().enumerate() {
             mix((*s as u64) << 8 | i as u64);
         }
-        for (i, (p, a)) in self.play_action_stack.iter().enumerate() {
+        for (i, (p, a)) in self.prompt_stack.iter().enumerate() {
             mix((p.index().map(|x| x as u64 + 1).unwrap_or(0)) << 16 | i as u64);
             match a {
-                PlayerAction::AddSupport(t) => mix(1 << 32 | *t as u64),
-                PlayerAction::SelectLeader {
+                Prompt::AddSupport(t) => mix(1 << 32 | *t as u64),
+                Prompt::SelectLeader {
                     red,
                     blue,
                     green,
@@ -650,14 +655,14 @@ impl TnEGame {
                     | ((*blue as u64) << 1)
                     | ((*green as u64) << 2)
                     | ((*black as u64) << 3)),
-                PlayerAction::Normal => mix(3 << 32),
-                PlayerAction::TakeTreasure(v) => {
+                Prompt::Normal => mix(3 << 32),
+                Prompt::TakeTreasure(v) => {
                     mix(4 << 32 | v.len() as u64);
                     for p in v {
                         mix((p.x as u64) << 8 | p.y as u64);
                     }
                 }
-                PlayerAction::BuildMonument(p, v) => {
+                Prompt::BuildMonument(p, v) => {
                     mix(5 << 32 | ((p.x as u64) << 8 | p.y as u64));
                     for m in v {
                         mix(*m as u64);
@@ -665,7 +670,7 @@ impl TnEGame {
                 }
             }
         }
-        mix(self.player_turn.index().map(|i| i as u64 + 1).unwrap_or(0));
+        mix(self.active_seat.index().map(|i| i as u64 + 1).unwrap_or(0));
         mix(self.last_player.index().map(|i| i as u64 + 1).unwrap_or(0));
         mix(self
             .last_player_normal_action
@@ -678,7 +683,7 @@ impl TnEGame {
             .map(|i| i as u64 + 1)
             .unwrap_or(0));
         mix(self.start_player.index().map(|i| i as u64 + 1).unwrap_or(0));
-        if let Some(c) = &self.internal_conflict {
+        if let Some(c) = &self.pending_revolt {
             mix(c.conflict_leader as u64);
             mix(c.attacker.index().map(|i| i as u64 + 1).unwrap_or(0));
             mix(c.defender.index().map(|i| i as u64 + 1).unwrap_or(0));
@@ -694,7 +699,7 @@ impl TnEGame {
         } else {
             mix(0xDEAD);
         }
-        if let Some(e) = &self.external_conflict {
+        if let Some(e) = &self.pending_wars {
             mix(e.unification_tile_type as u64);
             mix((e.unification_tile_pos.x as u64) << 8 | e.unification_tile_pos.y as u64);
             mix(e.conflicts.len() as u64);
@@ -723,28 +728,28 @@ impl TnEGame {
     }
 }
 
-impl TnEGame {
+impl Match {
     /// Validate a single action, computing the kingdom count for it.
     ///
     /// Fine for one-off checks; batch validation should use
-    /// [`Self::validate_action_with`] instead.
-    pub fn validate_action(&self, action: Action, state: GameState) -> Result<()> {
+    /// [`Self::check_action_with`] instead.
+    pub fn check_action(&self, action: Action, state: Stage) -> Result<()> {
         // One action needs the count at one cell: a few local flood fills,
         // not the whole-board pass (which was ~15% of search time via `process`).
-        self.validate_inner(action, state, &|p| self.board.nearby_kingdoms_at(p))
+        self.validate_inner(action, state, &|p| self.board.kingdoms_near(p))
     }
 
     /// Validate `action` against a caller-supplied kingdom count.
     ///
-    /// `nearby_kingdom_count` is a full-board flood fill over every leader, and
+    /// `kingdoms_near_count` is a full-board flood fill over every leader, and
     /// move generation validates *every* candidate move at the same board
     /// position — so recomputing it per move meant ~200 identical board-wide
     /// computations per tree expansion. It is hoisted out here: callers that
     /// validate many moves compute it once and reuse it.
-    pub fn validate_action_with(
+    pub fn check_action_with(
         &self,
         action: Action,
-        state: GameState,
+        state: Stage,
         kingdom_count: &[[u8; W]; H],
     ) -> Result<()> {
         self.validate_inner(action, state, &|p| {
@@ -755,28 +760,28 @@ impl TnEGame {
     fn validate_inner(
         &self,
         action: Action,
-        state: GameState,
+        state: Stage,
         kingdom_count: &dyn Fn(Pos) -> u8,
     ) -> Result<()> {
         let current_player = self.next_player();
-        let curr_player_state = self.players.get(current_player);
+        let hand = self.players.get(current_player);
 
-        let is_valid = match (state, action) {
-            (GameState::Normal, Action::PlaceTile { .. })
-            | (GameState::Normal, Action::PlaceLeader { .. })
-            | (GameState::Normal, Action::WithdrawLeader(_))
-            | (GameState::Normal, Action::ReplaceTile(_))
-            | (GameState::Normal, Action::PlaceCatastrophe(_))
-            | (GameState::Normal, Action::Pass)
-            | (GameState::TakeTreasure, Action::TakeTreasure { .. })
-            | (GameState::WarSelectLeader, Action::WarSelectLeader(_))
-            | (GameState::BuildMonument, Action::BuildMonument(_))
-            | (GameState::BuildMonument, Action::DeclineMonument)
-            | (GameState::AddSupport, Action::AddSupport(_)) => true,
-            _ => false,
-        };
+        let fits_state = matches!(
+            (state, action),
+            (Stage::Normal, Action::PlaceTile { .. })
+                | (Stage::Normal, Action::PlaceLeader { .. })
+                | (Stage::Normal, Action::WithdrawLeader(_))
+                | (Stage::Normal, Action::ReplaceTile(_))
+                | (Stage::Normal, Action::PlaceCatastrophe(_))
+                | (Stage::Normal, Action::Pass)
+                | (Stage::TakeTreasure, Action::TakeTreasure { .. })
+                | (Stage::WarSelectLeader, Action::WarSelectLeader(_))
+                | (Stage::BuildMonument, Action::BuildMonument(_))
+                | (Stage::BuildMonument, Action::DeclineMonument)
+                | (Stage::AddSupport, Action::AddSupport(_))
+        );
 
-        if !is_valid {
+        if !fits_state {
             return Err(Error::InvalidAction(state, action));
         }
 
@@ -801,7 +806,7 @@ impl TnEGame {
                 // previous `SPECIAL_BORDER_POSITIONS` hardcoded two cells and
                 // let the other eight winged-beast temples be taken out of
                 // order.
-                let PlayerAction::TakeTreasure(available) = self.next_action() else {
+                let Prompt::TakeTreasure(available) = self.next_action() else {
                     unreachable!()
                 };
                 let nearest = available
@@ -814,13 +819,13 @@ impl TnEGame {
                 }
             }
             Action::AddSupport(n) => {
-                let PlayerAction::AddSupport(tile_type) = self.next_action() else {
+                let Prompt::AddSupport(tile_type) = self.next_action() else {
                     unreachable!()
                 };
                 // we must be in a conflict
                 let conflict = match (
-                    self.internal_conflict.as_ref(),
-                    self.external_conflict.as_ref(),
+                    self.pending_revolt.as_ref(),
+                    self.pending_wars.as_ref(),
                 ) {
                     (Some(c), _) => c,
                     (_, Some(conflicts)) => {
@@ -851,13 +856,13 @@ impl TnEGame {
                 }
 
                 // the player must have the tile they are trying to add support with
-                if curr_player_state.get_hand(tile_type) < n {
+                if hand.get_hand(tile_type) < n {
                     return Err(Error::NotEnoughTiles);
                 }
             }
             Action::WarSelectLeader(leader) => {
                 // we must be in an external conflict
-                let Some(conflicts) = &self.external_conflict else {
+                let Some(conflicts) = &self.pending_wars else {
                     return Err(Error::NoExternalConflict);
                 };
 
@@ -879,7 +884,7 @@ impl TnEGame {
                 }
             }
             Action::PlaceCatastrophe(to) => {
-                if curr_player_state.num_catastrophes == 0 {
+                if hand.num_catastrophes == 0 {
                     return Err(Error::NoCatastrophes);
                 }
                 // cannot be placed if the destination contains a leader
@@ -898,7 +903,7 @@ impl TnEGame {
                 }
             }
             Action::PlaceTile { pos: to, tile_type } => {
-                if self.board.get_tile_type(to) != TileType::Empty {
+                if self.board.get_tile_type(to) != TileKind::Empty {
                     return Err(Error::CannotPlaceTileOverTile);
                 }
                 if self.board.get_leader(to) != Leader::None {
@@ -915,13 +920,13 @@ impl TnEGame {
                 if self.board.get_treasure(to) {
                     return Err(Error::CannotPlaceOverTreasure);
                 }
-                if curr_player_state.get_hand(tile_type) == 0 {
+                if hand.get_hand(tile_type) == 0 {
                     return Err(Error::NotEnoughTiles);
                 }
 
                 // only blue can be and must be placed on river
                 let is_river = self.board.river.get(to);
-                if let TileType::Blue = tile_type {
+                if let TileKind::Blue = tile_type {
                     if !is_river {
                         return Err(Error::MustPlaceBlueOnRiver);
                     }
@@ -941,7 +946,7 @@ impl TnEGame {
                 // Moving an on-board leader may not split its kingdom and
                 // rejoin the pieces (rulebook L49). Placing from off the board
                 // has no existing kingdom to split.
-                if let Some(from) = curr_player_state.get_leader(leader) {
+                if let Some(from) = hand.get_leader(leader) {
                     if from != pos && self.board.move_would_split_and_rejoin(from, pos) {
                         return Err(Error::CannotSplitAndRejoin);
                     }
@@ -964,29 +969,24 @@ impl TnEGame {
                 blue,
             }) => {
                 // confirm that the player has enough tiles
-                if curr_player_state.hand_red < red
-                    || curr_player_state.hand_black < black
-                    || curr_player_state.hand_green < green
-                    || curr_player_state.hand_blue < blue
+                if hand.hand_red < red
+                    || hand.hand_black < black
+                    || hand.hand_green < green
+                    || hand.hand_blue < blue
                 {
                     return Err(Error::NotEnoughTiles);
                 }
             }
             Action::Pass => {}
             Action::BuildMonument(monument_type) => {
-                let PlayerAction::BuildMonument(pos_top_left, ..) = self.next_action() else {
+                let Prompt::BuildMonument(pos_top_left, ..) = self.next_action() else {
                     unreachable!()
                 };
-                let pos_top_right = pos_top_left + pos!(0, 1);
-                let pos_bottom_left = pos_top_left + pos!(1, 0);
-                let pos_bottom_right = pos_top_left + pos!(1, 1);
-                if self.board.get_tile_type(pos_top_left) != self.board.get_tile_type(pos_top_right)
-                    || self.board.get_tile_type(pos_top_left)
-                        != self.board.get_tile_type(pos_bottom_left)
-                    || self.board.get_tile_type(pos_top_left)
-                        != self.board.get_tile_type(pos_bottom_right)
-                    || !monument_type.matches(self.board.get_tile_type(pos_top_left))
-                {
+                let colour = self.board.get_tile_type(pos_top_left);
+                let same_colour = [pos!(0, 1), pos!(1, 0), pos!(1, 1)]
+                    .into_iter()
+                    .all(|offset| self.board.get_tile_type(pos_top_left + offset) == colour);
+                if !same_colour || !monument_type.matches(colour) {
                     return Err(Error::MonumentNot2x2);
                 }
             }
@@ -998,606 +998,468 @@ impl TnEGame {
         Ok(())
     }
 
-    pub fn process_action(
+    pub fn apply_action(
         &mut self,
         action: Action,
         current_player: Player,
-        current_player_action: PlayerAction,
-    ) -> (Option<GameState>, Vec<(Player, PlayerAction, GameState)>) {
-        let curr_player = self.players.get_mut(current_player);
-        let mut extra_actions = Vec::new();
+        current_player_action: Prompt,
+    ) -> (Option<Stage>, Vec<(Player, Prompt, Stage)>) {
+        // Every action is taken by an active seat; this panics otherwise.
+        self.players.get(current_player);
+        let mut follow_ups = Vec::new();
 
         let next_state = match action {
             Action::BuildMonument(monument_type) => {
-                let PlayerAction::BuildMonument(pos_top_left, ..) = current_player_action else {
+                let Prompt::BuildMonument(top_left, ..) = current_player_action else {
                     panic!();
                 };
-                let positions = [
-                    pos_top_left,
-                    pos_top_left.right(),
-                    pos_top_left.down(),
-                    pos_top_left.down().right(),
-                ];
-
-                // Collect all positions adjacent to the monument for leader eviction check
-                let mut adjacent_positions = Bitboard::new();
-                for pos in positions.iter() {
-                    adjacent_positions |= pos.neighbors();
-                }
-
-                // Build the monument - flip tiles facedown
-                for pos in positions.iter() {
-                    self.board.set_monument(*pos, true);
-                    self.board.set_leader(*pos, Leader::None);
-                    self.board.set_tile_type(*pos, TileType::Empty);
-                }
-
-                self.monuments.push(Monument {
-                    monument_type,
-                    pos_top_left,
-                });
-
-                // Remove the monument from available monuments
-                self.available_monuments.retain(|m| *m != monument_type);
-
-                // Evict any leaders that are no longer adjacent to temples
-                // (since the monument tiles are now facedown and don't count as temples)
-                for pos in adjacent_positions.iter() {
-                    self.evict_leader_if_not_adjacent_to_temple(pos);
-                }
-
+                self.build_monument(monument_type, top_left);
                 None
             }
-            Action::DeclineMonument => {
-                // Player chose not to build a monument - just continue
-                None
-            }
+            Action::DeclineMonument => None,
             Action::TakeTreasure(pos) => {
-                self.board.set_treasure(pos, false);
-
-                curr_player.score_treasure += 1;
-
-                // Rulebook L38-40: the possessor of a green trader takes *all
-                // but one* of the kingdom's treasures. Previously a single take
-                // was ever queued, so a kingdom holding three or more yielded
-                // exactly one treasure and left the rest stranded under the
-                // player's own green trader. Re-check after every take and queue
-                // the next one while more than one remains.
-                let kingdom = self.board.find_kingdom(pos, &mut Bitboard::new());
-                let mut remaining = kingdom.treasures.clone();
-                remaining.retain(|p| *p != pos);
-                if kingdom.green_leader.is_some() && remaining.len() > 1 {
-                    extra_actions.push((
-                        current_player,
-                        PlayerAction::TakeTreasure(remaining),
-                        GameState::TakeTreasure,
-                    ));
-                }
+                self.take_treasure(pos, current_player, &mut follow_ups);
                 None
             }
-            Action::WarSelectLeader(leader) => {
-                assert!(self.internal_conflict.is_none());
-                let Some(conflicts) = &mut self.external_conflict else {
-                    unreachable!();
-                };
-                let Some(conflict) = conflicts
-                    .conflicts
-                    .iter_mut()
-                    .find(|c| c.conflict_leader == leader)
-                else {
-                    unreachable!();
-                };
-
-                let next_action = PlayerAction::AddSupport(conflict.conflict_leader.as_tile_type());
-                self.play_action_stack
-                    .push((conflict.attacker, next_action));
-                Some(GameState::AddSupport)
-            }
-            Action::AddSupport(n) => {
-                let PlayerAction::AddSupport(tile_type) = current_player_action else {
+            Action::WarSelectLeader(leader) => Some(self.select_war_leader(leader)),
+            Action::AddSupport(count) => {
+                let Prompt::AddSupport(colour) = current_player_action else {
                     unreachable!()
                 };
-                let c = match (
-                    self.internal_conflict.as_mut(),
-                    self.external_conflict.as_mut(),
-                ) {
-                    (Some(c), _) => c,
-                    (_, Some(conflicts)) => {
-                        let Some(c) = conflicts
-                            .conflicts
-                            .iter_mut()
-                            .find(|c| c.conflict_leader.as_tile_type() == tile_type)
-                        else {
-                            unreachable!();
-                        };
-                        c
-                    }
-                    _ => unreachable!(),
-                };
-                let attacker = c.attacker;
-                let defender = c.defender;
-
-                if attacker == current_player {
-                    c.attacker_support += n;
-                    c.attacker_sent_support = true;
-                } else {
-                    c.defender_support += n;
-                    c.defender_sent_support = true;
-                }
-
-                match tile_type {
-                    TileType::Red => curr_player.hand_red -= n,
-                    TileType::Black => curr_player.hand_black -= n,
-                    TileType::Green => curr_player.hand_green -= n,
-                    TileType::Blue => curr_player.hand_blue -= n,
-                    TileType::Empty => unreachable!(),
-                }
-
-                if c.all_sent() {
-                    if c.is_internal {
-                        // internal conflict (revolt)
-                        let attacker_points = c.attacker_base_strength + c.attacker_support;
-                        let defender_points = c.defender_base_strength + c.defender_support;
-
-                        let (winner, winner_pos, loser_pos) = if attacker_points > defender_points {
-                            (attacker, c.attacker_pos, c.defender_pos)
-                        } else {
-                            (defender, c.defender_pos, c.attacker_pos)
-                        };
-
-                        // In a revolt, winner always gets 1 RED point (amulet)
-                        // because revolts are fought with temples (red tiles)
-                        self.players.get_mut(winner).add_score(TileType::Red);
-
-                        // The leader move that started this revolt is still one
-                        // action (rulebook L38-39), and its sub-steps are not
-                        // separate actions, so the treasure rule is owed once
-                        // the revolt resolves.
-                        //
-                        // Collect the green traders in the merged kingdom BEFORE
-                        // the loser leaves: the loser's square is empty once it
-                        // is evicted, so `check_treasure_at(loser_pos)` finds no
-                        // kingdom. Eviction can also split the kingdom, so check
-                        // each surviving green trader in its own component.
-                        let merged = self
-                            .board
-                            .find_kingdom_map_fast(winner_pos, self.board.connectable_bitboard());
-                        let green_traders: Vec<Pos> =
-                            (merged & self.board.leader_green).iter().collect();
-
-                        self.evict_leader(loser_pos);
-
-                        for trader in green_traders {
-                            self.check_treasure_at(trader, &mut extra_actions);
-                        }
-                    } else {
-                        // External conflict.
-                        //
-                        // Base strengths are recomputed from the board here
-                        // rather than read off the Conflict record. They were
-                        // snapshotted when the war opened, before any tiles were
-                        // discarded, and L76 warns that discarding "may split
-                        // the kingdom". If an earlier colour's discard detaches
-                        // tiles while this conflict's leaders stay connected,
-                        // the snapshot still counts the detached tiles — so a
-                        // defender could lose a war it should have tied.
-                        // L71-72 measure "the number of tiles of that color in
-                        // their kingdom" at the moment the war is fought, which
-                        // is now.
-                        let colour = c.conflict_leader.as_tile_type();
-                        let count_in_kingdom = |board: &Board, at: Pos, t: TileType| -> u8 {
-                            // Exclude the unification tile: it is connectable while
-                            // the war is pending, which would make both leaders share
-                            // one kingdom and both counts identical.
-                            let k = board.find_kingdom_excluding(at, board.unification_tile);
-                            let bb = match t {
-                                TileType::Red => k.map & board.red_tiles,
-                                TileType::Blue => k.map & board.blue_tiles,
-                                TileType::Green => k.map & board.green_tiles,
-                                TileType::Black => k.map & board.black_tiles,
-                                TileType::Empty => Bitboard::new(),
-                            };
-                            bb.count_ones()
-                        };
-                        let attacker_points = count_in_kingdom(&self.board, c.attacker_pos, colour)
-                            + c.attacker_support;
-                        let defender_points = count_in_kingdom(&self.board, c.defender_pos, colour)
-                            + c.defender_support;
-
-                        let (winner, loser, loser_pos) = if attacker_points > defender_points {
-                            (attacker, defender, c.defender_pos)
-                        } else {
-                            (defender, attacker, c.attacker_pos)
-                        };
-
-                        let conflict_leader = c.conflict_leader;
-
-                        // Rulebook L72 orders this: "Move the losing leader off
-                        // the board ... Discard each tile of the conflict color
-                        // from the losing kingdom". Snapshot the kingdom while
-                        // the leader is still there (the traversal needs it),
-                        // remove the leader, then decide what disintegrates —
-                        // so L74's "another leader next to them" cannot be
-                        // satisfied by the leader that is being removed.
-                        let loser_kingdom = self
-                            .board
-                            .find_kingdom_excluding(loser_pos, self.board.unification_tile)
-                            .map;
-
-                        self.players
-                            .get_mut(loser)
-                            .set_leader(conflict_leader, None);
-                        self.board.set_leader(loser_pos, Leader::None);
-                        self.board.set_player(loser_pos, Player::None);
-
-                        let tiles_to_remove = self
-                            .board
-                            .disintegrable_in(loser_kingdom, conflict_leader.as_tile_type());
-                        // give winner 1 point
-                        self.players
-                            .get_mut(winner)
-                            .add_score(conflict_leader.as_tile_type());
-
-                        // disintegrate tiles
-                        let points = tiles_to_remove.count_ones() as u8;
-                        // Collect positions adjacent to removed tiles for later temple check
-                        let mut positions_to_check = Bitboard::new();
-                        for pos in tiles_to_remove.iter() {
-                            positions_to_check |= pos.neighbors();
-                        }
-
-                        for pos in tiles_to_remove.iter() {
-                            self.board.set_tile_type(pos, TileType::Empty);
-                            self.board.set_leader(pos, Leader::None);
-                            self.board.set_player(pos, Player::None)
-                        }
-                        self.players
-                            .get_mut(winner)
-                            .add_score_by(conflict_leader.as_tile_type(), points);
-
-                        // After removing tiles, check if any leaders are no longer adjacent to temples
-                        for pos in positions_to_check.iter() {
-                            self.evict_leader_if_not_adjacent_to_temple(pos);
-                        }
-
-                        // remove the leader we just resolved from external conflicts
-                        self.external_conflict
-                            .as_mut()
-                            .unwrap()
-                            .conflicts
-                            .retain(|con| con.conflict_leader != conflict_leader);
-
-                        // Revert the unification cell to the real tile. Rulebook L78: "Remove the
-                        // unification tile. (Do not distribute a victory point as for normal
-                        // placement of a tile.)" So the tile lands but scores nothing — the
-                        // previous code called add_score here, awarding a point the rules
-                        // forbid, and because this block sits inside the per-conflict loop
-                        // it ran once per conflict colour, paying the same tile N times.
-                        let ExternalConflict {
-                            unification_tile_pos: uni_pos,
-                            unification_tile_type,
-                            ..
-                        } = self.external_conflict.as_ref().unwrap();
-                        let (uni_pos, uni_tile_type) = (*uni_pos, *unification_tile_type);
-                        self.board.set_tile_type(uni_pos, uni_tile_type);
-                    }
-
-                    // No mid-war refill. Rulebook L44: "At the end of any player's turn, each
-                    // player refreshes their hand to six tiles by drawing from
-                    // the bag." Nothing in the war sequence (L50-78) authorises
-                    // a refill, yet both combatants spend tiles from their
-                    // hands here and only the defender was drawn back up. That
-                    // handed the defender tiles the rules do not grant, and
-                    // consumed the shared bag out of turn order — so the next
-                    // player to draw could be offered tiles a mid-war draw had
-                    // already taken. The `None` arm also ended the game in the
-                    // middle of an action, which L93 does not allow.
-                    self.internal_conflict = None;
-
-                    // if external conflict, check if there's another leader we can select
-                    if let Some(ex) = &mut self.external_conflict {
-                        ex.conflicts
-                            .retain(|i| self.board.path_find(i.attacker_pos, i.defender_pos));
-                        if ex.conflicts.is_empty() {
-                            let uni_pos = self
-                                .external_conflict
-                                .as_ref()
-                                .unwrap()
-                                .unification_tile_pos;
-                            let uni_tile_type = self
-                                .external_conflict
-                                .as_ref()
-                                .unwrap()
-                                .unification_tile_type;
-                            self.check_treasure_at(uni_pos, &mut extra_actions);
-                            // The monument belongs to the player whose turn
-                            // placed the unification tile, not to whichever
-                            // seat happened to send the last war support.
-                            self.check_monument(
-                                uni_pos,
-                                uni_tile_type,
-                                self.player_turn,
-                                &mut extra_actions,
-                            );
-
-                            self.external_conflict = None;
-
-                            // Rulebook L78: "Remove the unification tile."
-                            // The marker was set when the war opened and was
-                            // never cleared, so `is_connectable` reported that
-                            // cell occupied forever. A catastrophe landing there
-                            // later would then leave two tile groups falsely
-                            // fused across an empty space, corrupting
-                            // `neighboring_kingdoms` — the sole driver of war
-                            // detection.
-                            self.board.unification_tile = None;
-
-                            Some(GameState::Normal)
-                        } else {
-                            // Rulebook L66: "If there are multiple colors for
-                            // which both kingdoms have a leader, the ACTIVE
-                            // PLAYER chooses the order." This used to push
-                            // `attacker` — the attacker of the conflict just
-                            // resolved — which is invisible in 2p (there the
-                            // attacker is always the active player) and wrong
-                            // in 3-4p, handing the ordering decision to
-                            // another seat. `player_turn` is still the player
-                            // who placed the tile: it only advances when the
-                            // action stack empties, and the war keeps it
-                            // non-empty.
-                            self.play_action_stack.push((
-                                self.player_turn,
-                                PlayerAction::SelectLeader {
-                                    red: ex
-                                        .conflicts
-                                        .iter()
-                                        .any(|i| i.conflict_leader == Leader::Red),
-                                    black: ex
-                                        .conflicts
-                                        .iter()
-                                        .any(|i| i.conflict_leader == Leader::Black),
-                                    green: ex
-                                        .conflicts
-                                        .iter()
-                                        .any(|i| i.conflict_leader == Leader::Green),
-                                    blue: ex
-                                        .conflicts
-                                        .iter()
-                                        .any(|i| i.conflict_leader == Leader::Blue),
-                                },
-                            ));
-                            Some(GameState::WarSelectLeader)
-                        }
-                    } else {
-                        // *check_treasure = true;
-                        Some(GameState::Normal)
-                    }
-                } else {
-                    let tile_type = if c.is_internal {
-                        TileType::Red
-                    } else {
-                        c.conflict_leader.as_tile_type()
-                    };
-                    self.play_action_stack
-                        .push((c.defender, PlayerAction::AddSupport(tile_type)));
-                    Some(GameState::AddSupport)
-                }
+                Some(self.add_support(colour, count, current_player, &mut follow_ups))
             }
-            Action::PlaceCatastrophe(to) => {
-                self.board.set_catastrophe(to, true);
-                self.board.set_player(to, Player::None);
-                self.board.set_leader(to, Leader::None);
-                self.board.set_tile_type(to, TileType::Empty);
-
-                curr_player.num_catastrophes -= 1;
-
-                // Evict leaders only if they are no longer adjacent to any temple
-                for neighbor in to.neighbors().iter() {
-                    self.evict_leader_if_not_adjacent_to_temple(neighbor);
-                }
-
-                Some(GameState::Normal)
-            }
-            Action::PlaceTile { pos: to, tile_type } => {
-                // get kingdoms around the to-be-placed tile
-                let kingdoms = self.board.neighboring_kingdoms(to);
-                // 1. find if there's an external conflict, if it would unite kingdoms with same color leaders
-                let mut external_conflicts = vec![];
-                for leader in [Leader::Red, Leader::Black, Leader::Green, Leader::Blue] {
-                    let leaders = kingdoms
-                        .iter()
-                        .filter_map(|k| k.get_leader_info(leader))
-                        .collect::<Vec<_>>();
-                    if leaders.len() > 1 {
-                        // R9.2 / M4.2: attacker is the active player if
-                        // involved, otherwise the involved player nearest
-                        // clockwise from the active player.
-                        let attacker = if leaders.iter().any(|l| l.0 == current_player) {
-                            current_player
-                        } else {
-                            let mut best = leaders[0].0;
-                            let mut best_dist = u8::MAX;
-                            for l in &leaders {
-                                let d = current_player.clockwise_distance(l.0, self.num_players);
-                                if d < best_dist {
-                                    best_dist = d;
-                                    best = l.0;
-                                }
-                            }
-                            best
-                        };
-                        let (attacker, attacker_pos, attacker_base_strength) =
-                            leaders.iter().find(|l| l.0 == attacker).copied().unwrap();
-                        let (defender, defender_pos, defender_base_strength) =
-                            leaders.iter().find(|l| l.0 != attacker).copied().unwrap();
-                        external_conflicts.push(Conflict {
-                            is_internal: false,
-                            attacker,
-                            defender,
-                            attacker_pos,
-                            defender_pos,
-                            conflict_leader: leader,
-                            attacker_support: 0,
-                            defender_support: 0,
-                            attacker_sent_support: false,
-                            defender_sent_support: false,
-                            attacker_base_strength,
-                            defender_base_strength,
-                        });
-                    }
-                }
-
-                if !external_conflicts.is_empty() {
-                    // start a conflict
-                    let red = external_conflicts
-                        .iter()
-                        .any(|c| c.conflict_leader == Leader::Red);
-                    let black = external_conflicts
-                        .iter()
-                        .any(|c| c.conflict_leader == Leader::Black);
-                    let green = external_conflicts
-                        .iter()
-                        .any(|c| c.conflict_leader == Leader::Green);
-                    let blue = external_conflicts
-                        .iter()
-                        .any(|c| c.conflict_leader == Leader::Blue);
-
-                    self.board.unification_tile = Some(to);
-                    self.external_conflict = Some(ExternalConflict {
-                        conflicts: external_conflicts,
-                        unification_tile_pos: to,
-                        unification_tile_type: tile_type,
-                    });
-
-                    // Remove the tile from player's hand
-                    match tile_type {
-                        TileType::Blue => curr_player.hand_blue -= 1,
-                        TileType::Green => curr_player.hand_green -= 1,
-                        TileType::Red => curr_player.hand_red -= 1,
-                        TileType::Black => curr_player.hand_black -= 1,
-                        TileType::Empty => unreachable!(),
-                    }
-
-                    // attacker can select which leader to resolve first
-                    self.play_action_stack.push((
-                        current_player,
-                        PlayerAction::SelectLeader {
-                            red,
-                            black,
-                            green,
-                            blue,
-                        },
-                    ));
-                    Some(GameState::WarSelectLeader)
-                } else {
-                    // find the leader in the kingdom that would score this tile
-                    self.board.set_tile_type(to, tile_type);
-                    match tile_type {
-                        TileType::Blue => {
-                            curr_player.hand_blue -= 1;
-                        }
-                        TileType::Green => {
-                            curr_player.hand_green -= 1;
-                        }
-                        TileType::Red => {
-                            curr_player.hand_red -= 1;
-                        }
-                        TileType::Black => {
-                            curr_player.hand_black -= 1;
-                        }
-                        TileType::Empty => unreachable!(),
-                    }
-                    // Rulebook L61: a victory point is distributed only "if the
-                    // tile does not join two kingdoms". Reaching this branch
-                    // means there was no same-colour conflict, which is NOT the
-                    // same as joining fewer than two kingdoms — this tile may
-                    // still be uniting two kingdoms that happen to hold
-                    // different colours, and then it scores nothing (L78).
-                    if kingdoms.len() < 2 {
-                        let matching_leader = kingdoms.iter().find_map(|k| {
-                            k.get_leader_info(tile_type.as_leader()).map(|(p, _, _)| p)
-                        });
-
-                        // if the matching leader is not in the kingdom, check if black leader is in the kingdom
-                        // and if so, score for black leader
-                        let black_leader = kingdoms
-                            .iter()
-                            .find_map(|k| k.get_leader_info(Leader::Black).map(|(p, _, _)| p));
-
-                        match (matching_leader, black_leader) {
-                            (Some(p), _) | (None, Some(p)) => {
-                                self.players.get_mut(p).add_score(tile_type)
-                            }
-                            (None, None) => (),
-                        }
-                    }
-                    self.check_treasure_at(to, &mut extra_actions);
-                    self.check_monument(to, tile_type, current_player, &mut extra_actions);
-                    Some(GameState::Normal)
-                }
+            Action::PlaceCatastrophe(pos) => Some(self.place_catastrophe(pos, current_player)),
+            Action::PlaceTile { pos, tile_type } => {
+                Some(self.place_tile(pos, tile_type, current_player, &mut follow_ups))
             }
             Action::PlaceLeader { pos, leader } => {
-                if let Some(from) = curr_player.get_leader(leader) {
-                    self.board.set_leader(from, Leader::None);
-                    self.board.set_player(from, Player::None);
-                }
-
-                let next_state = self.check_internal_conflict(pos, leader, current_player);
-
-                self.board.set_leader(pos, leader);
-                self.board.set_player(pos, current_player);
-                self.players
-                    .get_mut(current_player)
-                    .set_leader(leader, Some(pos));
-
-                // Rulebook L38-39: "If any kingdom contains more than one
-                // treasure AT THE END OF AN ACTION and has a green trader", its
-                // possessor takes all but one. Moving a leader is an action, so
-                // the rule applies to it.
-                //
-                // Two defects fixed here:
-                //  * The check ran BEFORE `set_leader`, so a green trader just
-                //    dropped onto a kingdom holding two or more treasures was
-                //    invisible to `find_kingdom` and collected nothing.
-                //  * It was gated on `next_state == Normal`, so a leader move
-                //    that triggered a revolt skipped it entirely — the same
-                //    placement without a revolt did offer the grab. When a
-                //    revolt interrupts, the grab is now offered at the end of
-                //    the revolt instead.
-                if next_state == GameState::Normal {
-                    self.check_treasure_at(pos, &mut extra_actions);
-                }
-                Some(next_state)
+                Some(self.place_leader(pos, leader, current_player, &mut follow_ups))
             }
             Action::WithdrawLeader(pos) => {
                 self.evict_leader(pos);
-                Some(GameState::Normal)
+                Some(Stage::Normal)
             }
-            Action::ReplaceTile(
-                t @ Tiles {
-                    red,
-                    black,
-                    green,
-                    blue,
-                },
-            ) => {
-                curr_player.hand_red -= red;
-                curr_player.hand_black -= black;
-                curr_player.hand_green -= green;
-                curr_player.hand_blue -= blue;
-
-                self.bag.player_draw(curr_player, t.sum(), &mut self.rng);
-                Some(GameState::Normal)
+            Action::ReplaceTile(tiles) => {
+                self.swap_tiles(tiles, current_player);
+                Some(Stage::Normal)
             }
-            Action::Pass => Some(GameState::Normal),
+            Action::Pass => Some(Stage::Normal),
         };
 
-        // Game-end is decided at the end of a turn, in
-        // `set_next_player_if_player_turn_over` (BUGS.md B9). The empty-bag
-        // condition belongs there too: L95 ends the game when a player *would
-        // draw* but the bag is empty, which is precisely the `draw_to_6` failure
-        // at that point. Testing it here truncated the acting player's turn.
-        (next_state, extra_actions)
+        // Game end is decided at the end of a turn, in
+        // `set_next_player_if_player_turn_over` (BUGS.md B9). That includes the
+        // empty bag: L95 ends the game when a player *would draw* from an empty
+        // bag, which only happens at the end of a turn.
+        (next_state, follow_ups)
+    }
+
+    fn build_monument(&mut self, monument_type: MonumentKind, top_left: Pos) {
+        let footprint = [
+            top_left,
+            top_left.right(),
+            top_left.down(),
+            top_left.down().right(),
+        ];
+
+        let mut around = Bitboard::new();
+        for pos in footprint {
+            around |= pos.neighbors();
+        }
+
+        // The four tiles are flipped face down.
+        for pos in footprint {
+            self.board.set_monument(pos, true);
+            self.board.set_leader(pos, Leader::None);
+            self.board.set_tile_type(pos, TileKind::Empty);
+        }
+
+        self.monuments.push(Monument {
+            monument_type,
+            pos_top_left: top_left,
+        });
+        self.available_monuments.retain(|m| *m != monument_type);
+
+        // Face-down tiles are no longer temples, so nearby leaders may fall.
+        for pos in around.iter() {
+            self.evict_leader_if_not_adjacent_to_temple(pos);
+        }
+    }
+
+    fn take_treasure(&mut self, pos: Pos, taker: Player, follow_ups: &mut FollowUps) {
+        self.board.set_treasure(pos, false);
+        self.players.get_mut(taker).score_treasure += 1;
+
+        // Rulebook L38-40: the green trader takes all but one treasure, one
+        // at a time, so offer another take while more than one remains.
+        let kingdom = self.board.kingdom_at(pos, &mut Bitboard::new());
+        let mut remaining = kingdom.treasures.clone();
+        remaining.retain(|p| *p != pos);
+        if kingdom.green_leader.is_some() && remaining.len() > 1 {
+            follow_ups.push((
+                taker,
+                Prompt::TakeTreasure(remaining),
+                Stage::TakeTreasure,
+            ));
+        }
+    }
+
+    fn select_war_leader(&mut self, leader: Leader) -> Stage {
+        assert!(self.pending_revolt.is_none());
+        let war = self.pending_wars.as_ref().unwrap();
+        let conflict = war
+            .conflicts
+            .iter()
+            .find(|c| c.conflict_leader == leader)
+            .unwrap();
+
+        let prompt = Prompt::AddSupport(conflict.conflict_leader.as_tile_type());
+        self.prompt_stack.push((conflict.attacker, prompt));
+        Stage::AddSupport
+    }
+
+    /// The conflict that support of `colour` is being sent to: the revolt if
+    /// one is open, otherwise the war of that colour.
+    fn open_conflict_mut(&mut self, colour: TileKind) -> &mut Conflict {
+        match (
+            self.pending_revolt.as_mut(),
+            self.pending_wars.as_mut(),
+        ) {
+            (Some(revolt), _) => revolt,
+            (None, Some(war)) => war
+                .conflicts
+                .iter_mut()
+                .find(|c| c.conflict_leader.as_tile_type() == colour)
+                .unwrap(),
+            (None, None) => unreachable!(),
+        }
+    }
+
+    fn add_support(
+        &mut self,
+        colour: TileKind,
+        count: u8,
+        sender: Player,
+        follow_ups: &mut FollowUps,
+    ) -> Stage {
+        let open = self.open_conflict_mut(colour);
+        if open.attacker == sender {
+            open.attacker_support += count;
+            open.attacker_sent_support = true;
+        } else {
+            open.defender_support += count;
+            open.defender_sent_support = true;
+        }
+        let conflict = *open;
+
+        self.players.get_mut(sender).spend(colour, count);
+
+        if !conflict.all_sent() {
+            let defender_colour = if conflict.is_internal {
+                TileKind::Red
+            } else {
+                conflict.conflict_leader.as_tile_type()
+            };
+            self.prompt_stack
+                .push((conflict.defender, Prompt::AddSupport(defender_colour)));
+            return Stage::AddSupport;
+        }
+
+        if conflict.is_internal {
+            self.resolve_revolt(&conflict, follow_ups);
+        } else {
+            self.resolve_war(&conflict);
+        }
+
+        // No mid-war refill. Rulebook L44 refreshes hands only at the end of a
+        // turn, and nothing in the war sequence (L50-78) authorises a draw.
+        self.pending_revolt = None;
+        self.next_war_or_finish(follow_ups)
+    }
+
+    fn resolve_revolt(&mut self, revolt: &Conflict, follow_ups: &mut FollowUps) {
+        let attacker_total = revolt.attacker_base_strength + revolt.attacker_support;
+        let defender_total = revolt.defender_base_strength + revolt.defender_support;
+        let (winner, winner_pos, loser_pos) = if attacker_total > defender_total {
+            (revolt.attacker, revolt.attacker_pos, revolt.defender_pos)
+        } else {
+            (revolt.defender, revolt.defender_pos, revolt.attacker_pos)
+        };
+
+        // Revolts are fought with temples, so the winner always scores red.
+        self.players.get_mut(winner).add_score(TileKind::Red);
+
+        // The leader move that opened the revolt is still one action (L38-39),
+        // so the treasure rule is owed now. Find the green traders before the
+        // loser leaves: eviction empties the loser's square and may split the
+        // kingdom, so each surviving trader is checked on its own.
+        let kingdom = self
+            .board
+            .kingdoms_by_cell_fast(winner_pos, self.board.connectable_bitboard());
+        let green_traders: Vec<Pos> = (kingdom & self.board.leader_green).iter().collect();
+
+        self.evict_leader(loser_pos);
+
+        for trader in green_traders {
+            self.check_treasure_at(trader, follow_ups);
+        }
+    }
+
+    /// Tiles of `colour` in the kingdom at `at`, ignoring the pending
+    /// unification tile (which would otherwise join both sides into one).
+    fn colour_strength(&self, at: Pos, colour: TileKind) -> u8 {
+        let kingdom = self
+            .board
+            .kingdom_at_excluding(at, self.board.unification_tile);
+        let tiles = match colour {
+            TileKind::Red => kingdom.map & self.board.red_tiles,
+            TileKind::Blue => kingdom.map & self.board.blue_tiles,
+            TileKind::Green => kingdom.map & self.board.green_tiles,
+            TileKind::Black => kingdom.map & self.board.black_tiles,
+            TileKind::Empty => Bitboard::new(),
+        };
+        tiles.count_ones()
+    }
+
+    fn resolve_war(&mut self, war: &Conflict) {
+        // Strength is counted now, not taken from the snapshot made when the
+        // war opened: an earlier colour's discards may have split a kingdom
+        // (L76), and L71-72 count the tiles at the moment of battle.
+        let colour = war.conflict_leader.as_tile_type();
+        let attacker_total = self.colour_strength(war.attacker_pos, colour) + war.attacker_support;
+        let defender_total = self.colour_strength(war.defender_pos, colour) + war.defender_support;
+        let (winner, loser, loser_pos) = if attacker_total > defender_total {
+            (war.attacker, war.defender, war.defender_pos)
+        } else {
+            (war.defender, war.attacker, war.attacker_pos)
+        };
+        let leader = war.conflict_leader;
+
+        // L72: remove the losing leader, then discard the conflict colour from
+        // its kingdom. Map the kingdom first (the traversal needs the leader),
+        // then remove the leader so it cannot shield tiles under L74.
+        let losing_kingdom = self
+            .board
+            .kingdom_at_excluding(loser_pos, self.board.unification_tile)
+            .map;
+
+        self.players.get_mut(loser).set_leader(leader, None);
+        self.board.set_leader(loser_pos, Leader::None);
+        self.board.set_player(loser_pos, Player::None);
+
+        let discarded = self.board.disintegrable_in(losing_kingdom, colour);
+        self.players.get_mut(winner).add_score(colour);
+
+        let discard_points = discarded.count_ones() as u8;
+        let mut around = Bitboard::new();
+        for pos in discarded.iter() {
+            around |= pos.neighbors();
+        }
+        for pos in discarded.iter() {
+            self.board.set_tile_type(pos, TileKind::Empty);
+            self.board.set_leader(pos, Leader::None);
+            self.board.set_player(pos, Player::None)
+        }
+        self.players
+            .get_mut(winner)
+            .add_score_by(colour, discard_points);
+
+        for pos in around.iter() {
+            self.evict_leader_if_not_adjacent_to_temple(pos);
+        }
+
+        let open_war = self.pending_wars.as_mut().unwrap();
+        open_war.conflicts.retain(|c| c.conflict_leader != leader);
+
+        // L78: the unification tile lands, but scores nothing.
+        let (tile_pos, tile_type) = (
+            open_war.unification_tile_pos,
+            open_war.unification_tile_type,
+        );
+        self.board.set_tile_type(tile_pos, tile_type);
+    }
+
+    /// After a conflict resolves: prompt for the next war colour, or close
+    /// the war once no two leaders of a colour are still connected.
+    fn next_war_or_finish(&mut self, follow_ups: &mut FollowUps) -> Stage {
+        let Some(open_war) = &mut self.pending_wars else {
+            return Stage::Normal;
+        };
+        open_war
+            .conflicts
+            .retain(|c| self.board.path_find(c.attacker_pos, c.defender_pos));
+
+        if !open_war.conflicts.is_empty() {
+            // L66: the ACTIVE player chooses the order. `active_seat` is still
+            // the player who placed the tile; the war keeps the stack busy.
+            let prompt = select_leader_prompt(&open_war.conflicts);
+            self.prompt_stack.push((self.active_seat, prompt));
+            return Stage::WarSelectLeader;
+        }
+
+        let (tile_pos, tile_type) = (
+            open_war.unification_tile_pos,
+            open_war.unification_tile_type,
+        );
+        self.check_treasure_at(tile_pos, follow_ups);
+        // The monument belongs to the player whose turn placed the
+        // unification tile, not to whoever sent the last support.
+        self.check_monument(tile_pos, tile_type, self.active_seat, follow_ups);
+
+        self.pending_wars = None;
+        // L78: "Remove the unification tile." Leaving the marker set would
+        // keep the cell connectable forever and fuse kingdoms across it.
+        self.board.unification_tile = None;
+        Stage::Normal
+    }
+
+    fn place_catastrophe(&mut self, pos: Pos, player: Player) -> Stage {
+        self.board.set_catastrophe(pos, true);
+        self.board.set_player(pos, Player::None);
+        self.board.set_leader(pos, Leader::None);
+        self.board.set_tile_type(pos, TileKind::Empty);
+
+        self.players.get_mut(player).num_catastrophes -= 1;
+
+        for neighbor in pos.neighbors().iter() {
+            self.evict_leader_if_not_adjacent_to_temple(neighbor);
+        }
+        Stage::Normal
+    }
+
+    /// R9.2 / M4.2: the active player attacks if involved, otherwise the
+    /// involved player nearest clockwise from the active player.
+    fn choose_attacker(&self, leaders: &[(Player, Pos, u8)], active: Player) -> Player {
+        if leaders.iter().any(|l| l.0 == active) {
+            return active;
+        }
+        let mut nearest = leaders[0].0;
+        let mut nearest_distance = u8::MAX;
+        for &(player, ..) in leaders {
+            let distance = active.clockwise_distance(player, self.num_players);
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest = player;
+            }
+        }
+        nearest
+    }
+
+    /// One war per colour that has a leader in more than one of `kingdoms`.
+    fn wars_opened_by(&self, kingdoms: &[Kingdom], active: Player) -> Vec<Conflict> {
+        let mut wars = vec![];
+        for leader in [Leader::Red, Leader::Black, Leader::Green, Leader::Blue] {
+            let leaders: Vec<_> = kingdoms
+                .iter()
+                .filter_map(|k| k.leader_info(leader))
+                .collect();
+            if leaders.len() < 2 {
+                continue;
+            }
+            let attacker = self.choose_attacker(&leaders, active);
+            let (attacker, attacker_pos, attacker_base_strength) =
+                leaders.iter().find(|l| l.0 == attacker).copied().unwrap();
+            let (defender, defender_pos, defender_base_strength) =
+                leaders.iter().find(|l| l.0 != attacker).copied().unwrap();
+            wars.push(Conflict {
+                is_internal: false,
+                attacker,
+                defender,
+                attacker_pos,
+                defender_pos,
+                conflict_leader: leader,
+                attacker_support: 0,
+                defender_support: 0,
+                attacker_sent_support: false,
+                defender_sent_support: false,
+                attacker_base_strength,
+                defender_base_strength,
+            });
+        }
+        wars
+    }
+
+    fn place_tile(
+        &mut self,
+        pos: Pos,
+        tile_type: TileKind,
+        player: Player,
+        follow_ups: &mut FollowUps,
+    ) -> Stage {
+        let kingdoms = self.board.adjacent_kingdoms(pos);
+        let wars = self.wars_opened_by(&kingdoms, player);
+
+        if !wars.is_empty() {
+            let prompt = select_leader_prompt(&wars);
+            self.board.unification_tile = Some(pos);
+            self.pending_wars = Some(WarSet {
+                conflicts: wars,
+                unification_tile_pos: pos,
+                unification_tile_type: tile_type,
+            });
+            self.players.get_mut(player).spend(tile_type, 1);
+            self.prompt_stack.push((player, prompt));
+            return Stage::WarSelectLeader;
+        }
+
+        self.board.set_tile_type(pos, tile_type);
+        self.players.get_mut(player).spend(tile_type, 1);
+        // L61: a tile scores only "if the tile does not join two kingdoms",
+        // even when those kingdoms hold no leaders of a shared colour (L78).
+        if kingdoms.len() < 2 {
+            self.score_placed_tile(&kingdoms, tile_type);
+        }
+        self.check_treasure_at(pos, follow_ups);
+        self.check_monument(pos, tile_type, player, follow_ups);
+        Stage::Normal
+    }
+
+    /// The matching leader scores the tile; failing that, the king (black).
+    fn score_placed_tile(&mut self, kingdoms: &[Kingdom], tile_type: TileKind) {
+        let owner_of = |leader| {
+            kingdoms
+                .iter()
+                .find_map(|k| k.leader_info(leader).map(|(p, _, _)| p))
+        };
+        let scorer = owner_of(tile_type.as_leader()).or_else(|| owner_of(Leader::Black));
+        if let Some(scorer) = scorer {
+            self.players.get_mut(scorer).add_score(tile_type);
+        }
+    }
+
+    fn place_leader(
+        &mut self,
+        pos: Pos,
+        leader: Leader,
+        player: Player,
+        follow_ups: &mut FollowUps,
+    ) -> Stage {
+        if let Some(from) = self.players.get(player).get_leader(leader) {
+            self.board.set_leader(from, Leader::None);
+            self.board.set_player(from, Player::None);
+        }
+
+        let next_state = self.check_internal_conflict(pos, leader, player);
+
+        self.board.set_leader(pos, leader);
+        self.board.set_player(pos, player);
+        self.players.get_mut(player).set_leader(leader, Some(pos));
+
+        // L38-39: the treasure rule applies at the end of every action, and
+        // must see the leader already on the board. If a revolt interrupted,
+        // the grab is offered when the revolt resolves instead.
+        if next_state == Stage::Normal {
+            self.check_treasure_at(pos, follow_ups);
+        }
+        next_state
+    }
+
+    fn swap_tiles(&mut self, tiles: Tiles, player: Player) {
+        let hand = self.players.get_mut(player);
+        hand.hand_red -= tiles.red;
+        hand.hand_black -= tiles.black;
+        hand.hand_green -= tiles.green;
+        hand.hand_blue -= tiles.blue;
+        self.bag.player_draw(hand, tiles.sum(), &mut self.rng);
     }
 
     pub(crate) fn check_internal_conflict(
@@ -1605,172 +1467,132 @@ impl TnEGame {
         pos: Pos,
         leader: Leader,
         current_player: Player,
-    ) -> GameState {
-        // check internal conflict
-        // if the kingdom already contains a leader, then an internal conflict is triggered
-        let kingdoms = self.board.neighboring_kingdoms(pos);
+    ) -> Stage {
+        // A revolt starts when the leader joins a kingdom holding a rival
+        // leader of the same colour. Only the last neighbouring kingdom
+        // counts, matching how this check has always behaved.
+        let rival = self
+            .board
+            .adjacent_kingdoms(pos)
+            .last()
+            .and_then(|kingdom| kingdom.leader_info(leader))
+            .filter(|(owner, _, _)| *owner != current_player);
 
-        let mut has_conflict = None;
-        for kingdom in kingdoms {
-            has_conflict = match leader {
-                Leader::Red
-                    if kingdom.red_leader.is_some()
-                        && kingdom.red_leader.unwrap().0 != current_player =>
-                {
-                    kingdom.red_leader
-                }
-                Leader::Black
-                    if kingdom.black_leader.is_some()
-                        && kingdom.black_leader.unwrap().0 != current_player =>
-                {
-                    kingdom.black_leader
-                }
-                Leader::Green
-                    if kingdom.green_leader.is_some()
-                        && kingdom.green_leader.unwrap().0 != current_player =>
-                {
-                    kingdom.green_leader
-                }
-                Leader::Blue
-                    if kingdom.blue_leader.is_some()
-                        && kingdom.blue_leader.unwrap().0 != current_player =>
-                {
-                    kingdom.blue_leader
-                }
-                _ => None,
-            };
-        }
+        let Some((defender, defender_pos, _)) = rival else {
+            return Stage::Normal;
+        };
 
-        if let Some((player_2, p2_pos)) = has_conflict {
-            // Use bitboard intersection for fast red tile counting
-            let attacker_neighbors = pos.neighbors();
-            let attacker_base_strength = (attacker_neighbors & self.board.red_tiles).count_ones();
-            let defender_neighbors = p2_pos.neighbors();
-            let defender_base_strength = (defender_neighbors & self.board.red_tiles).count_ones();
-            self.internal_conflict = Some(Conflict {
-                is_internal: true,
-                attacker: current_player,
-                defender: player_2,
-                conflict_leader: leader,
-                attacker_pos: pos,
-                attacker_base_strength,
-                defender_pos: p2_pos,
-                attacker_support: 0,
-                defender_support: 0,
-                defender_base_strength,
-                attacker_sent_support: false,
-                defender_sent_support: false,
-            });
+        // Revolt strength is the number of temples next to each leader.
+        let temples_near = |at: Pos| (at.neighbors() & self.board.red_tiles).count_ones();
+        self.pending_revolt = Some(Conflict {
+            is_internal: true,
+            attacker: current_player,
+            defender,
+            conflict_leader: leader,
+            attacker_pos: pos,
+            attacker_base_strength: temples_near(pos),
+            defender_pos,
+            attacker_support: 0,
+            defender_support: 0,
+            defender_base_strength: temples_near(defender_pos),
+            attacker_sent_support: false,
+            defender_sent_support: false,
+        });
 
-            self.play_action_stack
-                .push((current_player, PlayerAction::AddSupport(TileType::Red)));
-            GameState::AddSupport
-        } else {
-            GameState::Normal
-        }
+        self.prompt_stack
+            .push((current_player, Prompt::AddSupport(TileKind::Red)));
+        Stage::AddSupport
     }
 
     fn set_next_player_if_player_turn_over(&mut self) {
-        // if is turn over
-        if self.play_action_stack.is_empty() {
-            let current_player = self.player_turn;
+        if !self.prompt_stack.is_empty() {
+            return;
+        }
 
-            // add points from monuments
-            for Monument {
-                monument_type,
-                pos_top_left: monument_top_left,
-            } in &self.monuments
-            {
-                let mut visited = Bitboard::new();
-                let kingdom = self.board.find_kingdom(*monument_top_left, &mut visited);
-                for leader in monument_type.unpack() {
-                    if let Some((p, _, _)) = kingdom.get_leader_info(leader) {
-                        if p == current_player {
-                            self.players
-                                .get_mut(current_player)
-                                .add_score(leader.as_tile_type());
-                        }
+        self.score_monuments_for(self.active_seat);
+
+        let next_player = self.active_seat.next(self.num_players);
+        debug_assert!(next_player != Player::None);
+        self.prompt_stack
+            .push((next_player, Prompt::Normal));
+        self.prompt_stack
+            .push((next_player, Prompt::Normal));
+        self.active_seat = next_player;
+
+        self.refill_hands();
+
+        // Rulebook L93-94: the game also ends at the end of a turn when one or
+        // two treasures remain. Checked here, not after each action, so the
+        // finishing player keeps the rest of their turn and their monument
+        // points. With `finish_round` the round is played out first.
+        let round_over = self.active_seat == self.start_player;
+        if self.board.available_treasures_count() <= 2 && (!self.finish_round || round_over) {
+            self.state.clear();
+        }
+    }
+
+    /// End-of-turn monument points: one per matching leader `player` has in
+    /// each monument's kingdom.
+    fn score_monuments_for(&mut self, player: Player) {
+        for monument in &self.monuments {
+            let kingdom = self
+                .board
+                .kingdom_at(monument.pos_top_left, &mut Bitboard::new());
+            for leader in monument.monument_type.unpack() {
+                if let Some((owner, _, _)) = kingdom.leader_info(leader) {
+                    if owner == player {
+                        self.players
+                            .get_mut(player)
+                            .add_score(leader.as_tile_type());
                     }
                 }
-            }
-
-            let next_player = current_player.next(self.num_players);
-            debug_assert!(next_player != Player::None);
-
-            self.play_action_stack
-                .push((next_player, PlayerAction::Normal));
-            self.play_action_stack
-                .push((next_player, PlayerAction::Normal));
-            self.player_turn = next_player;
-
-            // Refresh every active player's hand to 6 from the bag.
-            //
-            // Historical rule (R13.1): if the bag cannot fill every hand, the
-            // game ends at this turn boundary. That truncates the round, so the
-            // players who already moved get one more turn than the rest.
-            //
-            // `finish_round`: refill as far as the bag allows (hands may shrink
-            // below six) and keep playing until the starter is next, so every
-            // seat gets the same number of turns.
-            if self.finish_round {
-                for i in 0..self.num_players as usize {
-                    let mut p = self.players.0[i];
-                    self.bag.draw_up_to_6(&mut p, &mut self.rng);
-                    self.players.0[i] = p;
-                }
-                if self.bag.sum() == 0 && self.player_turn == self.start_player {
-                    self.state.clear();
-                }
-            } else {
-                for i in 0..self.num_players as usize {
-                    let mut p = self.players.0[i];
-                    if self.bag.draw_to_6(&mut p, &mut self.rng).is_none() {
-                        self.state.clear();
-                    }
-                    self.players.0[i] = p;
-                }
-            }
-
-            // Rulebook L93-94: the game also ends at the end of a turn when one
-            // or two treasures remain on the board. Decided HERE rather than
-            // after each action: the per-action check truncated the finishing
-            // player's turn, and because the monument scoring above only runs
-            // once the action stack empties, it also denied them their monument
-            // points. Cleared the same way as the empty bag, so the action
-            // stack still holds a next player and `next()` stays safe.
-            //
-            // `finish_round` applies to this end condition too: when the last
-            // treasures are claimed mid-round, the round is played out so every
-            // seat gets the same number of turns.
-            let round_over = self.player_turn == self.start_player;
-            if self.board.available_treasures_count() <= 2 && (!self.finish_round || round_over) {
-                self.state.clear();
             }
         }
     }
 
-    pub fn process(&mut self, action: Action) -> Result<(Player, PlayerAction)> {
+    /// Refresh every active hand to six from the bag.
+    ///
+    /// By default (R13.1) the game ends when the bag cannot fill every hand,
+    /// which leaves earlier seats with one extra turn. With `finish_round`
+    /// hands are filled as far as the bag allows and play continues until the
+    /// starting player is next, so every seat gets the same number of turns.
+    fn refill_hands(&mut self) {
+        for i in 0..self.num_players as usize {
+            let mut hand = self.players.0[i];
+            if self.finish_round {
+                self.bag.draw_up_to_6(&mut hand, &mut self.rng);
+            } else if self.bag.draw_to_6(&mut hand, &mut self.rng).is_none() {
+                self.state.clear();
+            }
+            self.players.0[i] = hand;
+        }
+        if self.finish_round && self.bag.sum() == 0 && self.active_seat == self.start_player {
+            self.state.clear();
+        }
+    }
+
+    pub fn try_step(&mut self, action: Action) -> Result<(Player, Prompt)> {
         let current_state = self.state.pop().ok_or(Error::GameOver)?;
-        if let Err(e) = self.validate_action(action, current_state) {
+        if let Err(e) = self.check_action(action, current_state) {
             self.state.push(current_state);
             return Err(e);
         }
-        if current_state == GameState::Normal {
+        if current_state == Stage::Normal {
             self.move_history.record(&action);
         }
-        let (current_player, current_player_action) = self.play_action_stack.pop().unwrap();
-        if current_state == GameState::Normal {
+        let (current_player, current_player_action) = self.prompt_stack.pop().unwrap();
+        if current_state == Stage::Normal {
             self.last_player_normal_action = current_player;
         }
         let (next_state, extra_actions) =
-            self.process_action(action, current_player, current_player_action);
+            self.apply_action(action, current_player, current_player_action);
         if let Some(next_state) = next_state {
             // println!("{:?} => {:?}, {action:?}", current_state, next_state);
             self.state.push(next_state);
         }
 
         for (player, action, state) in extra_actions {
-            self.play_action_stack.push((player, action));
+            self.prompt_stack.push((player, action));
             self.state.push(state);
         }
 
@@ -1782,102 +1604,63 @@ impl TnEGame {
         Ok(self.next())
     }
 
-    fn check_treasure_at(
-        &self,
-        pos: Pos,
-        extra_actions: &mut Vec<(Player, PlayerAction, GameState)>,
-    ) {
-        // check if treasure is available for taking
-        // Border treasure priority is enforced in validate_action
-        let kingdom = self.board.find_kingdom(pos, &mut Bitboard::new());
-        if kingdom.treasures.len() > 1 && kingdom.green_leader.is_some() {
-            let green_player = kingdom.green_leader.unwrap().0;
-            let treasures = kingdom.treasures.clone();
-            extra_actions.push((
-                green_player,
-                PlayerAction::TakeTreasure(treasures),
-                GameState::TakeTreasure,
+    fn check_treasure_at(&self, pos: Pos, follow_ups: &mut FollowUps) {
+        // Offer the green trader a grab when its kingdom holds more than one
+        // treasure. Edge-first order is enforced in validation.
+        let kingdom = self.board.kingdom_at(pos, &mut Bitboard::new());
+        let Some((trader_owner, _)) = kingdom.green_leader else {
+            return;
+        };
+        if kingdom.treasures.len() > 1 {
+            follow_ups.push((
+                trader_owner,
+                Prompt::TakeTreasure(kingdom.treasures.clone()),
+                Stage::TakeTreasure,
             ))
         }
     }
 
-    fn check_monument(
-        &self,
-        pos: Pos,
-        color: TileType,
-        owner: Player,
-        extra_actions: &mut Vec<(Player, PlayerAction, GameState)>,
-    ) {
-        // monument can be built on a 2x2 square made of same tiles
-        // check if monument is available for building
-        let mut monument = false;
-        let mut top_left = None;
-        // if pos is top left
-        if pos.x < H as u8 - 1 && pos.y < W as u8 - 1 {
-            let to_check = [pos, pos.right(), pos.down(), pos.down().right()];
-            if to_check
+    fn check_monument(&self, pos: Pos, color: TileKind, owner: Player, follow_ups: &mut FollowUps) {
+        // The new tile may sit in any corner of a 2x2 square. When several
+        // squares match, the last corner checked wins.
+        let (last_row, last_col) = (H as u8 - 1, W as u8 - 1);
+        let top_left_candidates = [
+            (pos.x < last_row && pos.y < last_col).then(|| pos),
+            (pos.x < last_row && pos.y > 0).then(|| pos.left()),
+            (pos.x > 0 && pos.y < last_col).then(|| pos.up()),
+            (pos.x > 0 && pos.y > 0).then(|| pos.up().left()),
+        ];
+        let square = top_left_candidates
+            .into_iter()
+            .flatten()
+            .filter(|&top_left| {
+                [
+                    top_left,
+                    top_left.right(),
+                    top_left.down(),
+                    top_left.down().right(),
+                ]
                 .iter()
                 .all(|p| self.board.get_tile_type(*p) == color)
-            {
-                monument = true;
-                top_left = Some(pos);
-            }
-        }
-        // if pos is top right
-        if pos.x < H as u8 - 1 && pos.y > 0 {
-            let to_check = [pos, pos.left(), pos.down(), pos.down().left()];
-            if to_check
-                .iter()
-                .all(|p| self.board.get_tile_type(*p) == color)
-            {
-                monument = true;
-                top_left = Some(pos.left());
-            }
-        }
-        // if pos is bottom left
-        if pos.x > 0 && pos.y < W as u8 - 1 {
-            let to_check = [pos, pos.right(), pos.up(), pos.up().right()];
-            if to_check
-                .iter()
-                .all(|p| self.board.get_tile_type(*p) == color)
-            {
-                monument = true;
-                top_left = Some(pos.up());
-            }
-        }
-        // if pos is bottom right
-        if pos.x > 0 && pos.y > 0 {
-            let to_check = [pos, pos.left(), pos.up(), pos.up().left()];
-            if to_check
-                .iter()
-                .all(|p| self.board.get_tile_type(*p) == color)
-            {
-                monument = true;
-                top_left = Some(pos.up().left());
-            }
-        }
+            })
+            .last();
 
-        let avail = self
+        let buildable: Vec<_> = self
             .available_monuments
             .iter()
-            .filter(|c| c.matches(color))
+            .filter(|m| m.matches(color))
             .copied()
-            .collect::<Vec<_>>();
+            .collect();
 
-        if monument && !avail.is_empty() {
-            extra_actions.push((
-                owner,
-                PlayerAction::BuildMonument(top_left.unwrap(), avail),
-                GameState::BuildMonument,
-            ))
+        if let Some(top_left) = square {
+            if !buildable.is_empty() {
+                follow_ups.push((
+                    owner,
+                    Prompt::BuildMonument(top_left, buildable),
+                    Stage::BuildMonument,
+                ))
+            }
         }
-    }
-
-    /// Check if a position is adjacent to at least one temple (red tile)
-    /// Leaders can only be placed adjacent to temples
-    #[must_use]
-    fn adjacent_to_temple(&self, pos: Pos) -> bool {
-        self.board.is_adjacent_to_temple(pos)
     }
 
     fn check_leader_placement(&self, pos: Pos, kingdom_count: &dyn Fn(Pos) -> u8) -> Result<()> {
@@ -1885,12 +1668,12 @@ impl TnEGame {
             return Err(Error::CannotPlaceOverLeader);
         }
 
-        if self.board.get_tile_type(pos) != TileType::Empty {
+        if self.board.get_tile_type(pos) != TileKind::Empty {
             return Err(Error::CannotPlaceTileOverTile);
         }
 
         // must be adjacent to a temple
-        if !self.adjacent_to_temple(pos) {
+        if !self.board.is_adjacent_to_temple(pos) {
             return Err(Error::CannotPlaceLeaderNotAdjacentToTemple);
         }
 
@@ -1926,7 +1709,7 @@ impl TnEGame {
                 let ps = &self.players.0[i];
                 let key = (
                     p,
-                    ps.calculate_score(),
+                    ps.total_score(),
                     ps.score_treasure,
                     ps.score_sum(),
                     i,
@@ -1948,8 +1731,8 @@ impl TnEGame {
     /// `standings()` (ties resolved by tiebreak).
     pub fn winner(&self) -> Player {
         if self.num_players == 2 {
-            let a = self.players.0[0].calculate_score();
-            let b = self.players.0[1].calculate_score();
+            let a = self.players.0[0].total_score();
+            let b = self.players.0[1].total_score();
             if a > b {
                 Player::Player1
             } else if b > a {
@@ -1965,15 +1748,15 @@ impl TnEGame {
         }
     }
 
-    pub fn next_action(&self) -> PlayerAction {
-        self.play_action_stack
+    pub fn next_action(&self) -> Prompt {
+        self.prompt_stack
             .last()
             .map(|(_, a)| a.clone())
             .unwrap()
     }
 
     pub fn next_player(&self) -> Player {
-        self.play_action_stack.last().map(|(p, _)| *p).unwrap()
+        self.prompt_stack.last().map(|(p, _)| *p).unwrap()
     }
 
     /// The seat whose turn it is.
@@ -1983,14 +1766,14 @@ impl TnEGame {
     /// the whole turn (war included) is over, so it is the right key for
     /// "one undo snapshot per turn".
     pub fn turn_player(&self) -> Player {
-        self.player_turn
+        self.active_seat
     }
 
-    pub fn next(&self) -> (Player, PlayerAction) {
-        self.play_action_stack.last().cloned().unwrap()
+    pub fn next(&self) -> (Player, Prompt) {
+        self.prompt_stack.last().cloned().unwrap()
     }
 
-    pub fn next_state(&self) -> GameState {
+    pub fn next_state(&self) -> Stage {
         self.state.last().copied().unwrap()
     }
 
@@ -2012,43 +1795,40 @@ impl TnEGame {
         if self.state.is_empty() {
             return false;
         }
-        if self.next_state() != GameState::Normal {
+        if self.next_state() != Stage::Normal {
             return true;
         }
-        self.play_action_stack
+        self.prompt_stack
             .iter()
-            .filter(|(_, a)| matches!(a, PlayerAction::Normal))
+            .filter(|(_, a)| matches!(a, Prompt::Normal))
             .count()
             == 1
     }
 
+    /// Return the leader at `pos`, if any, to its owner.
     fn evict_leader(&mut self, pos: Pos) {
-        let player = self.board.get_player(pos);
-        if self.board.get_leader(pos) != Leader::None {
-            self.players
-                .get_mut(player)
-                .set_leader(self.board.get_leader(pos), None);
-            self.board.set_leader(pos, Leader::None);
-            self.board.set_player(pos, Player::None)
-        }
-    }
-
-    /// Evict a leader only if it is no longer adjacent to any temple (red tile)
-    /// According to the rules: "If a leader is no longer adjacent to a temple,
-    /// that leader is returned to the player"
-    fn evict_leader_if_not_adjacent_to_temple(&mut self, leader_pos: Pos) {
-        if self.board.get_leader(leader_pos) == Leader::None {
+        let leader = self.board.get_leader(pos);
+        if leader == Leader::None {
             return;
         }
-        // Check if leader is still adjacent to at least one temple
-        if !self.board.is_adjacent_to_temple(leader_pos) {
-            self.evict_leader(leader_pos);
+        let owner = self.board.get_player(pos);
+        self.players.get_mut(owner).set_leader(leader, None);
+        self.board.set_leader(pos, Leader::None);
+        self.board.set_player(pos, Player::None)
+    }
+
+    /// "If a leader is no longer adjacent to a temple, that leader is
+    /// returned to the player."
+    fn evict_leader_if_not_adjacent_to_temple(&mut self, pos: Pos) {
+        let has_leader = self.board.get_leader(pos) != Leader::None;
+        if has_leader && !self.board.is_adjacent_to_temple(pos) {
+            self.evict_leader(pos);
         }
     }
 }
 
 #[derive(Copy, PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
-pub enum GameState {
+pub enum Stage {
     Normal,
     TakeTreasure,
     AddSupport,
@@ -2057,8 +1837,8 @@ pub enum GameState {
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
-pub enum PlayerAction {
-    AddSupport(TileType),
+pub enum Prompt {
+    AddSupport(TileKind),
     SelectLeader {
         red: bool,
         blue: bool,
@@ -2067,14 +1847,14 @@ pub enum PlayerAction {
     },
     Normal,
     TakeTreasure(Vec<Pos>),
-    BuildMonument(Pos, Vec<MonumentType>),
+    BuildMonument(Pos, Vec<MonumentKind>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalConflict {
+pub struct WarSet {
     pub conflicts: Vec<Conflict>,
     pub unification_tile_pos: Pos,
-    pub unification_tile_type: TileType,
+    pub unification_tile_type: TileKind,
 }
 
 /// occurs when placing same leaders in same kingdom
@@ -2095,6 +1875,19 @@ pub struct Conflict {
     pub defender_sent_support: bool,
     pub defender_base_strength: u8,
 }
+type FollowUps = Vec<(Player, Prompt, Stage)>;
+
+/// The prompt to pick which war colour to fight next.
+fn select_leader_prompt(conflicts: &[Conflict]) -> Prompt {
+    let has = |leader| conflicts.iter().any(|c| c.conflict_leader == leader);
+    Prompt::SelectLeader {
+        red: has(Leader::Red),
+        black: has(Leader::Black),
+        green: has(Leader::Green),
+        blue: has(Leader::Blue),
+    }
+}
+
 impl Conflict {
     fn all_sent(&self) -> bool {
         self.attacker_sent_support && self.defender_sent_support
@@ -2123,12 +1916,12 @@ impl PartialEq for Conflict {
 pub enum Action {
     WarSelectLeader(Leader),
     AddSupport(u8),
-    BuildMonument(MonumentType),
+    BuildMonument(MonumentKind),
     /// Decline to build a monument when offered the opportunity
     DeclineMonument,
     PlaceTile {
         pos: Pos,
-        tile_type: TileType,
+        tile_type: TileKind,
     },
     TakeTreasure(Pos),
     PlaceLeader {
@@ -2177,10 +1970,10 @@ impl Into<usize> for Action {
             Action::PlaceTile { pos: to, tile_type } => {
                 let i = to.x as usize * W + to.y as usize;
                 match tile_type {
-                    TileType::Red => 0 * H * W + i,
-                    TileType::Green => 1 * H * W + i,
-                    TileType::Blue => 2 * H * W + i,
-                    TileType::Black => 3 * H * W + i,
+                    TileKind::Red => 0 * H * W + i,
+                    TileKind::Green => 1 * H * W + i,
+                    TileKind::Blue => 2 * H * W + i,
+                    TileKind::Black => 3 * H * W + i,
                     _ => unreachable!(),
                 }
             }
@@ -2224,19 +2017,19 @@ impl From<usize> for Action {
         match idx {
             0 => Action::PlaceTile {
                 pos,
-                tile_type: TileType::Red,
+                tile_type: TileKind::Red,
             },
             1 => Action::PlaceTile {
                 pos,
-                tile_type: TileType::Green,
+                tile_type: TileKind::Green,
             },
             2 => Action::PlaceTile {
                 pos,
-                tile_type: TileType::Blue,
+                tile_type: TileKind::Blue,
             },
             3 => Action::PlaceTile {
                 pos,
-                tile_type: TileType::Black,
+                tile_type: TileKind::Black,
             },
             4 => Action::PlaceLeader {
                 pos,
@@ -2260,12 +2053,12 @@ impl From<usize> for Action {
             _ => {
                 let idx = n - (W * H * 11);
                 match idx {
-                    0 => Action::BuildMonument(MonumentType::RedGreen),
-                    1 => Action::BuildMonument(MonumentType::RedBlue),
-                    2 => Action::BuildMonument(MonumentType::GreenBlue),
-                    3 => Action::BuildMonument(MonumentType::BlackRed),
-                    4 => Action::BuildMonument(MonumentType::BlackGreen),
-                    5 => Action::BuildMonument(MonumentType::BlackBlue),
+                    0 => Action::BuildMonument(MonumentKind::RedGreen),
+                    1 => Action::BuildMonument(MonumentKind::RedBlue),
+                    2 => Action::BuildMonument(MonumentKind::GreenBlue),
+                    3 => Action::BuildMonument(MonumentKind::BlackRed),
+                    4 => Action::BuildMonument(MonumentKind::BlackGreen),
+                    5 => Action::BuildMonument(MonumentKind::BlackBlue),
 
                     6 => Action::DeclineMonument,
 
@@ -2304,7 +2097,7 @@ impl Tiles {
     }
 
     /// Draw as much as the bag allows, up to a hand of six. Never fails.
-    fn draw_up_to_6(&mut self, player: &mut PlayerState, rng: &mut Rng) {
+    fn draw_up_to_6(&mut self, player: &mut SeatState, rng: &mut Rng) {
         let hand_sum = player.hand_sum();
         if hand_sum >= 6 {
             return;
@@ -2316,7 +2109,7 @@ impl Tiles {
     }
 
     #[must_use]
-    fn draw_to_6(&mut self, player: &mut PlayerState, rng: &mut Rng) -> Option<()> {
+    fn draw_to_6(&mut self, player: &mut SeatState, rng: &mut Rng) -> Option<()> {
         let hand_sum = player.hand_sum();
         if hand_sum >= 6 {
             return Some(()); // Already have 6 or more tiles
@@ -2325,7 +2118,7 @@ impl Tiles {
         self.player_draw(player, n, rng)
     }
 
-    fn player_draw(&mut self, player: &mut PlayerState, n: u8, rng: &mut Rng) -> Option<()> {
+    fn player_draw(&mut self, player: &mut SeatState, n: u8, rng: &mut Rng) -> Option<()> {
         let drawn = self.draw(n, rng)?;
         player.hand_red += drawn.red;
         player.hand_black += drawn.black;
@@ -2352,38 +2145,38 @@ impl Tiles {
             }
             let mut rand = rng.below(total) as u8;
             let pick = if rand < self.red {
-                Some(TileType::Red)
+                Some(TileKind::Red)
             } else {
                 rand -= self.red;
                 if rand < self.black {
-                    Some(TileType::Black)
+                    Some(TileKind::Black)
                 } else {
                     rand -= self.black;
                     if rand < self.green {
-                        Some(TileType::Green)
+                        Some(TileKind::Green)
                     } else {
-                        Some(TileType::Blue)
+                        Some(TileKind::Blue)
                     }
                 }
             };
             match pick.unwrap() {
-                TileType::Red => {
+                TileKind::Red => {
                     tiles.red += 1;
                     self.red -= 1;
                 }
-                TileType::Black => {
+                TileKind::Black => {
                     tiles.black += 1;
                     self.black -= 1;
                 }
-                TileType::Green => {
+                TileKind::Green => {
                     tiles.green += 1;
                     self.green -= 1;
                 }
-                TileType::Blue => {
+                TileKind::Blue => {
                     tiles.blue += 1;
                     self.blue -= 1;
                 }
-                TileType::Empty => unreachable!(),
+                TileKind::Empty => unreachable!(),
             }
 
             n -= 1;
@@ -2505,7 +2298,7 @@ impl Pos {
 
 #[repr(packed)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PlayerState {
+pub struct SeatState {
     pub placed_red_leader: Option<Pos>,
     pub placed_black_leader: Option<Pos>,
     pub placed_green_leader: Option<Pos>,
@@ -2525,9 +2318,9 @@ pub struct PlayerState {
     pub score_treasure: u8,
 }
 
-impl PlayerState {
+impl SeatState {
     pub fn new() -> Self {
-        PlayerState {
+        SeatState {
             placed_black_leader: None,
             placed_red_leader: None,
             placed_green_leader: None,
@@ -2551,12 +2344,12 @@ impl PlayerState {
     /// get the score of the player
     /// which is the lowest score of the 4 colors
     /// treasure is the wildcard, add 1 treasure to lowest color, until we run out of treasure
-    pub fn calculate_score(&self) -> u8 {
+    pub fn total_score(&self) -> u8 {
         self.scores_after_treasures().into_iter().min().unwrap_or(0)
     }
 
     /// The four colour scores after every treasure has been assigned to the
-    /// currently-lowest colour — the final totals `calculate_score` minimises.
+    /// currently-lowest colour — the final totals `total_score` minimises.
     pub fn scores_after_treasures(&self) -> [u8; 4] {
         let mut treasures = self.score_treasure;
         let mut s = *self;
@@ -2566,27 +2359,27 @@ impl PlayerState {
                 && s.score_green <= s.score_black
                 && s.score_green <= s.score_blue
             {
-                TileType::Green
+                TileKind::Green
             } else if s.score_black <= s.score_red
                 && s.score_black <= s.score_green
                 && s.score_black <= s.score_blue
             {
-                TileType::Black
+                TileKind::Black
             } else if s.score_red <= s.score_black
                 && s.score_red <= s.score_green
                 && s.score_red <= s.score_blue
             {
-                TileType::Red
+                TileKind::Red
             } else {
-                TileType::Blue
+                TileKind::Blue
             };
 
             //assign 1 treasure to the lowest
             match current_lowest_color {
-                TileType::Green => s.score_green += 1,
-                TileType::Black => s.score_black += 1,
-                TileType::Red => s.score_red += 1,
-                TileType::Blue => s.score_blue += 1,
+                TileKind::Green => s.score_green += 1,
+                TileKind::Black => s.score_black += 1,
+                TileKind::Red => s.score_red += 1,
+                TileKind::Blue => s.score_blue += 1,
                 _ => (),
             }
 
@@ -2598,14 +2391,14 @@ impl PlayerState {
 
     /// The colour(s) left at the minimum after treasures are assigned — the
     /// bottleneck the player still needs to raise. Ties are all reported.
-    pub fn needed_colours(&self) -> Vec<TileType> {
+    pub fn needed_colours(&self) -> Vec<TileKind> {
         let scores = self.scores_after_treasures();
         let min = scores.iter().copied().min().unwrap_or(0);
         let colours = [
-            TileType::Red,
-            TileType::Blue,
-            TileType::Green,
-            TileType::Black,
+            TileKind::Red,
+            TileKind::Blue,
+            TileKind::Green,
+            TileKind::Black,
         ];
         scores
             .iter()
@@ -2619,18 +2412,28 @@ impl PlayerState {
         self.hand_black + self.hand_red + self.hand_green + self.hand_blue
     }
 
-    fn add_score_by(&mut self, tile_type: TileType, n: u8) {
+    fn add_score_by(&mut self, tile_type: TileKind, n: u8) {
         match tile_type {
-            TileType::Green => self.score_green += n,
-            TileType::Black => self.score_black += n,
-            TileType::Red => self.score_red += n,
-            TileType::Blue => self.score_blue += n,
+            TileKind::Green => self.score_green += n,
+            TileKind::Black => self.score_black += n,
+            TileKind::Red => self.score_red += n,
+            TileKind::Blue => self.score_blue += n,
             _ => (),
         }
     }
 
-    fn add_score(&mut self, tile_type: TileType) {
+    fn add_score(&mut self, tile_type: TileKind) {
         self.add_score_by(tile_type, 1)
+    }
+
+    fn spend(&mut self, tile_type: TileKind, count: u8) {
+        match tile_type {
+            TileKind::Red => self.hand_red -= count,
+            TileKind::Black => self.hand_black -= count,
+            TileKind::Green => self.hand_green -= count,
+            TileKind::Blue => self.hand_blue -= count,
+            TileKind::Empty => unreachable!(),
+        }
     }
 
     fn set_leader(&mut self, leader: Leader, arg: Option<Pos>) {
@@ -2643,13 +2446,13 @@ impl PlayerState {
         }
     }
 
-    pub(crate) fn get_hand(&self, tile_type: TileType) -> u8 {
+    pub(crate) fn get_hand(&self, tile_type: TileKind) -> u8 {
         match tile_type {
-            TileType::Blue => self.hand_blue,
-            TileType::Green => self.hand_green,
-            TileType::Red => self.hand_red,
-            TileType::Black => self.hand_black,
-            TileType::Empty => unreachable!(),
+            TileKind::Blue => self.hand_blue,
+            TileKind::Green => self.hand_green,
+            TileKind::Red => self.hand_red,
+            TileKind::Black => self.hand_black,
+            TileKind::Empty => unreachable!(),
         }
     }
 
@@ -2667,7 +2470,7 @@ impl PlayerState {
         self.score_black + self.score_red + self.score_green + self.score_blue
     }
 
-    pub fn get_eval(&self, state: &TnEGame, player: Player) -> i16 {
+    pub fn get_eval(&self, state: &Match, player: Player) -> i16 {
         // Single source of truth: the formula lives in `eval::tuned_value` with
         // its coefficients extracted, so the tuner can fit them instead of
         // editing numbers buried in here.
@@ -2675,19 +2478,19 @@ impl PlayerState {
     }
 
     #[cfg(feature = "game")]
-    pub(crate) fn hand_to_vec(&self) -> Vec<TileType> {
+    pub(crate) fn hand_to_vec(&self) -> Vec<TileKind> {
         let mut ret = Vec::new();
         for _ in 0..self.hand_black {
-            ret.push(TileType::Black);
+            ret.push(TileKind::Black);
         }
         for _ in 0..self.hand_red {
-            ret.push(TileType::Red);
+            ret.push(TileKind::Red);
         }
         for _ in 0..self.hand_green {
-            ret.push(TileType::Green);
+            ret.push(TileKind::Green);
         }
         for _ in 0..self.hand_blue {
-            ret.push(TileType::Blue);
+            ret.push(TileKind::Blue);
         }
         ret
     }
@@ -2994,7 +2797,7 @@ impl Board {
 
         for p in temples.iter() {
             ret.treasures.set(p);
-            ret.set_tile_type(p, TileType::Red);
+            ret.set_tile_type(p, TileKind::Red);
         }
 
         ret
@@ -3054,9 +2857,9 @@ impl Board {
     /// tile, but not on a treasure or monument, and not on a leader.
     ///
     /// The empty-space half was missing (`get_tile_type(pos) != Empty`), so
-    /// `find_catastrophe_positions` — and with it the agent's move list and
+    /// `catastrophe_cells` — and with it the agent's move list and
     /// the old Python `CanPlaceCatastrophe` plane — offered only tiled spaces:
-    /// a strict subset of what `validate_action` and the human UI accept.
+    /// a strict subset of what `check_action` and the human UI accept.
     pub fn can_place_catastrophe(&self, pos: Pos) -> bool {
         self.get_leader(pos) == Leader::None
             && !self.get_treasure(pos)
@@ -3068,17 +2871,17 @@ impl Board {
         !self.get_catastrophe(pos)
             && !self.get_monument(pos)
             && self.get_leader(pos) == Leader::None
-            && self.get_tile_type(pos) == TileType::Empty
+            && self.get_tile_type(pos) == TileKind::Empty
     }
 
-    pub fn neighboring_kingdoms(&self, to: Pos) -> Vec<Kingdom> {
+    pub fn adjacent_kingdoms(&self, to: Pos) -> Vec<Kingdom> {
         let mut kingdoms = vec![];
         let mut visited = Bitboard::new();
         for neighbor in to.neighbors().iter() {
             if visited.get(neighbor) || !self.is_connectable(neighbor) {
                 continue;
             }
-            let k = self.find_kingdom(neighbor, &mut visited);
+            let k = self.kingdom_at(neighbor, &mut visited);
             // Leaderless groups are kingdoms too: L61/L78 count them when
             // deciding whether a tile joins two kingdoms, and R8.1 counts them
             // for the three-kingdom limit. Callers that need leaders (conflicts,
@@ -3111,20 +2914,20 @@ impl Board {
         false
     }
 
-    pub fn find_empty_leader_space_next_to_red(&self) -> Bitboard {
+    pub fn free_cell_for_leader(&self) -> Bitboard {
         let mut ret = Bitboard::new();
 
-        let count = self.nearby_kingdom_count();
+        let count = self.kingdoms_near_count();
 
         for x in 0..self.height {
             for y in 0..self.width {
-                if self.get_tile_type(pos!(x as u8, y as u8)) == TileType::Red {
+                if self.get_tile_type(pos!(x as u8, y as u8)) == TileKind::Red {
                     for pos in pos!(x as u8, y as u8).neighbors().iter() {
                         if !self.in_bounds(pos) || count[pos.x as usize][pos.y as usize] > 1 {
                             continue;
                         }
 
-                        if self.get_tile_type(pos) == TileType::Empty
+                        if self.get_tile_type(pos) == TileKind::Empty
                             && !self.river.get(pos)
                             && !self.get_catastrophe(pos)
                             && self.get_leader(pos) == Leader::None
@@ -3139,9 +2942,9 @@ impl Board {
         ret
     }
 
-    /// `nearby_kingdom_count()[pos]` for one cell: kingdoms with a leader that
+    /// `kingdoms_near_count()[pos]` for one cell: kingdoms with a leader that
     /// border `pos` without containing it.
-    pub fn nearby_kingdoms_at(&self, pos: Pos) -> u8 {
+    pub fn kingdoms_near(&self, pos: Pos) -> u8 {
         let connectable = self.connectable_bitboard();
         let mut seen = Bitboard::new();
         let mut n = 0;
@@ -3149,7 +2952,7 @@ impl Board {
             if !connectable.get(nb) || seen.get(nb) {
                 continue;
             }
-            let k = self.find_kingdom_map_fast(nb, connectable);
+            let k = self.kingdoms_by_cell_fast(nb, connectable);
             seen = seen | k;
             if !k.get(pos) {
                 n += 1;
@@ -3158,7 +2961,7 @@ impl Board {
         n
     }
 
-    pub fn nearby_kingdom_count(&self) -> [[u8; 16]; 11] {
+    pub fn kingdoms_near_count(&self) -> [[u8; 16]; 11] {
         // for each grid cell, count number of neighboring kingdoms
         let mut count = [[0_u8; W]; H];
 
@@ -3170,7 +2973,7 @@ impl Board {
 
         while let Some(pos) = remaining.first_set_pos() {
             // Find kingdom map using fast bitboard flood-fill
-            let kingdom_map = self.find_kingdom_map_fast(pos, connectable);
+            let kingdom_map = self.kingdoms_by_cell_fast(pos, connectable);
             remaining &= !kingdom_map;
 
             // find surrounding empty cells using bitboard dilate
@@ -3185,7 +2988,7 @@ impl Board {
         count
     }
 
-    pub fn find_catastrophe_positions(&self) -> Vec<Pos> {
+    pub fn catastrophe_cells(&self) -> Vec<Pos> {
         let mut ret = Vec::new();
         for x in 0..self.height {
             for y in 0..self.width {
@@ -3198,7 +3001,7 @@ impl Board {
         ret
     }
 
-    pub fn find_kingdom_map(&self, start: Pos, kingdom: &mut Bitboard) {
+    pub fn kingdoms_by_cell(&self, start: Pos, kingdom: &mut Bitboard) {
         let mut stack = start.mask();
         // if it's connectable, mark as kingdom
         while let Some(pos) = stack.pop() {
@@ -3219,7 +3022,7 @@ impl Board {
     /// Optimized flood-fill using pure bitboard operations.
     /// Returns the kingdom map starting from `start` position.
     #[inline]
-    pub fn find_kingdom_map_fast(&self, start: Pos, connectable: Bitboard) -> Bitboard {
+    pub fn kingdoms_by_cell_fast(&self, start: Pos, connectable: Bitboard) -> Bitboard {
         let mut kingdom = start.mask() & connectable;
         if kingdom.0.is_zero() {
             return kingdom;
@@ -3240,7 +3043,7 @@ impl Board {
         kingdom
     }
 
-    pub fn find_kingdom(&self, pos: Pos, visited: &mut Bitboard) -> Kingdom {
+    pub fn kingdom_at(&self, pos: Pos, visited: &mut Bitboard) -> Kingdom {
         self.find_kingdom_with(pos, self.connectable_bitboard(), visited)
     }
 
@@ -3259,7 +3062,7 @@ impl Board {
     /// components *and* `to` neighbours two or more of them.
     pub fn move_would_split_and_rejoin(&self, from: Pos, to: Pos) -> bool {
         let current = self.connectable_bitboard();
-        let kingdom = self.find_kingdom_map_fast(from, current);
+        let kingdom = self.kingdoms_by_cell_fast(from, current);
 
         let mut rest = kingdom;
         rest.reset(from);
@@ -3272,7 +3075,7 @@ impl Board {
         let mut components = 0u8;
         let mut touched = 0u8;
         while let Some(start) = remaining.first_set_pos() {
-            let component = self.find_kingdom_map_fast(start, rest);
+            let component = self.kingdoms_by_cell_fast(start, rest);
             components += 1;
             if (component & to_neighbors).count_ones() > 0 {
                 touched += 1;
@@ -3290,7 +3093,7 @@ impl Board {
     /// (rulebook L70-71) must measure each leader's *own* kingdom, before the
     /// join — counting the joined kingdom makes both sides identical and leaves
     /// wars decided by support tiles alone.
-    pub fn find_kingdom_excluding(&self, pos: Pos, ignore: Option<Pos>) -> Kingdom {
+    pub fn kingdom_at_excluding(&self, pos: Pos, ignore: Option<Pos>) -> Kingdom {
         let mut connectable = self.connectable_bitboard();
         if let Some(p) = ignore {
             connectable.reset(p);
@@ -3374,7 +3177,7 @@ impl Board {
                 if visited.get(pos) {
                     continue;
                 }
-                let kingdom = self.find_kingdom(pos, &mut visited);
+                let kingdom = self.kingdom_at(pos, &mut visited);
                 if kingdom.map.count_ones() > 0 {
                     kingdoms.push(kingdom);
                 }
@@ -3387,18 +3190,18 @@ impl Board {
         self.treasures.count_ones()
     }
 
-    pub fn find_empty_spaces_adj_kingdom(&self, pos: Pos, is_river_space: bool) -> Vec<Pos> {
+    pub fn empty_cells_beside_kingdom(&self, pos: Pos, is_river_space: bool) -> Vec<Pos> {
         let mut ret = Vec::new();
         let mut kingdom_map = Bitboard::new();
 
-        self.find_kingdom_map(pos, &mut kingdom_map);
+        self.kingdoms_by_cell(pos, &mut kingdom_map);
 
         // find empty spaces around kingdom
         for x in 0..self.height {
             for y in 0..self.width {
                 if kingdom_map.get(pos!(x as u8, y as u8)) {
                     for neighbor in pos!(x as u8, y as u8).neighbors().iter() {
-                        if self.get_tile_type(neighbor) == TileType::Empty
+                        if self.get_tile_type(neighbor) == TileKind::Empty
                             && self.get_leader(neighbor) == Leader::None
                         {
                             if is_river_space == self.river.get(neighbor) {
@@ -3424,17 +3227,17 @@ impl Board {
     /// first, removes the leader, and passes the snapshot here. Evaluating
     /// protection against the post-removal board is what stops the loser's own
     /// temples from shielding themselves.
-    fn disintegrable_in(&self, kingdom: Bitboard, tile_type: TileType) -> Bitboard {
+    fn disintegrable_in(&self, kingdom: Bitboard, tile_type: TileKind) -> Bitboard {
         let mut ret = Bitboard::new();
         // In a priest war (red leader conflict), temples adjacent to leaders or
         // bearing treasures are protected and cannot be removed (L74).
-        let is_priest_war = tile_type == TileType::Red;
+        let is_priest_war = tile_type == TileKind::Red;
 
         for pos in kingdom.iter() {
             if self.unification_tile == Some(pos) {
                 continue;
             }
-            let is_protected = is_priest_war && self.get_tile_type(pos) == TileType::Red && {
+            let is_protected = is_priest_war && self.get_tile_type(pos) == TileKind::Red && {
                 let has_treasure = self.treasures.get(pos);
                 let nearby_leader = pos
                     .neighbors()
@@ -3556,33 +3359,33 @@ impl Board {
     }
 
     #[inline(always)]
-    pub fn get_tile_type(&self, pos: Pos) -> TileType {
+    pub fn get_tile_type(&self, pos: Pos) -> TileKind {
         if self.red_tiles.get(pos) {
-            TileType::Red
+            TileKind::Red
         } else if self.green_tiles.get(pos) {
-            TileType::Green
+            TileKind::Green
         } else if self.blue_tiles.get(pos) {
-            TileType::Blue
+            TileKind::Blue
         } else if self.black_tiles.get(pos) {
-            TileType::Black
+            TileKind::Black
         } else {
-            TileType::Empty
+            TileKind::Empty
         }
     }
 
     #[inline(always)]
-    pub fn set_tile_type(&mut self, pos: Pos, tile_type: TileType) {
+    pub fn set_tile_type(&mut self, pos: Pos, tile_type: TileKind) {
         match tile_type {
-            TileType::Empty => {
+            TileKind::Empty => {
                 self.red_tiles.reset(pos);
                 self.green_tiles.reset(pos);
                 self.blue_tiles.reset(pos);
                 self.black_tiles.reset(pos);
             }
-            TileType::Red => self.red_tiles.set(pos),
-            TileType::Green => self.green_tiles.set(pos),
-            TileType::Blue => self.blue_tiles.set(pos),
-            TileType::Black => self.black_tiles.set(pos),
+            TileKind::Red => self.red_tiles.set(pos),
+            TileKind::Green => self.green_tiles.set(pos),
+            TileKind::Blue => self.blue_tiles.set(pos),
+            TileKind::Black => self.black_tiles.set(pos),
         }
     }
 
@@ -3613,7 +3416,7 @@ impl Board {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MonumentType {
+pub enum MonumentKind {
     RedGreen,
     RedBlue,
     GreenBlue,
@@ -3622,36 +3425,36 @@ pub enum MonumentType {
     BlackBlue,
 }
 
-impl MonumentType {
-    pub fn matches(&self, color: TileType) -> bool {
+impl MonumentKind {
+    pub fn matches(&self, color: TileKind) -> bool {
         match (color, self) {
-            (TileType::Red, MonumentType::BlackRed) => true,
-            (TileType::Red, MonumentType::RedGreen) => true,
-            (TileType::Red, MonumentType::RedBlue) => true,
+            (TileKind::Red, MonumentKind::BlackRed) => true,
+            (TileKind::Red, MonumentKind::RedGreen) => true,
+            (TileKind::Red, MonumentKind::RedBlue) => true,
 
-            (TileType::Green, MonumentType::BlackGreen) => true,
-            (TileType::Green, MonumentType::RedGreen) => true,
-            (TileType::Green, MonumentType::GreenBlue) => true,
+            (TileKind::Green, MonumentKind::BlackGreen) => true,
+            (TileKind::Green, MonumentKind::RedGreen) => true,
+            (TileKind::Green, MonumentKind::GreenBlue) => true,
 
-            (TileType::Blue, MonumentType::GreenBlue) => true,
-            (TileType::Blue, MonumentType::RedBlue) => true,
-            (TileType::Blue, MonumentType::BlackBlue) => true,
+            (TileKind::Blue, MonumentKind::GreenBlue) => true,
+            (TileKind::Blue, MonumentKind::RedBlue) => true,
+            (TileKind::Blue, MonumentKind::BlackBlue) => true,
 
-            (TileType::Black, MonumentType::BlackRed) => true,
-            (TileType::Black, MonumentType::BlackGreen) => true,
-            (TileType::Black, MonumentType::BlackBlue) => true,
+            (TileKind::Black, MonumentKind::BlackRed) => true,
+            (TileKind::Black, MonumentKind::BlackGreen) => true,
+            (TileKind::Black, MonumentKind::BlackBlue) => true,
             _ => false,
         }
     }
 
     pub fn unpack(&self) -> [Leader; 2] {
         match self {
-            MonumentType::RedGreen => [Leader::Red, Leader::Green],
-            MonumentType::RedBlue => [Leader::Red, Leader::Blue],
-            MonumentType::GreenBlue => [Leader::Green, Leader::Blue],
-            MonumentType::BlackRed => [Leader::Black, Leader::Red],
-            MonumentType::BlackGreen => [Leader::Black, Leader::Green],
-            MonumentType::BlackBlue => [Leader::Black, Leader::Blue],
+            MonumentKind::RedGreen => [Leader::Red, Leader::Green],
+            MonumentKind::RedBlue => [Leader::Red, Leader::Blue],
+            MonumentKind::GreenBlue => [Leader::Green, Leader::Blue],
+            MonumentKind::BlackRed => [Leader::Black, Leader::Red],
+            MonumentKind::BlackGreen => [Leader::Black, Leader::Green],
+            MonumentKind::BlackBlue => [Leader::Black, Leader::Blue],
         }
     }
 }
@@ -3662,7 +3465,7 @@ impl MonumentType {
 /// - Green = Market (Trader leader) - For collecting treasures
 /// - Black = Settlement (King leader) - Can score for any tile type if no matching leader
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TileType {
+pub enum TileKind {
     Empty,
     /// Farm tiles - can only be placed on river spaces, scored by Farmer (blue leader)
     Blue,
@@ -3676,29 +3479,29 @@ pub enum TileType {
 
 /// Temple is a red tile in Tigris and Euphrates
 /// Leaders must always be adjacent to at least one temple
-pub const TEMPLE: TileType = TileType::Red;
+pub const TEMPLE: TileKind = TileKind::Red;
 
-impl From<u8> for TileType {
+impl From<u8> for TileKind {
     fn from(val: u8) -> Self {
         match val {
-            0b0000 => TileType::Empty,
-            0b0001 => TileType::Blue,
-            0b0010 => TileType::Green,
-            0b0100 => TileType::Red,
-            0b1000 => TileType::Black,
+            0b0000 => TileKind::Empty,
+            0b0001 => TileKind::Blue,
+            0b0010 => TileKind::Green,
+            0b0100 => TileKind::Red,
+            0b1000 => TileKind::Black,
             _ => panic!("invalid tile type"),
         }
     }
 }
 
-impl TileType {
+impl TileKind {
     pub(crate) fn as_leader(&self) -> Leader {
         match self {
-            TileType::Blue => Leader::Blue,
-            TileType::Green => Leader::Green,
-            TileType::Red => Leader::Red,
-            TileType::Black => Leader::Black,
-            TileType::Empty => Leader::None,
+            TileKind::Blue => Leader::Blue,
+            TileKind::Green => Leader::Green,
+            TileKind::Red => Leader::Red,
+            TileKind::Black => Leader::Black,
+            TileKind::Empty => Leader::None,
         }
     }
 
@@ -3706,7 +3509,7 @@ impl TileType {
     /// Temples are special because leaders must be adjacent to them
     #[inline]
     pub fn is_temple(&self) -> bool {
-        *self == TileType::Red
+        *self == TileKind::Red
     }
 }
 
@@ -3794,13 +3597,13 @@ impl From<u8> for Leader {
 }
 
 impl Leader {
-    pub fn as_tile_type(&self) -> TileType {
+    pub fn as_tile_type(&self) -> TileKind {
         match self {
-            Leader::Blue => TileType::Blue,
-            Leader::Green => TileType::Green,
-            Leader::Red => TileType::Red,
-            Leader::Black => TileType::Black,
-            Leader::None => TileType::Empty,
+            Leader::Blue => TileKind::Blue,
+            Leader::Green => TileKind::Green,
+            Leader::Red => TileKind::Red,
+            Leader::Black => TileKind::Black,
+            Leader::None => TileKind::Empty,
         }
     }
 }
@@ -3826,7 +3629,7 @@ pub enum Error {
     CannotPlaceLeaderJoiningTwoKingdoms,
     CannotMoveOtherLeader,
     AlreadySentSupport,
-    InvalidAction(GameState, Action),
+    InvalidAction(Stage, Action),
     NoTreasure,
     /// Must take treasure from special border space first
     MustTakeBorderTreasureFirst,
@@ -3850,7 +3653,7 @@ mod tests {
 
     macro_rules! p1 {
         () => {
-            (Player::Player1, PlayerAction::Normal)
+            (Player::Player1, Prompt::Normal)
         };
         ($i:expr) => {
             (Player::Player1, $i)
@@ -3859,7 +3662,7 @@ mod tests {
 
     macro_rules! p2 {
         () => {
-            (Player::Player2, PlayerAction::Normal)
+            (Player::Player2, Prompt::Normal)
         };
         ($i:expr) => {
             (Player::Player2, $i)
@@ -3877,10 +3680,10 @@ mod tests {
 
     #[test]
     fn leader_must_be_placed_next_to_temples() {
-        let mut game = TnEGame::new();
-        assert_eq!(game.play_action_stack, vec![p1!(), p1!()]);
+        let mut game = Match::new();
+        assert_eq!(game.prompt_stack, vec![p1!(), p1!()]);
         assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 6);
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(0, 0),
             leader: Leader::Black,
         });
@@ -3892,34 +3695,34 @@ mod tests {
 
     #[test]
     fn leader_must_be_placed_next_to_temples_ok() {
-        let mut game = TnEGame::new();
-        let ret = game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Black,
         });
-        assert_eq!(ret.unwrap(), (Player::Player1, PlayerAction::Normal));
+        assert_eq!(ret.unwrap(), (Player::Player1, Prompt::Normal));
         assert_eq!(game.board.get_leader(pos!(0, 1)), Leader::Black);
         assert_eq!(game.board.get_player(pos!(0, 1)), Player::Player1);
 
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         });
-        assert_eq!(ret.unwrap(), (Player::Player2, PlayerAction::Normal));
+        assert_eq!(ret.unwrap(), (Player::Player2, Prompt::Normal));
         assert_eq!(game.board.get_leader(pos!(1, 0)), Leader::Red);
         assert_eq!(game.board.get_player(pos!(1, 0)), Player::Player1);
     }
 
-    fn ensure_player_has_at_least_1_color(player: &mut PlayerState, color: TileType) {
+    fn ensure_player_has_at_least_1_color(player: &mut SeatState, color: TileKind) {
         match color {
-            TileType::Blue => ensure_player_has_at_least_1_blue(player),
-            TileType::Green => ensure_player_has_at_least_1_green(player),
-            TileType::Red => ensure_player_has_at_least_1_red(player),
-            TileType::Black => ensure_player_has_at_least_1_black(player),
-            TileType::Empty => (),
+            TileKind::Blue => ensure_player_has_at_least_1_blue(player),
+            TileKind::Green => ensure_player_has_at_least_1_green(player),
+            TileKind::Red => ensure_player_has_at_least_1_red(player),
+            TileKind::Black => ensure_player_has_at_least_1_black(player),
+            TileKind::Empty => (),
         }
 
-        fn ensure_player_has_at_least_1_blue(player: &mut PlayerState) {
+        fn ensure_player_has_at_least_1_blue(player: &mut SeatState) {
             if player.hand_blue == 0 {
                 player.hand_blue = 1;
 
@@ -3932,7 +3735,7 @@ mod tests {
                 }
             }
         }
-        fn ensure_player_has_at_least_1_green(player: &mut PlayerState) {
+        fn ensure_player_has_at_least_1_green(player: &mut SeatState) {
             if player.hand_green == 0 {
                 player.hand_green = 1;
 
@@ -3945,7 +3748,7 @@ mod tests {
                 }
             }
         }
-        fn ensure_player_has_at_least_1_red(player: &mut PlayerState) {
+        fn ensure_player_has_at_least_1_red(player: &mut SeatState) {
             if player.hand_red == 0 {
                 player.hand_red = 1;
 
@@ -3958,7 +3761,7 @@ mod tests {
                 }
             }
         }
-        fn ensure_player_has_at_least_1_black(player: &mut PlayerState) {
+        fn ensure_player_has_at_least_1_black(player: &mut SeatState) {
             if player.hand_black == 0 {
                 player.hand_black = 1;
 
@@ -3974,16 +3777,16 @@ mod tests {
     }
 
     #[test]
-    fn internal_conflict() {
-        let mut game = TnEGame::new();
+    fn pending_revolt() {
+        let mut game = Match::new();
 
         // player 1 puts down black and red leaders
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
@@ -3993,18 +3796,18 @@ mod tests {
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
 
         // player 2 puts down red leader
-        assert_eq!(game.play_action_stack, vec![p2!(), p2!()]);
-        let ret = game.process(Action::PlaceLeader {
+        assert_eq!(game.prompt_stack, vec![p2!(), p2!()]);
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Red,
         });
         assert_eq!(
             ret.unwrap(),
-            (Player::Player2, PlayerAction::AddSupport(TileType::Red))
+            (Player::Player2, Prompt::AddSupport(TileKind::Red))
         );
-        assert!(game.internal_conflict.is_some());
+        assert!(game.pending_revolt.is_some());
         assert_eq!(
-            game.internal_conflict.unwrap(),
+            game.pending_revolt.unwrap(),
             Conflict {
                 is_internal: true,
                 attacker: Player::Player2,
@@ -4021,12 +3824,12 @@ mod tests {
             }
         );
         assert_eq!(
-            game.play_action_stack,
-            vec![p2!(), p2!(PlayerAction::AddSupport(TileType::Red))]
+            game.prompt_stack,
+            vec![p2!(), p2!(Prompt::AddSupport(TileKind::Red))]
         );
 
         // player 2 can only add red support, trying to do anything else is an error
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Red,
         })
@@ -4034,36 +3837,36 @@ mod tests {
 
         // player 2 tries to add 6 support, but fails
         assert_eq!(
-            game.play_action_stack,
-            vec![p2!(), p2!(PlayerAction::AddSupport(TileType::Red))]
+            game.prompt_stack,
+            vec![p2!(), p2!(Prompt::AddSupport(TileKind::Red))]
         );
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Black);
-        let ret = game.process(Action::AddSupport(6));
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Black);
+        let ret = game.try_step(Action::AddSupport(6));
         assert_eq!(ret.unwrap_err(), Error::NotEnoughTiles);
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
 
         // player 2 successfully adds 1 support
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        let ret = game.process(Action::AddSupport(1));
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        let ret = game.try_step(Action::AddSupport(1));
         assert_eq!(
-            game.play_action_stack,
-            vec![p2!(), p1!(PlayerAction::AddSupport(TileType::Red))]
+            game.prompt_stack,
+            vec![p2!(), p1!(Prompt::AddSupport(TileKind::Red))]
         );
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 5);
-        assert_eq!(game.internal_conflict.unwrap().attacker_support, 1);
-        assert_eq!(game.internal_conflict.unwrap().defender_support, 0);
-        assert!(game.internal_conflict.unwrap().attacker_sent_support);
-        assert!(!game.internal_conflict.unwrap().defender_sent_support);
+        assert_eq!(game.pending_revolt.unwrap().attacker_support, 1);
+        assert_eq!(game.pending_revolt.unwrap().defender_support, 0);
+        assert!(game.pending_revolt.unwrap().attacker_sent_support);
+        assert!(!game.pending_revolt.unwrap().defender_sent_support);
         assert_eq!(
             ret.unwrap(),
-            (Player::Player1, PlayerAction::AddSupport(TileType::Red))
+            (Player::Player1, Prompt::AddSupport(TileKind::Red))
         );
 
         // player 1 successfully adds 1 support
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        let ret = game.process(Action::AddSupport(1));
-        assert_eq!(game.play_action_stack, vec![p2!()]);
-        assert_eq!(ret.unwrap(), (Player::Player2, PlayerAction::Normal));
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        let ret = game.try_step(Action::AddSupport(1));
+        assert_eq!(game.prompt_stack, vec![p2!()]);
+        assert_eq!(ret.unwrap(), (Player::Player2, Prompt::Normal));
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 5);
         // No refill. Rulebook L44 refills hands "at the end of any player's
         // turn"; the war sequence (L50-78) does not authorise one, so the
@@ -4071,9 +3874,9 @@ mod tests {
         // read 6, with the comment "defender draws" — pinning the bug.
         assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 5);
 
-        let ret = game.process(Action::Pass);
-        assert_eq!(ret.unwrap(), (Player::Player1, PlayerAction::Normal));
-        assert_eq!(game.play_action_stack, vec![p1!(), p1!()]);
+        let ret = game.try_step(Action::Pass);
+        assert_eq!(ret.unwrap(), (Player::Player1, Prompt::Normal));
+        assert_eq!(game.prompt_stack, vec![p1!(), p1!()]);
 
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
         assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 6);
@@ -4081,35 +3884,35 @@ mod tests {
 
     #[test]
     fn score_is_correct() {
-        let mut player = PlayerState {
+        let mut player = SeatState {
             score_black: 1,
             score_blue: 2,
             score_green: 3,
             score_red: 4,
             ..Default::default()
         };
-        assert_eq!(player.calculate_score(), 1);
+        assert_eq!(player.total_score(), 1);
         player.score_treasure = 1;
-        assert_eq!(player.calculate_score(), 2);
+        assert_eq!(player.total_score(), 2);
         player.score_treasure = 3;
-        assert_eq!(player.calculate_score(), 3);
+        assert_eq!(player.total_score(), 3);
     }
 
     #[test]
     fn place_tile() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        let ret = game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        let ret = game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         });
-        assert_eq!(ret.unwrap(), (Player::Player2, PlayerAction::Normal));
-        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileType::Red);
+        assert_eq!(ret.unwrap(), (Player::Player2, Prompt::Normal));
+        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileKind::Red);
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
         assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 6);
         assert_eq!(game.players.get_mut(Player::Player1).score_red, 1);
@@ -4117,14 +3920,14 @@ mod tests {
 
     #[test]
     fn place_tile_no_leader() {
-        let mut game = TnEGame::new();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        let ret = game.process(Action::PlaceTile {
+        let mut game = Match::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        let ret = game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         });
-        assert_eq!(ret.unwrap(), (Player::Player1, PlayerAction::Normal));
-        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileType::Red);
+        assert_eq!(ret.unwrap(), (Player::Player1, Prompt::Normal));
+        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileKind::Red);
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
         assert_eq!(game.players.get_mut(Player::Player1).hand_sum(), 5);
         assert_eq!(game.players.get_mut(Player::Player1).score_red, 0);
@@ -4132,28 +3935,28 @@ mod tests {
 
     #[test]
     fn place_tile_score_enemy_leader() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Black,
         })
         .unwrap();
-        assert_eq!(game.play_action_stack, vec![p2!(), p2!()]);
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Red);
-        game.process(Action::PlaceTile {
+        assert_eq!(game.prompt_stack, vec![p2!(), p2!()]);
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Black);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Black);
+        game.try_step(Action::PlaceTile {
             pos: pos!(2, 0),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
         assert_eq!(game.players.get_mut(Player::Player2).hand_sum(), 6);
@@ -4165,41 +3968,41 @@ mod tests {
 
     #[test]
     fn place_tile_trigger_external_conflict() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // player 1 place a leader and a tile
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileType::Red);
+        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileKind::Red);
         assert_eq!(game.players.get_mut(Player::Player1).score_red, 0);
 
         // player 2 places a leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Red,
         })
         .unwrap();
 
         // player 2 places a tile joining two kingdoms
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Red);
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Red);
         let ret = game
-            .process(Action::PlaceTile {
+            .try_step(Action::PlaceTile {
                 pos: pos!(0, 1),
-                tile_type: TileType::Red,
+                tile_type: TileKind::Red,
             })
             .unwrap();
         assert_eq!(
-            game.play_action_stack,
-            vec![p2!(PlayerAction::SelectLeader {
+            game.prompt_stack,
+            vec![p2!(Prompt::SelectLeader {
                 red: true,
                 blue: false,
                 green: false,
@@ -4210,7 +4013,7 @@ mod tests {
             ret,
             (
                 Player::Player2,
-                PlayerAction::SelectLeader {
+                Prompt::SelectLeader {
                     red: true,
                     blue: false,
                     green: false,
@@ -4219,8 +4022,8 @@ mod tests {
             )
         );
         assert_eq!(
-            game.external_conflict,
-            Some(ExternalConflict {
+            game.pending_wars,
+            Some(WarSet {
                 conflicts: vec![Conflict {
                     is_internal: false,
                     attacker: Player::Player2,
@@ -4236,67 +4039,67 @@ mod tests {
                     defender_base_strength: 1,
                 }],
                 unification_tile_pos: pos!(0, 1),
-                unification_tile_type: TileType::Red,
+                unification_tile_type: TileKind::Red,
             })
         );
 
         // player 2 (attacker) selects leader
-        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.try_step(Action::WarSelectLeader(Leader::Red)).unwrap();
         assert_eq!(
-            game.play_action_stack,
-            vec![(Player::Player2, PlayerAction::AddSupport(TileType::Red))]
+            game.prompt_stack,
+            vec![(Player::Player2, Prompt::AddSupport(TileKind::Red))]
         );
 
         // adds support
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Red);
-        game.process(Action::AddSupport(1)).unwrap();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Red);
+        game.try_step(Action::AddSupport(1)).unwrap();
         assert_eq!(
-            game.external_conflict.as_ref().unwrap().conflicts[0].attacker_support,
+            game.pending_wars.as_ref().unwrap().conflicts[0].attacker_support,
             1
         );
         assert_eq!(
-            game.external_conflict.as_ref().unwrap().conflicts[0].defender_support,
+            game.pending_wars.as_ref().unwrap().conflicts[0].defender_support,
             0
         );
         assert_eq!(
-            game.external_conflict.as_ref().unwrap().conflicts[0].attacker_base_strength,
+            game.pending_wars.as_ref().unwrap().conflicts[0].attacker_base_strength,
             1
         );
         assert_eq!(
-            game.external_conflict.as_ref().unwrap().conflicts[0].defender_base_strength,
+            game.pending_wars.as_ref().unwrap().conflicts[0].defender_base_strength,
             1
         );
         assert_eq!(
-            game.play_action_stack,
-            vec![(Player::Player1, PlayerAction::AddSupport(TileType::Red))]
+            game.prompt_stack,
+            vec![(Player::Player1, Prompt::AddSupport(TileKind::Red))]
         );
 
         // player 1 (defender) adds support
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        let ret = game.process(Action::AddSupport(1)).unwrap();
-        assert_eq!(game.play_action_stack, vec![p1!(), p1!()]);
-        assert_eq!(ret, (Player::Player1, PlayerAction::Normal));
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        let ret = game.try_step(Action::AddSupport(1)).unwrap();
+        assert_eq!(game.prompt_stack, vec![p1!(), p1!()]);
+        assert_eq!(ret, (Player::Player1, Prompt::Normal));
     }
 
     #[test]
     fn external_conflict_removes_tile_from_hand() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // player 1 place a leader and a tile
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // player 2 places a leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Red,
         })
@@ -4312,14 +4115,14 @@ mod tests {
         let red_before = game.players.get(Player::Player2).hand_red;
 
         // player 2 places a tile joining two kingdoms - triggers external conflict
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Verify the tile was removed from hand
-        assert!(game.external_conflict.is_some());
+        assert!(game.pending_wars.is_some());
         assert_eq!(game.players.get(Player::Player2).hand_red, red_before - 1);
         assert_eq!(
             game.players.get(Player::Player2).hand_sum(),
@@ -4336,33 +4139,33 @@ mod tests {
     /// a tile that united two separate kingdoms.
     #[test]
     fn place_tile_joining_two_kingdoms_scores_nothing() {
-        let mut game = TnEGame::new();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileType::Red);
+        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileKind::Red);
         assert_eq!(game.players.get_mut(Player::Player1).score_red, 0);
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Black,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Red);
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Red);
         let ret = game
-            .process(Action::PlaceTile {
+            .try_step(Action::PlaceTile {
                 pos: pos!(0, 1),
-                tile_type: TileType::Red,
+                tile_type: TileKind::Red,
             })
             .unwrap();
-        assert_eq!(ret, (Player::Player1, PlayerAction::Normal));
+        assert_eq!(ret, (Player::Player1, Prompt::Normal));
         // (0,1) touches two kingdoms that were not previously connected:
         // {(0,2), (0,3 black leader)} and {(1,1 temple), (1,0 red leader)}.
         // The black-leader rule (L62) must not apply, because the point is only
@@ -4376,18 +4179,18 @@ mod tests {
     /// a black leader's kingdom scored a point the rules forbid.
     #[test]
     fn place_tile_joining_a_leaderless_group_scores_nothing() {
-        let mut game = TnEGame::new();
-        game.board.set_tile_type(pos!(3, 5), TileType::Red);
-        game.board.set_tile_type(pos!(3, 8), TileType::Red);
+        let mut game = Match::new();
+        game.board.set_tile_type(pos!(3, 5), TileKind::Red);
+        game.board.set_tile_type(pos!(3, 8), TileKind::Red);
 
         game.board.set_leader(pos!(3, 7), Leader::Black);
         game.board.set_player(pos!(3, 7), Player::Player1);
         game.players.0[0].placed_black_leader = Some(pos!(3, 7));
         game.players.0[0].hand_red = 1;
 
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(3, 6),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
@@ -4398,24 +4201,24 @@ mod tests {
     }
 
     /// R8.1: a tile may not join three kingdoms. A leaderless group counts, so
-    /// the old leader-only `nearby_kingdoms_at` let a three-way join through.
+    /// the old leader-only `kingdoms_near` let a three-way join through.
     #[test]
     fn place_tile_joining_three_groups_is_rejected_when_one_is_leaderless() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.players.0[0].hand_red = 1;
 
         // Target 1B is empty; its neighbours are two new tiles and the
         // starting temple at 2B, three separate groups.
-        game.board.set_tile_type(pos!(0, 0), TileType::Red);
-        game.board.set_tile_type(pos!(0, 2), TileType::Red);
-        assert_eq!(game.board.nearby_kingdoms_at(pos!(0, 1)), 3);
+        game.board.set_tile_type(pos!(0, 0), TileKind::Red);
+        game.board.set_tile_type(pos!(0, 2), TileKind::Red);
+        assert_eq!(game.board.kingdoms_near(pos!(0, 1)), 3);
         assert_eq!(
-            game.validate_action(
+            game.check_action(
                 Action::PlaceTile {
                     pos: pos!(0, 1),
-                    tile_type: TileType::Red
+                    tile_type: TileKind::Red
                 },
-                GameState::Normal
+                Stage::Normal
             ),
             Err(Error::CannotJoinThreeKingdoms)
         );
@@ -4425,18 +4228,18 @@ mod tests {
     /// scores for a matching leader, and for a black leader otherwise.
     #[test]
     fn place_tile_joining_one_kingdom_still_scores() {
-        let mut game = TnEGame::new();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
         // (0,1) is orthogonally adjacent to the red leader at (1,0) and joins
         // only that kingdom.
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
         assert_eq!(
@@ -4448,18 +4251,18 @@ mod tests {
 
     #[test]
     fn place_next_to_red() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Green,
         })
         .unwrap();
-        let ret = game.board.find_empty_leader_space_next_to_red();
+        let ret = game.board.free_cell_for_leader();
         assert_eq!(ret.iter().filter(|i| i.x < 5 && i.y < 5).count(), 3);
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Green);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Green);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 0),
-            tile_type: TileType::Green,
+            tile_type: TileKind::Green,
         })
         .unwrap();
         assert_eq!(game.players.get_mut(Player::Player1).score_green, 1);
@@ -4467,13 +4270,13 @@ mod tests {
 
     #[test]
     fn find_kingdom_adj() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 2),
             leader: Leader::Green,
         })
         .unwrap();
-        let ret = game.board.find_empty_spaces_adj_kingdom(pos!(1, 1), false);
+        let ret = game.board.empty_cells_beside_kingdom(pos!(1, 1), false);
 
         assert_eq!(
             ret,
@@ -4490,45 +4293,45 @@ mod tests {
 
     #[test]
     fn external_conflict_resolution() {
-        let mut game = TnEGame::new();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Black);
-        game.process(Action::PlaceLeader {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Black);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
 
         game.players.get_mut(Player::Player1).hand_black = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
-        game.process(Action::WarSelectLeader(Leader::Black))
+        game.try_step(Action::WarSelectLeader(Leader::Black))
             .unwrap();
         game.players.get_mut(Player::Player1).hand_black = 2;
-        game.process(Action::AddSupport(2)).unwrap();
+        game.try_step(Action::AddSupport(2)).unwrap();
 
-        game.process(Action::AddSupport(0)).unwrap();
-        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileType::Empty);
-        assert_eq!(game.next_state(), GameState::Normal);
+        game.try_step(Action::AddSupport(0)).unwrap();
+        assert_eq!(game.board.get_tile_type(pos!(0, 2)), TileKind::Empty);
+        assert_eq!(game.next_state(), Stage::Normal);
     }
 
     /// Regression (BUGS.md B1): resolving a war places the unification tile but
@@ -4552,47 +4355,47 @@ mod tests {
     /// it also credited the unification cell.
     #[test]
     fn unification_tile_awards_no_victory_point() {
-        let mut game = TnEGame::new();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileType::Black);
-        game.process(Action::PlaceLeader {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player2), TileKind::Black);
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
 
         game.players.get_mut(Player::Player1).hand_black = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
-        game.process(Action::WarSelectLeader(Leader::Black))
+        game.try_step(Action::WarSelectLeader(Leader::Black))
             .unwrap();
         game.players.get_mut(Player::Player1).hand_black = 2;
-        game.process(Action::AddSupport(2)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(2)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         // The real tile does land on the unification cell.
         assert_eq!(
             game.board.get_tile_type(pos!(1, 2)),
-            TileType::Black,
+            TileKind::Black,
             "the unification cell must become the played tile"
         );
 
@@ -4607,122 +4410,122 @@ mod tests {
 
     #[test]
     fn test_monument() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
         assert_eq!(
             game.next(),
             (
                 Player::Player2,
-                PlayerAction::BuildMonument(
+                Prompt::BuildMonument(
                     pos!(0, 0),
                     vec![
-                        MonumentType::RedGreen,
-                        MonumentType::RedBlue,
-                        MonumentType::BlackRed
+                        MonumentKind::RedGreen,
+                        MonumentKind::RedBlue,
+                        MonumentKind::BlackRed
                     ]
                 )
             )
         );
-        game.process(Action::BuildMonument(MonumentType::RedGreen))
+        game.try_step(Action::BuildMonument(MonumentKind::RedGreen))
             .unwrap();
 
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 2),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(2, 2),
             leader: Leader::Green,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert_eq!(game.players.0[0].score_green, 1);
     }
 
     #[test]
     fn test_monument_removed_from_available() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Initially, all 6 monument types are available
         assert_eq!(game.available_monuments.len(), 6);
-        assert!(game.available_monuments.contains(&MonumentType::RedGreen));
+        assert!(game.available_monuments.contains(&MonumentKind::RedGreen));
 
         // Build a 2x2 square of red tiles
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Build the monument
-        game.process(Action::BuildMonument(MonumentType::RedGreen))
+        game.try_step(Action::BuildMonument(MonumentKind::RedGreen))
             .unwrap();
 
         // The monument should be removed from available monuments
         assert_eq!(game.available_monuments.len(), 5);
-        assert!(!game.available_monuments.contains(&MonumentType::RedGreen));
+        assert!(!game.available_monuments.contains(&MonumentKind::RedGreen));
     }
 
     #[test]
     fn test_monument_tiles_still_connect_kingdom() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Build a 2x2 monument
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        game.process(Action::BuildMonument(MonumentType::RedGreen))
+        game.try_step(Action::BuildMonument(MonumentKind::RedGreen))
             .unwrap();
 
         // Monument tiles should be marked as monuments
@@ -4754,40 +4557,40 @@ mod tests {
 
     #[test]
     fn test_bug_leaders_disconnected() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 3),
             leader: Leader::Red,
         })
         .unwrap();
-        let count = game.board.nearby_kingdom_count();
+        let count = game.board.kingdoms_near_count();
         assert_eq!(count[1][2], 2);
     }
 
     #[test]
     fn test_find_kingdom() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
 
         let mut visited = Bitboard::new();
-        let k = game.board.find_kingdom(pos!(1, 0), &mut visited);
+        let k = game.board.kingdom_at(pos!(1, 0), &mut visited);
         assert!(k.map.get(pos!(1, 0)));
         assert!(k.map.get(pos!(1, 1)));
         assert_eq!(k.map.count_ones(), 2);
@@ -4814,15 +4617,15 @@ mod tests {
 
     #[test]
     fn test_generate_move() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
         let moves = game.next_action().generate_moves(&game);
@@ -4835,42 +4638,42 @@ mod tests {
         use std::time::Instant;
 
         // Setup a game with multiple kingdoms for realistic benchmark
-        let mut game = TnEGame::new();
-        let _ = game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        let _ = game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         });
-        let _ = game.process(Action::PlaceTile {
+        let _ = game.try_step(Action::PlaceTile {
             pos: pos!(0, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         });
-        let _ = game.process(Action::PlaceLeader {
+        let _ = game.try_step(Action::PlaceLeader {
             pos: pos!(1, 3),
             leader: Leader::Red,
         });
-        let _ = game.process(Action::PlaceTile {
+        let _ = game.try_step(Action::PlaceTile {
             pos: pos!(5, 5),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         });
-        let _ = game.process(Action::PlaceLeader {
+        let _ = game.try_step(Action::PlaceLeader {
             pos: pos!(5, 6),
             leader: Leader::Green,
         });
 
         // Warm up
         for _ in 0..1000 {
-            let _ = game.board.nearby_kingdom_count();
+            let _ = game.board.kingdoms_near_count();
         }
 
         // Benchmark
         let iterations = 100_000;
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = game.board.nearby_kingdom_count();
+            let _ = game.board.kingdoms_near_count();
         }
         let duration = start.elapsed();
 
-        println!("\n=== nearby_kingdom_count benchmark ===");
+        println!("\n=== kingdoms_near_count benchmark ===");
         println!("Iterations: {}", iterations);
         println!("Total time: {:?}", duration);
         println!("Average time per call: {:?}", duration / iterations as u32);
@@ -4884,36 +4687,36 @@ mod tests {
 
     #[test]
     fn test_catastrophe_placement() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place a tile first
-        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(game.players.get_mut(Player::Player1), TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Place catastrophe on that tile (player has 2 catastrophes by default)
-        let ret = game.process(Action::PlaceCatastrophe(pos!(0, 0)));
+        let ret = game.try_step(Action::PlaceCatastrophe(pos!(0, 0)));
         assert!(ret.is_ok());
         assert!(game.board.get_catastrophe(pos!(0, 0)));
-        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileType::Empty);
+        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileKind::Empty);
     }
 
     #[test]
     fn test_cannot_place_catastrophe_on_leader() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
 
         // Try to place catastrophe on leader position
-        let ret = game.process(Action::PlaceCatastrophe(pos!(0, 1)));
+        let ret = game.try_step(Action::PlaceCatastrophe(pos!(0, 1)));
         assert_eq!(ret.unwrap_err(), Error::CannotPlaceOverLeader);
     }
 
@@ -4921,42 +4724,42 @@ mod tests {
     fn test_monument_prevents_catastrophe() {
         // This test verifies that monuments block catastrophe placement
         // by directly checking the error type in the game logic
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Manually set up a monument on the board at position (0,0)
         game.board.monuments.set(pos!(0, 0));
 
         // Try to place catastrophe on monument position
-        let ret = game.process(Action::PlaceCatastrophe(pos!(0, 0)));
+        let ret = game.try_step(Action::PlaceCatastrophe(pos!(0, 0)));
         assert_eq!(ret.unwrap_err(), Error::CannotPlaceCatastropheOnMonument);
     }
 
     #[test]
     fn catastrophe_cannot_be_placed_on_another_catastrophe() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.board.set_catastrophe(pos!(0, 0), true);
         assert_eq!(
-            game.validate_action(Action::PlaceCatastrophe(pos!(0, 0)), GameState::Normal),
+            game.check_action(Action::PlaceCatastrophe(pos!(0, 0)), Stage::Normal),
             Err(Error::CannotPlaceCatastropheOnCatastrophe)
         );
     }
 
     /// Monument and catastrophe cells are stored as `Empty` so the board can
-    /// draw them. `validate_action` checked only `get_tile_type`, so the human
+    /// draw them. `check_action` checked only `get_tile_type`, so the human
     /// UI's click gate accepted a tile on top of either even though the agent's
     /// `can_place_tile` never offered it.
     #[test]
     fn tile_cannot_be_placed_on_monument_or_catastrophe() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.players.0[0].hand_red = 1;
         game.board.set_monument(pos!(0, 0), true);
         assert_eq!(
-            game.validate_action(
+            game.check_action(
                 Action::PlaceTile {
                     pos: pos!(0, 0),
-                    tile_type: TileType::Red
+                    tile_type: TileKind::Red
                 },
-                GameState::Normal
+                Stage::Normal
             ),
             Err(Error::CannotPlaceTileOnMonument)
         );
@@ -4964,36 +4767,36 @@ mod tests {
         game.board.set_monument(pos!(0, 0), false);
         game.board.set_catastrophe(pos!(0, 0), true);
         assert_eq!(
-            game.validate_action(
+            game.check_action(
                 Action::PlaceTile {
                     pos: pos!(0, 0),
-                    tile_type: TileType::Red
+                    tile_type: TileKind::Red
                 },
-                GameState::Normal
+                Stage::Normal
             ),
             Err(Error::CannotPlaceTileOnCatastrophe)
         );
     }
 
     /// R11.1: a catastrophe may be placed on an empty space as well as on a
-    /// tiled one. `find_catastrophe_positions` used to require a tile, so the
+    /// tiled one. `catastrophe_cells` used to require a tile, so the
     /// agent's move list (and the old Python availability plane) offered a
-    /// strict subset of what `validate_action` and the human UI accept.
+    /// strict subset of what `check_action` and the human UI accept.
     #[test]
     fn catastrophe_positions_include_empty_spaces() {
-        let game = TnEGame::new();
+        let game = Match::new();
         let empty = pos!(0, 0);
-        assert_eq!(game.board.get_tile_type(empty), TileType::Empty);
+        assert_eq!(game.board.get_tile_type(empty), TileKind::Empty);
         assert!(
             game.board.can_place_catastrophe(empty),
             "an empty space is legal (L86)"
         );
         assert!(
-            game.board.find_catastrophe_positions().contains(&empty),
+            game.board.catastrophe_cells().contains(&empty),
             "the generator must offer the empty space"
         );
         assert!(
-            game.validate_action(Action::PlaceCatastrophe(empty), game.next_state())
+            game.check_action(Action::PlaceCatastrophe(empty), game.next_state())
                 .is_ok(),
             "the generator and validation must agree"
         );
@@ -5001,35 +4804,35 @@ mod tests {
 
     #[test]
     fn test_catastrophe_only_evicts_leader_without_adjacent_temple() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Connect (0,0) to the pre-existing temple at (1,1) first: a leader
         // may not join two separate kingdoms, and leaderless groups count.
-        game.board.set_tile_type(pos!(0, 1), TileType::Red);
+        game.board.set_tile_type(pos!(0, 1), TileKind::Red);
 
         // Place a red tile (temple) at (0,0)
         game.players.0[0].hand_red = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Place a leader adjacent to both the new temple and the pre-existing temple at (1,1)
         // Position (1,0) is adjacent to both (0,0) and (1,1)
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Red,
         })
         .unwrap();
 
         // Player 2's turn
-        game.process(Action::Pass).unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Now Player 1 places catastrophe on (0,0) - destroying the temple
         // Leader at (1,0) should NOT be evicted because it's still adjacent to temple at (1,1)
-        let ret = game.process(Action::PlaceCatastrophe(pos!(0, 0)));
+        let ret = game.try_step(Action::PlaceCatastrophe(pos!(0, 0)));
         assert!(ret.is_ok());
         assert!(game.board.get_catastrophe(pos!(0, 0)));
         // Leader should still be at (1,0) because (1,1) is a temple adjacent to it
@@ -5038,30 +4841,30 @@ mod tests {
 
     #[test]
     fn test_catastrophe_evicts_leader_when_no_adjacent_temple() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place a red tile (temple) at (5,0) - this is not on river
         game.players.0[0].hand_red = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(5, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Place another red tile at (5,1) to have two adjacent temples for the leader
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(5, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Player 2's turn - pass
-        game.process(Action::Pass).unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Place a leader at (4,0) - adjacent to temple at (5,0)
         // But (4,0) is also adjacent to the river/nothing else
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(4, 0),
             leader: Leader::Red,
         })
@@ -5070,7 +4873,7 @@ mod tests {
         // Place catastrophe at (5,0) - destroying one adjacent temple
         // Leader at (4,0) should be evicted because there's no other temple adjacent
         // (4,0)'s neighbors are (3,0)=river, (5,0)=catastrophe target, (4,1)=empty
-        let ret = game.process(Action::PlaceCatastrophe(pos!(5, 0)));
+        let ret = game.try_step(Action::PlaceCatastrophe(pos!(5, 0)));
         assert!(ret.is_ok());
         assert!(game.board.get_catastrophe(pos!(5, 0)));
         // Leader should be removed because (5,0) was the only adjacent temple
@@ -5082,48 +4885,48 @@ mod tests {
 
     #[test]
     fn test_blue_tiles_must_be_on_river() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.players.0[0].hand_blue = 2;
 
         // Try to place blue tile on non-river
-        let ret = game.process(Action::PlaceTile {
+        let ret = game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Blue,
+            tile_type: TileKind::Blue,
         });
         assert_eq!(ret.unwrap_err(), Error::MustPlaceBlueOnRiver);
     }
 
     #[test]
     fn test_non_blue_cannot_be_on_river() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.players.0[0].hand_red = 2;
 
         // Find a river position and try to place red
         // River positions can be found by checking RIVER bitboard
         // Based on the game, let's use a known river position
-        let ret = game.process(Action::PlaceTile {
+        let ret = game.try_step(Action::PlaceTile {
             pos: pos!(1, 4), // This should be on river based on standard board
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         });
         assert_eq!(ret.unwrap_err(), Error::CannotPlaceNonBlueOnRiver);
     }
 
     #[test]
     fn test_blue_tile_on_river_succeeds() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.players.0[0].hand_blue = 2;
 
         // Place leader first near a river
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Blue,
         })
         .unwrap();
 
         // Place blue tile on river
-        let ret = game.process(Action::PlaceTile {
+        let ret = game.try_step(Action::PlaceTile {
             pos: pos!(1, 4),
-            tile_type: TileType::Blue,
+            tile_type: TileKind::Blue,
         });
         // This should succeed (assuming 1,4 is on river)
         if RIVER.get(pos!(1, 4)) {
@@ -5135,22 +4938,22 @@ mod tests {
 
     #[test]
     fn test_nearby_kingdom_count_multiple_kingdoms() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Create two separate kingdoms with leaders near temple at (1,1)
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Black,
         })
         .unwrap();
 
-        // Check that nearby_kingdom_count correctly counts kingdoms
-        let count = game.board.nearby_kingdom_count();
+        // Check that kingdoms_near_count correctly counts kingdoms
+        let count = game.board.kingdoms_near_count();
         // Position (1, 0) is between the two kingdoms
         assert!(count[1][0] >= 1);
     }
@@ -5159,22 +4962,22 @@ mod tests {
 
     #[test]
     fn test_leader_withdrawal() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Player 2's turn - pass both actions
-        game.process(Action::Pass).unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Now it's Player 1's turn again - withdraw the leader
-        let ret = game.process(Action::WithdrawLeader(pos!(0, 1)));
+        let ret = game.try_step(Action::WithdrawLeader(pos!(0, 1)));
         assert!(ret.is_ok());
         assert_eq!(game.board.get_leader(pos!(0, 1)), Leader::None);
         assert!(game.players.0[0].placed_red_leader.is_none());
@@ -5182,27 +4985,27 @@ mod tests {
 
     #[test]
     fn test_cannot_withdraw_nonexistent_leader() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Try to withdraw from empty position
-        let ret = game.process(Action::WithdrawLeader(pos!(0, 0)));
+        let ret = game.try_step(Action::WithdrawLeader(pos!(0, 0)));
         assert_eq!(ret.unwrap_err(), Error::CannotWithdrawLeader);
     }
 
     #[test]
     fn test_cannot_withdraw_opponent_leader() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Player 1 places a leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Player 2 tries to withdraw Player 1's leader - this should fail
-        let ret = game.process(Action::WithdrawLeader(pos!(0, 1)));
+        let ret = game.try_step(Action::WithdrawLeader(pos!(0, 1)));
         assert_eq!(ret.unwrap_err(), Error::CannotMoveOtherLeader);
     }
 
@@ -5210,30 +5013,30 @@ mod tests {
 
     #[test]
     fn test_internal_conflict_attacker_wins() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Setup: Player 1 has a red leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Player 2 places competing red leader in same kingdom
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Red,
         });
         assert!(ret.is_ok());
-        assert!(game.internal_conflict.is_some());
+        assert!(game.pending_revolt.is_some());
 
         // Attacker (P2) sends 2 support
         game.players.0[1].hand_red = 3;
-        game.process(Action::AddSupport(2)).unwrap();
+        game.try_step(Action::AddSupport(2)).unwrap();
 
         // Defender (P1) sends 0 support - attacker wins
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         // P1's leader should be removed, P2's should remain
         assert_eq!(game.board.get_leader(pos!(0, 1)), Leader::None);
@@ -5243,10 +5046,10 @@ mod tests {
 
     #[test]
     fn turn_in_progress_covers_actions_and_wars() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         assert!(!game.turn_in_progress(), "a fresh turn is a safe horizon");
 
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
@@ -5255,7 +5058,7 @@ mod tests {
             game.turn_in_progress(),
             "the first action leaves a second one"
         );
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(
             !game.turn_in_progress(),
             "spending both actions ends the turn"
@@ -5263,49 +5066,49 @@ mod tests {
 
         // The next player attacks the placed leader. The war sub-states and
         // the second normal action that follows are all mid-turn.
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        assert_eq!(game.next_state(), GameState::AddSupport);
+        assert_eq!(game.next_state(), Stage::AddSupport);
         assert!(game.turn_in_progress(), "a pending revolt is mid-turn");
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
         assert!(
             game.turn_in_progress(),
             "the defender answering support is still the attacker's turn"
         );
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
         assert!(
             game.turn_in_progress(),
             "the second normal action remains after the revolt"
         );
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(!game.turn_in_progress(), "the turn is finally over");
     }
 
     #[test]
     fn test_internal_conflict_defender_wins_on_tie() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Setup: Player 1 has a red leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Player 2 places competing red leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Red,
         })
         .unwrap();
 
         // Both send 0 support - tie goes to defender
-        game.process(Action::AddSupport(0)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         // P2's leader (attacker) should be removed
         assert_eq!(game.board.get_leader(pos!(2, 1)), Leader::None);
@@ -5393,24 +5196,24 @@ mod tests {
 
     #[test]
     fn test_kingdom_includes_connected_tiles() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place leader and some connected tiles
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
         game.players.0[0].hand_red = 3;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Find kingdom
         let mut visited = Bitboard::new();
-        let kingdom = game.board.find_kingdom(pos!(0, 1), &mut visited);
+        let kingdom = game.board.kingdom_at(pos!(0, 1), &mut visited);
 
         // Should include leader position, temple at (1,1), and the new tile
         assert!(kingdom.map.get(pos!(0, 1))); // leader
@@ -5421,18 +5224,18 @@ mod tests {
 
     #[test]
     fn test_connectable_bitboard() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place some elements
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
         game.players.0[0].hand_red = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
@@ -5448,21 +5251,21 @@ mod tests {
 
     #[test]
     fn test_scoring_with_matching_leader() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place red leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // P2 places tile - P1 should score since they have matching leader
         game.players.0[1].hand_red = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
@@ -5473,13 +5276,13 @@ mod tests {
 
     #[test]
     fn test_no_scoring_without_leader() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Place tile without any leader in kingdom
         game.players.0[0].hand_red = 2;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
@@ -5490,7 +5293,7 @@ mod tests {
 
     #[test]
     fn test_min_score_calculation() {
-        let player = PlayerState {
+        let player = SeatState {
             score_red: 5,
             score_blue: 3,
             score_green: 2,
@@ -5505,33 +5308,33 @@ mod tests {
         // - 1st treasure goes to black (lowest=1) -> now black=2
         // - 2nd treasure goes to black/green (tied at 2) -> one becomes 3
         // Final min is 2
-        assert_eq!(player.calculate_score(), 2);
+        assert_eq!(player.total_score(), 2);
     }
 
     // ==================== PASS ACTION TEST ====================
 
     #[test]
     fn test_pass_action() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
-        let ret = game.process(Action::Pass);
+        let ret = game.try_step(Action::Pass);
         assert!(ret.is_ok());
-        assert_eq!(game.play_action_stack.len(), 1);
+        assert_eq!(game.prompt_stack.len(), 1);
     }
 
     #[test]
     fn test_two_passes_ends_turn() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
-        game.process(Action::Pass).unwrap();
-        let ret = game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
+        let ret = game.try_step(Action::Pass).unwrap();
 
         // After two passes, should be player 2's turn
         assert_eq!(ret.0, Player::Player2);
     }
 
     /// Clear every treasure off the board so a test can set an exact count.
-    fn clear_treasures(game: &mut TnEGame) {
+    fn clear_treasures(game: &mut Match) {
         for x in 0..H {
             for y in 0..W {
                 game.board.set_treasure(pos!(x as u8, y as u8), false);
@@ -5546,14 +5349,14 @@ mod tests {
     /// missed that case and let the game run past its real end.
     #[test]
     fn test_game_ends_when_one_treasure_remains() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         clear_treasures(&mut game);
 
         // Three on the board: still playing.
         for p in [pos!(0, 0), pos!(0, 1), pos!(0, 2)] {
             game.board.set_treasure(p, true);
         }
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(
             !game.state.is_empty(),
             "game must continue while three treasures remain"
@@ -5566,26 +5369,26 @@ mod tests {
         // Once the turn ends, `process` rejects further actions with
         // `Error::GameOver`; drive the turn to completion and check the state
         // stack drained rather than unwrapping a move that can no longer exist.
-        let _ = game.process(Action::Pass);
-        let _ = game.process(Action::Pass);
+        let _ = game.try_step(Action::Pass);
+        let _ = game.try_step(Action::Pass);
         assert!(
             game.state.is_empty(),
             "game must end when only one treasure remains (count skipped 2)"
         );
-        assert!(matches!(game.process(Action::Pass), Err(Error::GameOver)));
+        assert!(matches!(game.try_step(Action::Pass), Err(Error::GameOver)));
     }
 
     /// The plain boundary case: exactly two treasures remaining ends the game.
     #[test]
     fn test_game_ends_at_exactly_two_treasures() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         clear_treasures(&mut game);
         for p in [pos!(0, 0), pos!(0, 1)] {
             game.board.set_treasure(p, true);
         }
         assert_eq!(game.board.available_treasures_count(), 2);
-        let _ = game.process(Action::Pass);
-        let _ = game.process(Action::Pass);
+        let _ = game.try_step(Action::Pass);
+        let _ = game.try_step(Action::Pass);
         assert!(
             game.state.is_empty(),
             "game must end at exactly two treasures"
@@ -5596,7 +5399,7 @@ mod tests {
 
     #[test]
     fn test_initial_temples_have_treasures() {
-        let game = TnEGame::new();
+        let game = Match::new();
 
         // The board starts with 10 temples ('t' positions) that have treasures
         // Check that all treasure positions are also temple (red tile) positions
@@ -5614,7 +5417,7 @@ mod tests {
 
     #[test]
     fn test_board_temple_helpers() {
-        let game = TnEGame::new();
+        let game = Match::new();
 
         // Test is_temple - initial temples should be recognized
         // Position (1,1) is a temple based on the board: ".t..x.......x..t"
@@ -5633,10 +5436,10 @@ mod tests {
 
     #[test]
     fn test_leader_must_be_adjacent_to_temple() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Position (0,0) is NOT adjacent to any temple
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(0, 0),
             leader: Leader::Red,
         });
@@ -5646,7 +5449,7 @@ mod tests {
         );
 
         // Position (0,1) IS adjacent to the temple at (1,1)
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Red,
         });
@@ -5655,45 +5458,45 @@ mod tests {
 
     #[test]
     fn test_temple_tile_type_helper() {
-        // Test the is_temple method on TileType
-        assert!(TileType::Red.is_temple());
-        assert!(!TileType::Blue.is_temple());
-        assert!(!TileType::Green.is_temple());
-        assert!(!TileType::Black.is_temple());
-        assert!(!TileType::Empty.is_temple());
+        // Test the is_temple method on TileKind
+        assert!(TileKind::Red.is_temple());
+        assert!(!TileKind::Blue.is_temple());
+        assert!(!TileKind::Green.is_temple());
+        assert!(!TileKind::Black.is_temple());
+        assert!(!TileKind::Empty.is_temple());
 
         // TEMPLE constant should be Red
-        assert_eq!(TEMPLE, TileType::Red);
+        assert_eq!(TEMPLE, TileKind::Red);
     }
 
     // ==================== REVOLT REWARD TESTS ====================
 
     #[test]
     fn test_revolt_winner_gets_red_point() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Setup: Player 1 has a blue leader
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Blue,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
 
         // Player 2 places competing blue leader in same kingdom (triggers revolt)
-        let ret = game.process(Action::PlaceLeader {
+        let ret = game.try_step(Action::PlaceLeader {
             pos: pos!(2, 1),
             leader: Leader::Blue,
         });
         assert!(ret.is_ok());
-        assert!(game.internal_conflict.is_some());
+        assert!(game.pending_revolt.is_some());
 
         // Attacker (P2) sends 2 red tile support
         game.players.0[1].hand_red = 3;
-        game.process(Action::AddSupport(2)).unwrap();
+        game.try_step(Action::AddSupport(2)).unwrap();
 
         // Defender (P1) sends 0 support - attacker wins
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         // P2 should have WON and gotten 1 RED point (amulet), NOT a blue point
         // because revolts are always fought with temples (red tiles)
@@ -5705,44 +5508,44 @@ mod tests {
 
     #[test]
     fn test_can_decline_monument() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // Build a 2x2 square of red tiles
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[0], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 1),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
-        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileType::Red);
-        game.process(Action::PlaceTile {
+        ensure_player_has_at_least_1_color(&mut game.players.0[1], TileKind::Red);
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 0),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         // Should be in BuildMonument state
-        assert_eq!(game.next_state(), GameState::BuildMonument);
+        assert_eq!(game.next_state(), Stage::BuildMonument);
 
         // Player declines to build monument
-        let ret = game.process(Action::DeclineMonument);
+        let ret = game.try_step(Action::DeclineMonument);
         assert!(ret.is_ok());
 
         // All monuments should still be available
         assert_eq!(game.available_monuments.len(), 6);
 
         // Tiles should still be on the board (not flipped for monument)
-        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileType::Red);
-        assert_eq!(game.board.get_tile_type(pos!(0, 1)), TileType::Red);
-        assert_eq!(game.board.get_tile_type(pos!(1, 0)), TileType::Red);
-        assert_eq!(game.board.get_tile_type(pos!(1, 1)), TileType::Red);
+        assert_eq!(game.board.get_tile_type(pos!(0, 0)), TileKind::Red);
+        assert_eq!(game.board.get_tile_type(pos!(0, 1)), TileKind::Red);
+        assert_eq!(game.board.get_tile_type(pos!(1, 0)), TileKind::Red);
+        assert_eq!(game.board.get_tile_type(pos!(1, 1)), TileKind::Red);
     }
 
     // ==================== BORDER TREASURE PRIORITY TESTS ====================
@@ -5758,24 +5561,24 @@ mod tests {
     /// an edge — they are in fact tied, and either may be taken.
     #[test]
     fn test_must_take_border_treasure_first() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         game.board.set_leader(pos!(1, 14), Leader::Green);
         game.board.set_player(pos!(1, 14), Player::Player1);
         game.players.0[0].placed_green_leader = Some(pos!(1, 14));
 
-        game.state.push(GameState::TakeTreasure);
-        game.play_action_stack.clear();
+        game.state.push(Stage::TakeTreasure);
+        game.prompt_stack.clear();
         // Both (1,15) and (0,10) are on a board edge: edge distance 0.
         assert_eq!(game.board.edge_distance(pos!(1, 15)), 0);
         assert_eq!(game.board.edge_distance(pos!(0, 10)), 0);
-        game.play_action_stack.push((
+        game.prompt_stack.push((
             Player::Player1,
-            PlayerAction::TakeTreasure(vec![pos!(1, 15), pos!(0, 10)]),
+            Prompt::TakeTreasure(vec![pos!(1, 15), pos!(0, 10)]),
         ));
 
         // Tied, so the player chooses — taking (0,10) must now be allowed.
         assert!(
-            game.process(Action::TakeTreasure(pos!(0, 10))).is_ok(),
+            game.try_step(Action::TakeTreasure(pos!(0, 10))).is_ok(),
             "ties at equal edge distance are the player's choice"
         );
     }
@@ -5784,23 +5587,23 @@ mod tests {
     /// a nearer one is still available.
     #[test]
     fn test_treasure_farther_from_edge_must_wait() {
-        let mut game = TnEGame::new();
-        game.state.push(GameState::TakeTreasure);
-        game.play_action_stack.clear();
+        let mut game = Match::new();
+        game.state.push(Stage::TakeTreasure);
+        game.prompt_stack.clear();
         let near = pos!(1, 15); // right edge, distance 0
         let far = pos!(5, 5); // interior, distance 5
         assert_eq!(game.board.edge_distance(near), 0);
         assert!(game.board.edge_distance(far) > game.board.edge_distance(near));
         game.board.set_treasure(near, true);
         game.board.set_treasure(far, true);
-        game.play_action_stack
-            .push((Player::Player1, PlayerAction::TakeTreasure(vec![near, far])));
+        game.prompt_stack
+            .push((Player::Player1, Prompt::TakeTreasure(vec![near, far])));
 
         assert_eq!(
-            game.process(Action::TakeTreasure(far)).unwrap_err(),
+            game.try_step(Action::TakeTreasure(far)).unwrap_err(),
             Error::MustTakeBorderTreasureFirst
         );
-        assert!(game.process(Action::TakeTreasure(near)).is_ok());
+        assert!(game.try_step(Action::TakeTreasure(near)).is_ok());
     }
 
     /// Regression (BUGS.md B5): the ACTIVE player chooses the order in which
@@ -5815,13 +5618,13 @@ mod tests {
     /// seats, which is the game the rulebook actually describes.
     #[test]
     fn active_player_chooses_the_order_of_conflicting_colours() {
-        let mut game = TnEGame::with_start(3, 4242, Player::Player1);
+        let mut game = Match::with_start(3, 4242, Player::Player1);
         // P2's kingdom A on the left, P3's kingdom B on the right, joined only
         // by U=(3,8). The BLACK kings sit next to U while the RED leaders sit
         // further out, so losing the red war does not break the black path —
         // otherwise L76 discards the red tiles, the kingdom splits, and the
         // black conflict is eliminated before anyone gets a second choice.
-        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        game.board.set_tile_type(pos!(3, 5), TileKind::Red);
         game.board.set_leader(pos!(3, 6), Leader::Red);
         game.board.set_player(pos!(3, 6), Player::Player2);
         game.board.set_leader(pos!(3, 7), Leader::Black);
@@ -5833,7 +5636,7 @@ mod tests {
         game.board.set_player(pos!(3, 9), Player::Player3);
         game.board.set_leader(pos!(3, 10), Leader::Red);
         game.board.set_player(pos!(3, 10), Player::Player3);
-        game.board.set_tile_type(pos!(3, 11), TileType::Red);
+        game.board.set_tile_type(pos!(3, 11), TileKind::Red);
         game.players.0[2].placed_black_leader = Some(pos!(3, 9));
         game.players.0[2].placed_red_leader = Some(pos!(3, 10));
 
@@ -5841,14 +5644,14 @@ mod tests {
         game.players.0[1].hand_red = 5;
         game.players.0[2].hand_red = 5;
 
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(3, 8),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         let colours: Vec<Leader> = game
-            .external_conflict
+            .pending_wars
             .as_ref()
             .unwrap()
             .conflicts
@@ -5856,7 +5659,7 @@ mod tests {
             .map(|c| c.conflict_leader)
             .collect();
         assert_eq!(colours.len(), 2, "both red and black are in conflict");
-        let attacker = game.external_conflict.as_ref().unwrap().conflicts[0].attacker;
+        let attacker = game.pending_wars.as_ref().unwrap().conflicts[0].attacker;
         assert_eq!(attacker, Player::Player2, "P1 owns no leader here");
         assert_ne!(attacker, Player::Player1, "so attacker != active player");
 
@@ -5864,13 +5667,13 @@ mod tests {
         assert_eq!(game.next_player(), Player::Player1);
 
         // Fight red: P2 (attacker) adds three, P3 (defender) adds none.
-        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
-        game.process(Action::AddSupport(3)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.try_step(Action::AddSupport(3)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         // The remaining black conflict must come back to P1, the active player,
         // not to P2 the attacker.
-        let (who, PlayerAction::SelectLeader { black, .. }) = game.next() else {
+        let (who, Prompt::SelectLeader { black, .. }) = game.next() else {
             panic!("expected another leader selection, got {:?}", game.next());
         };
         assert!(
@@ -5896,7 +5699,7 @@ mod tests {
     #[test]
     fn tile_count_matches_the_rulebook() {
         for players in 2..=4u8 {
-            let game = TnEGame::with_start(players, 7, Player::Player1);
+            let game = Match::with_start(players, 7, Player::Player1);
             let bag = game.bag();
             let on_board: u32 = game.board.red_tiles.count_ones() as u32
                 + game.board.blue_tiles.count_ones() as u32
@@ -5937,12 +5740,12 @@ mod tests {
     /// treasure and stranded the rest under the player's own green trader.
     #[test]
     fn green_trader_takes_all_but_one_treasure() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // A single connected stretch with a green leader and three treasures.
         // Column 7 rows 0..4 are land on the default board.
         for y in 0u8..5 {
-            game.board.set_tile_type(pos!(y, 7), TileType::Black);
+            game.board.set_tile_type(pos!(y, 7), TileKind::Black);
         }
         game.board.set_leader(pos!(2, 7), Leader::Green);
         game.board.set_player(pos!(2, 7), Player::Player1);
@@ -5953,7 +5756,7 @@ mod tests {
         }
 
         // Four treasures, a green leader present -> the trigger fires.
-        let kingdom = game.board.find_kingdom(pos!(2, 7), &mut Bitboard::new());
+        let kingdom = game.board.kingdom_at(pos!(2, 7), &mut Bitboard::new());
         assert_eq!(
             kingdom.treasures.len(),
             4,
@@ -5963,15 +5766,15 @@ mod tests {
 
         // Simulate the queued take directly: each take re-checks, so three of
         // the four are collected (all but one).
-        game.state.push(GameState::TakeTreasure);
-        game.play_action_stack.clear();
+        game.state.push(Stage::TakeTreasure);
+        game.prompt_stack.clear();
         let available = kingdom.treasures.clone();
-        game.play_action_stack
-            .push((Player::Player1, PlayerAction::TakeTreasure(available)));
+        game.prompt_stack
+            .push((Player::Player1, Prompt::TakeTreasure(available)));
 
         let mut takes = 0;
         loop {
-            let PlayerAction::TakeTreasure(avail) = game.next_action() else {
+            let Prompt::TakeTreasure(avail) = game.next_action() else {
                 break;
             };
             let nearest = avail
@@ -5983,7 +5786,7 @@ mod tests {
                 .iter()
                 .find(|t| game.board.edge_distance(**t) == nearest)
                 .unwrap();
-            game.process(Action::TakeTreasure(pick)).unwrap();
+            game.try_step(Action::TakeTreasure(pick)).unwrap();
             takes += 1;
             if takes > 8 {
                 break;
@@ -5996,7 +5799,7 @@ mod tests {
         );
         // Assert on this kingdom, not the board total — the default board ships
         // with ten starting treasures on the winged-beast cells.
-        let after = game.board.find_kingdom(pos!(2, 7), &mut Bitboard::new());
+        let after = game.board.kingdom_at(pos!(2, 7), &mut Bitboard::new());
         assert_eq!(
             after.treasures.len(),
             1,
@@ -6028,8 +5831,8 @@ mod tests {
         assert_eq!(small.edge_distance(pos!(9, 5)), 0);
         // Off-board neighbours of a temple on the last column are not leader squares.
         let mut small = small;
-        small.set_tile_type(pos!(4, 12), TileType::Red);
-        assert!(!small.find_empty_leader_space_next_to_red().get(pos!(4, 13)));
+        small.set_tile_type(pos!(4, 12), TileKind::Red);
+        assert!(!small.free_cell_for_leader().get(pos!(4, 13)));
     }
 }
 #[cfg(test)]
@@ -6068,36 +5871,36 @@ mod interactive_input_tests {
                 }
                 let state = game.next_state();
                 match game.next_action() {
-                    PlayerAction::AddSupport(colour) => {
+                    Prompt::AddSupport(colour) => {
                         saw_support += 1;
                         let have = game.players.get(game.next_player()).get_hand(colour);
                         // Every count from 0 to what you hold must be legal...
                         for n in 0..=have {
                             assert!(
-                                game.validate_action(Action::AddSupport(n), state).is_ok(),
+                                game.check_action(Action::AddSupport(n), state).is_ok(),
                                 "AddSupport({n}) rejected while holding {have} {colour:?}"
                             );
                         }
                         // ...and one more than you hold must not be.
                         assert!(
-                            game.validate_action(Action::AddSupport(have + 1), state)
+                            game.check_action(Action::AddSupport(have + 1), state)
                                 .is_err(),
                             "AddSupport({}) accepted while holding only {have}",
                             have + 1
                         );
                     }
-                    PlayerAction::BuildMonument(_, avail) => {
+                    Prompt::BuildMonument(_, avail) => {
                         saw_monument += 1;
                         assert!(!avail.is_empty(), "monument decision with no options");
                         for m in avail.iter() {
                             assert!(
-                                game.validate_action(Action::BuildMonument(*m), state)
+                                game.check_action(Action::BuildMonument(*m), state)
                                     .is_ok(),
                                 "offered {m:?} but the engine rejects it"
                             );
                         }
                         assert!(
-                            game.validate_action(Action::DeclineMonument, state).is_ok(),
+                            game.check_action(Action::DeclineMonument, state).is_ok(),
                             "declining a monument must always be legal"
                         );
                     }
@@ -6107,7 +5910,7 @@ mod interactive_input_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     continue 'seeds;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     continue 'seeds;
                 }
             }
@@ -6149,8 +5952,8 @@ mod war_strength_tests {
                 if game.state.is_empty() {
                     break;
                 }
-                if let (PlayerAction::AddSupport(colour), Some(ec)) =
-                    (game.next_action(), game.external_conflict.as_ref())
+                if let (Prompt::AddSupport(colour), Some(ec)) =
+                    (game.next_action(), game.pending_wars.as_ref())
                 {
                     if let Some(c) = ec
                         .conflicts
@@ -6179,7 +5982,7 @@ mod war_strength_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
             }
@@ -6205,16 +6008,16 @@ mod war_strength_tests {
                 if game.state.is_empty() {
                     break;
                 }
-                if let Some(ec) = game.external_conflict.as_ref() {
+                if let Some(ec) = game.pending_wars.as_ref() {
                     let exclude = game.board.unification_tile;
                     for c in ec.conflicts.iter() {
                         let a = game
                             .board
-                            .find_kingdom_excluding(c.attacker_pos, exclude)
+                            .kingdom_at_excluding(c.attacker_pos, exclude)
                             .map;
                         let d = game
                             .board
-                            .find_kingdom_excluding(c.defender_pos, exclude)
+                            .kingdom_at_excluding(c.defender_pos, exclude)
                             .map;
                         assert!(
                             (a.0 & d.0).is_zero(),
@@ -6224,11 +6027,11 @@ mod war_strength_tests {
                         // counted, which is the bug this guards.
                         let am = game
                             .board
-                            .find_kingdom(c.attacker_pos, &mut Bitboard::new())
+                            .kingdom_at(c.attacker_pos, &mut Bitboard::new())
                             .map;
                         let dm = game
                             .board
-                            .find_kingdom(c.defender_pos, &mut Bitboard::new())
+                            .kingdom_at(c.defender_pos, &mut Bitboard::new())
                             .map;
                         assert!(
                             !(am.0 & dm.0).is_zero(),
@@ -6240,7 +6043,7 @@ mod war_strength_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
             }
@@ -6259,7 +6062,7 @@ mod conflict_offer_tests {
     ///
     /// A player reported being asked to choose a colour when the board appeared
     /// to show a conflict between a different colour's leaders. The offer set is
-    /// built from `external_conflict`, so this pins the two together: if the
+    /// built from `pending_wars`, so this pins the two together: if the
     /// display ever disagrees with the offer, the display is the bug, not this.
     #[test]
     fn offered_conflict_colours_match_the_real_conflicts() {
@@ -6277,7 +6080,7 @@ mod conflict_offer_tests {
                 if game.state.is_empty() {
                     break;
                 }
-                if let PlayerAction::SelectLeader {
+                if let Prompt::SelectLeader {
                     red,
                     blue,
                     green,
@@ -6285,7 +6088,7 @@ mod conflict_offer_tests {
                 } = game.next_action()
                 {
                     let ec = game
-                        .external_conflict
+                        .pending_wars
                         .as_ref()
                         .expect("SelectLeader without a war");
                     let offered = [
@@ -6331,7 +6134,7 @@ mod conflict_offer_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
             }
@@ -6345,7 +6148,7 @@ mod seed_semantics_tests {
     use super::*;
     use crate::maps::MapSpec;
 
-    fn opening_hand(g: &TnEGame) -> [u8; 8] {
+    fn opening_hand(g: &Match) -> [u8; 8] {
         let p = &g.players.0[0];
         [
             p.hand_red,
@@ -6393,7 +6196,7 @@ mod conflict_display_tests {
     #[test]
     fn attacker_must_exceed_a_tie_goes_to_the_defender() {
         let base = ConflictStanding {
-            colour: TileType::Green,
+            colour: TileKind::Green,
             is_internal: false,
             attacker: Player::Player1,
             attacker_base: 2,
@@ -6424,7 +6227,7 @@ mod conflict_display_tests {
     }
 
     /// Which leaders are on the board, indexed `[seat][leader]`.
-    fn leader_snapshot(g: &TnEGame) -> Vec<Option<Pos>> {
+    fn leader_snapshot(g: &Match) -> Vec<Option<Pos>> {
         let mut v = Vec::with_capacity(16);
         for i in 0..4 {
             let p = Player::from_index(i);
@@ -6436,11 +6239,11 @@ mod conflict_display_tests {
     }
 
     /// Index into `leader_snapshot`'s per-seat order [Red, Blue, Green, Black].
-    fn leader_slot(colour: TileType) -> usize {
+    fn leader_slot(colour: TileKind) -> usize {
         match colour {
-            TileType::Red => 0,
-            TileType::Blue => 1,
-            TileType::Green => 2,
+            TileKind::Red => 0,
+            TileKind::Blue => 1,
+            TileKind::Green => 2,
             _ => 3,
         }
     }
@@ -6473,7 +6276,7 @@ mod conflict_display_tests {
                 // decides it: a war resolves when the *second* side commits, so
                 // the attacker's first commitment must not be treated as a verdict.
                 let call = match (&pending_action, game.conflict_standings().as_slice()) {
-                    (PlayerAction::AddSupport(colour), cs) => cs
+                    (Prompt::AddSupport(colour), cs) => cs
                         .iter()
                         .find(|c| !c.is_internal && c.colour == *colour)
                         .copied()
@@ -6491,7 +6294,7 @@ mod conflict_display_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
                 let after = leader_snapshot(&game);
@@ -6548,10 +6351,10 @@ mod multiplayer_tests {
     /// MT3: turn order visits seats clockwise (two actions each).
     #[test]
     fn mt3_turn_order_cycles_all_seats() {
-        let mut game = TnEGame::with_start(4, 1, Player::Player1);
+        let mut game = Match::with_start(4, 1, Player::Player1);
         let mut seen = vec![game.next_player()];
         for _ in 0..8 {
-            game.process(Action::Pass).unwrap();
+            game.try_step(Action::Pass).unwrap();
             seen.push(game.next_player());
         }
         let expected = [
@@ -6577,10 +6380,10 @@ mod multiplayer_tests {
     /// MT2: standings report every active seat.
     #[test]
     fn mt2_standings_have_all_seats() {
-        let game = TnEGame::with_config(3, 5);
+        let game = Match::with_config(3, 5);
         let st = game.standings();
         assert_eq!(st.len(), 3);
-        let game4 = TnEGame::with_config(4, 5);
+        let game4 = Match::with_config(4, 5);
         assert_eq!(game4.standings().len(), 4);
     }
 
@@ -6611,7 +6414,7 @@ mod multiplayer_tests {
     ///    six for the end-of-turn refresh to fail.
     #[test]
     fn mt5_empty_bag_ends_game() {
-        let mut game = TnEGame::with_start(2, 1, Player::Player1);
+        let mut game = Match::with_start(2, 1, Player::Player1);
         game.bag = Tiles {
             red: 0,
             black: 0,
@@ -6624,24 +6427,24 @@ mod multiplayer_tests {
         game.players.0[0].hand_green = 0;
         game.players.0[0].hand_blue = 0;
 
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(
             !game.state.is_empty(),
             "the turn is not over after one of two actions"
         );
 
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(
             game.state.is_empty(),
             "game ends when the end-of-turn refresh finds the bag empty"
         );
-        assert!(matches!(game.process(Action::Pass), Err(Error::GameOver)));
+        assert!(matches!(game.try_step(Action::Pass), Err(Error::GameOver)));
     }
 
     /// The complement: an empty bag is harmless while no player needs to draw.
     #[test]
     fn mt5_empty_bag_with_full_hands_does_not_end_the_game() {
-        let mut game = TnEGame::with_start(2, 1, Player::Player1);
+        let mut game = Match::with_start(2, 1, Player::Player1);
         game.bag = Tiles {
             red: 0,
             black: 0,
@@ -6652,8 +6455,8 @@ mod multiplayer_tests {
         assert_eq!(game.players.0[0].hand_sum(), 6);
         assert_eq!(game.players.0[1].hand_sum(), 6);
 
-        game.process(Action::Pass).unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         assert!(
             !game.state.is_empty(),
             "no player would draw, so the empty bag does not end the game"
@@ -6664,21 +6467,21 @@ mod multiplayer_tests {
     /// placing player as attacker.
     #[test]
     fn revolt_attacker_is_placer() {
-        let mut game = TnEGame::with_start(2, 1, Player::Player1);
+        let mut game = Match::with_start(2, 1, Player::Player1);
         // P1's turn: place a black leader, then pass to end the turn.
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 1),
             leader: Leader::Black,
         })
         .unwrap();
-        game.process(Action::Pass).unwrap();
+        game.try_step(Action::Pass).unwrap();
         // P2 places a black leader into P1's kingdom -> revolt, P2 attacks.
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Black,
         })
         .unwrap();
-        let c = game.internal_conflict.expect("revolt");
+        let c = game.pending_revolt.expect("revolt");
         assert_eq!(c.attacker, Player::Player2);
         assert_eq!(c.defender, Player::Player1);
     }
@@ -6694,7 +6497,7 @@ mod identity_hash_tests {
     /// continue from a subtree describing a game that is no longer being played.
     #[test]
     fn position_hash_covers_treasures_and_stack_payloads() {
-        let mut a = TnEGame::with_start(2, 3, Player::Player1);
+        let mut a = Match::with_start(2, 3, Player::Player1);
         let b = a.clone();
         let treasure = a
             .board
@@ -6709,15 +6512,15 @@ mod identity_hash_tests {
             "a removed treasure changes the position"
         );
 
-        let mut c = TnEGame::with_start(2, 3, Player::Player1);
+        let mut c = Match::with_start(2, 3, Player::Player1);
         let mut d = c.clone();
-        c.play_action_stack = vec![(
+        c.prompt_stack = vec![(
             Player::Player1,
-            PlayerAction::TakeTreasure(vec![pos!(0, 0), pos!(0, 1)]),
+            Prompt::TakeTreasure(vec![pos!(0, 0), pos!(0, 1)]),
         )];
-        d.play_action_stack = vec![(
+        d.prompt_stack = vec![(
             Player::Player1,
-            PlayerAction::TakeTreasure(vec![pos!(0, 1), pos!(0, 2)]),
+            Prompt::TakeTreasure(vec![pos!(0, 1), pos!(0, 2)]),
         )];
         assert_ne!(
             c.position_hash(),
@@ -6742,7 +6545,7 @@ mod identity_hash_tests {
                 break;
             }
             let pick = actions[n % actions.len()];
-            g.process(pick).expect("legal action failed");
+            g.try_step(pick).expect("legal action failed");
             n += 1;
         }
         assert!(n > 20, "test did not traverse far enough: {n}");
@@ -6764,8 +6567,8 @@ mod split_rejoin_tests {
         let mut board = Board::new();
         // Row 4 is open (no river) from column 0 to 12; row 3 is open from 4.
         // A=(4,4), bridge=(4,5), B=(3,5). A and B are not adjacent.
-        board.set_tile_type(pos!(4, 4), TileType::Red);
-        board.set_tile_type(pos!(3, 5), TileType::Red);
+        board.set_tile_type(pos!(4, 4), TileKind::Red);
+        board.set_tile_type(pos!(3, 5), TileKind::Red);
         board.set_leader(pos!(4, 5), Leader::Black);
 
         // (3,4) is adjacent to both halves, so placing there rejoins them.
@@ -6788,7 +6591,7 @@ mod split_rejoin_tests {
         // A ring of tiles around the leader square keeps the kingdom connected
         // once the leader is lifted.
         for p in [pos!(3, 4), pos!(3, 5), pos!(3, 6), pos!(4, 4), pos!(4, 6)] {
-            board.set_tile_type(p, TileType::Red);
+            board.set_tile_type(p, TileKind::Red);
         }
         board.set_leader(pos!(4, 5), Leader::Black);
 
@@ -6805,10 +6608,10 @@ mod redeal_tests {
 
     #[test]
     fn redeal_keeps_sizes_totals_and_viewer_hand() {
-        let g = TnEGame::with_config(4, 42);
+        let g = Match::with_config(4, 42);
         let mut r = g.clone();
         r.redeal_hidden(Player::Player1, &mut Rng::new(9));
-        let total = |g: &TnEGame| {
+        let total = |g: &Match| {
             let mut t = g.bag().sum() as u32;
             for i in 0..4 {
                 t += g.players.0[i].hand_sum() as u32;
@@ -6835,14 +6638,14 @@ mod nearby_kingdoms_tests {
     #[test]
     fn per_cell_matches_full_board() {
         for seed in [1u64, 2, 3] {
-            let mut g = TnEGame::with_config(4, seed);
+            let mut g = Match::with_config(4, seed);
             let mut rng = Rng::new(seed);
             for _ in 0..300 {
-                let full = g.board.nearby_kingdom_count();
+                let full = g.board.kingdoms_near_count();
                 for x in 0..H {
                     for y in 0..W {
                         assert_eq!(
-                            g.board.nearby_kingdoms_at(pos!(x as u8, y as u8)),
+                            g.board.kingdoms_near(pos!(x as u8, y as u8)),
                             full[x][y]
                         );
                     }
@@ -6855,7 +6658,7 @@ mod nearby_kingdoms_tests {
                     break;
                 }
                 let a = acts[rng.below(acts.len() as u64) as usize];
-                g.process(a).unwrap();
+                g.try_step(a).unwrap();
             }
         }
     }

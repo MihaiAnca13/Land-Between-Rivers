@@ -10,7 +10,7 @@
 //! what a feature means; only the architecture has to be mirrored, and that is
 //! written into the weight file header.
 
-use crate::game::{Leader, MonumentType, Player, PlayerAction, Pos, TileType, TnEGame, H, W};
+use crate::game::{Leader, MonumentKind, Player, Prompt, Pos, TileKind, Match, H, W};
 
 /// Board cells, plus one slot for "this action has no position".
 pub const NPOS: usize = W * H + 1;
@@ -74,12 +74,12 @@ fn pos_idx(p: Option<Pos>) -> usize {
 }
 
 #[inline]
-fn colour_idx(t: Option<TileType>) -> usize {
+fn colour_idx(t: Option<TileKind>) -> usize {
     match t {
-        Some(TileType::Blue) => 1,
-        Some(TileType::Green) => 2,
-        Some(TileType::Red) => 3,
-        Some(TileType::Black) => 4,
+        Some(TileKind::Blue) => 1,
+        Some(TileKind::Green) => 2,
+        Some(TileKind::Red) => 3,
+        Some(TileKind::Black) => 4,
         _ => 0,
     }
 }
@@ -168,12 +168,12 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
         },
         Action::ReplaceTile(t) => {
             let singles = [
-                (TileType::Red, t.red),
-                (TileType::Blue, t.blue),
-                (TileType::Green, t.green),
-                (TileType::Black, t.black),
+                (TileKind::Red, t.red),
+                (TileKind::Blue, t.blue),
+                (TileKind::Green, t.green),
+                (TileKind::Black, t.black),
             ];
-            let nz: Vec<(TileType, u8)> = singles
+            let nz: Vec<(TileKind, u8)> = singles
                 .iter()
                 .filter(|(_, n)| *n > 0)
                 .map(|(c, n)| (*c, *n))
@@ -208,7 +208,7 @@ struct ScoreContext {
 }
 
 impl ScoreContext {
-    fn new(state: &TnEGame) -> Self {
+    fn new(state: &Match) -> Self {
         let kingdoms = state.board.kingdoms_all();
         let mut kingdom_of = [usize::MAX; W * H];
         for (i, k) in kingdoms.iter().enumerate() {
@@ -227,7 +227,7 @@ impl ScoreContext {
     /// A tile that joins two groups scores nothing (L61/L78); otherwise it
     /// scores when the group contains the matching or a black leader. This is
     /// the same rule `PlaceTile` processing uses, reduced to the action feature.
-    fn score(&self, pos: Pos, tile_type: TileType) -> usize {
+    fn score(&self, pos: Pos, tile_type: TileKind) -> usize {
         let mut ids = [usize::MAX; 4];
         let mut n = 0usize;
         for nb in pos.neighbors().iter() {
@@ -242,8 +242,8 @@ impl ScoreContext {
         }
         for &id in &ids[..n] {
             let k = &self.kingdoms[id];
-            if k.get_leader_info(tile_type.as_leader()).is_some()
-                || k.get_leader_info(Leader::Black).is_some()
+            if k.leader_info(tile_type.as_leader()).is_some()
+                || k.leader_info(Leader::Black).is_some()
             {
                 return colour_idx(Some(tile_type));
             }
@@ -254,7 +254,7 @@ impl ScoreContext {
 
 /// Factorise every action in one pass, filling the immediate-score feature from
 /// a single board cache. `slot_of` alone leaves that feature at 0.
-pub fn slots_for(state: &TnEGame, actions: &[crate::game::Action]) -> Vec<ActionSlot> {
+pub fn slots_for(state: &Match, actions: &[crate::game::Action]) -> Vec<ActionSlot> {
     let mut slots: Vec<ActionSlot> = actions.iter().map(slot_of).collect();
     if actions
         .iter()
@@ -318,10 +318,10 @@ struct BoardCache {
     /// `kingdom_of[pos]` = index into `kingdoms`, or `usize::MAX`.
     kingdom_of: [usize; W * H],
     /// Precomputed monument kingdoms, so the per-leader loop does not re-flood.
-    monument_kingdoms: Vec<(MonumentType, crate::game::Bitboard)>,
+    monument_kingdoms: Vec<(MonumentKind, crate::game::Bitboard)>,
 }
 
-fn build_cache(state: &TnEGame) -> BoardCache {
+fn build_cache(state: &Match) -> BoardCache {
     let kingdoms = state.board.kingdoms();
     let mut kingdom_of = [usize::MAX; W * H];
     for (i, k) in kingdoms.iter().enumerate() {
@@ -338,7 +338,7 @@ fn build_cache(state: &TnEGame) -> BoardCache {
                 m.monument_type,
                 state
                     .board
-                    .find_kingdom_map_fast(m.pos_top_left, connectable),
+                    .kingdoms_by_cell_fast(m.pos_top_left, connectable),
             )
         })
         .collect();
@@ -349,7 +349,7 @@ fn build_cache(state: &TnEGame) -> BoardCache {
     }
 }
 
-fn leader_info_for(state: &TnEGame, cache: &BoardCache, seat: usize, leader: Leader) -> LeaderInfo {
+fn leader_info_for(state: &Match, cache: &BoardCache, seat: usize, leader: Leader) -> LeaderInfo {
     let mut info = LeaderInfo {
         present: false,
         adj_own: 0.0,
@@ -411,8 +411,8 @@ fn leader_info_for(state: &TnEGame, cache: &BoardCache, seat: usize, leader: Lea
 }
 
 #[inline]
-fn monument_matches(m: MonumentType, l: Leader) -> bool {
-    use MonumentType::*;
+fn monument_matches(m: MonumentKind, l: Leader) -> bool {
+    use MonumentKind::*;
     let (a, b) = match m {
         RedGreen => (Leader::Red, Leader::Green),
         RedBlue => (Leader::Red, Leader::Blue),
@@ -425,7 +425,7 @@ fn monument_matches(m: MonumentType, l: Leader) -> bool {
 }
 
 /// Full feature vector for the player to move.
-pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
+pub fn extract(state: &Match, out: &mut [f32; NFEAT]) {
     out.fill(0.0);
     let n = state.num_players as usize;
     let me = state.next_player();
@@ -469,9 +469,9 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     // Normal actions I still have this turn (2 at turn start, 1 after the
     // first). Queued on the action stack, under any pending sub-decision.
     let actions_left = state
-        .play_action_stack
+        .prompt_stack
         .iter()
-        .filter(|(p, a)| *p == me && *a == PlayerAction::Normal)
+        .filter(|(p, a)| *p == me && *a == Prompt::Normal)
         .count();
     push(sc(actions_left as f32, 2.0), out, &mut k);
 
@@ -485,7 +485,7 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     let my_max = *my_scores.iter().max().unwrap_or(&0);
     push(sc(my_min as f32, 20.0), out, &mut k);
     push(sc(my_max as f32, 20.0), out, &mut k);
-    push(sc(my.calculate_score() as f32, 20.0), out, &mut k);
+    push(sc(my.total_score() as f32, 20.0), out, &mut k);
     push(sc(my.score_treasure as f32, 10.0), out, &mut k);
     push(sc(my.num_catastrophes as f32, 2.0), out, &mut k);
 
@@ -559,7 +559,7 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     }
     push(
         sc(
-            (my.calculate_score() as i16 - best_opp_calc) as f32 / 4.0,
+            (my.total_score() as i16 - best_opp_calc) as f32 / 4.0,
             1.0,
         ),
         out,
@@ -600,7 +600,7 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
             push(sc(s as f32, 20.0), out, &mut k);
         }
         push(sc(ps.score_sum() as f32, 60.0), out, &mut k);
-        push(sc(ps.calculate_score() as f32, 20.0), out, &mut k);
+        push(sc(ps.total_score() as f32, 20.0), out, &mut k);
         push(sc(ps.score_treasure as f32, 10.0), out, &mut k);
         push(sc(ps.num_catastrophes as f32, 2.0), out, &mut k);
         // Opponent hand colours are hidden: feed the expected count given the
@@ -678,11 +678,11 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     // --- block 8: phase ---------------------------------------------------
     let pa = state.next_action();
     let phase = match pa {
-        PlayerAction::Normal => 0,
-        PlayerAction::TakeTreasure(_) => 1,
-        PlayerAction::AddSupport(_) => 2,
-        PlayerAction::SelectLeader { .. } => 3,
-        PlayerAction::BuildMonument(_, _) => 4,
+        Prompt::Normal => 0,
+        Prompt::TakeTreasure(_) => 1,
+        Prompt::AddSupport(_) => 2,
+        Prompt::SelectLeader { .. } => 3,
+        Prompt::BuildMonument(_, _) => 4,
     };
     for i in 0..5 {
         push(if i == phase { 1.0 } else { 0.0 }, out, &mut k);
@@ -692,9 +692,9 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     // support is being added. Strength = base (temples / kingdom tiles) +
     // committed support, which is exactly what the rules compare.
     let active = state
-        .internal_conflict
-        .or_else(|| match (&state.external_conflict, pa) {
-            (Some(ec), PlayerAction::AddSupport(t)) => ec
+        .pending_revolt
+        .or_else(|| match (&state.pending_wars, pa) {
+            (Some(ec), Prompt::AddSupport(t)) => ec
                 .conflicts
                 .iter()
                 .find(|c| c.conflict_leader.as_tile_type() == t)
@@ -745,7 +745,7 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
     }
 
     // Pending war: how many colours are contested and what am I fighting over.
-    if let Some(ref ec) = state.external_conflict {
+    if let Some(ref ec) = state.pending_wars {
         push(ec.conflicts.len().min(4) as f32 / 4.0, out, &mut k);
         let mut mine = 0f32;
         let mut theirs = 0f32;
@@ -796,18 +796,18 @@ pub fn extract(state: &TnEGame, out: &mut [f32; NFEAT]) {
 }
 
 #[inline]
-fn opponent_colour_score(state: &TnEGame, seat: usize, c: usize) -> u8 {
+fn opponent_colour_score(state: &Match, seat: usize, c: usize) -> u8 {
     let ps = &state.players.0[seat];
     [ps.score_red, ps.score_blue, ps.score_green, ps.score_black][c]
 }
 
 #[inline]
-fn opponent_calc_score(state: &TnEGame, seat: usize) -> u8 {
-    state.players.0[seat].calculate_score()
+fn opponent_calc_score(state: &Match, seat: usize) -> u8 {
+    state.players.0[seat].total_score()
 }
 
 #[inline]
-fn opponent_min_colour(state: &TnEGame, seat: usize) -> u8 {
+fn opponent_min_colour(state: &Match, seat: usize) -> u8 {
     let ps = &state.players.0[seat];
     *[ps.score_red, ps.score_blue, ps.score_green, ps.score_black]
         .iter()
@@ -841,7 +841,7 @@ mod tests {
             .into_iter()
             .find(|a| matches!(a, Action::PlaceTile { .. }))
             .unwrap();
-        g.process(a).unwrap();
+        g.try_step(a).unwrap();
         extract(&g, &mut f);
         assert_eq!(f[5], 0.5, "one action left after the first tile");
     }
@@ -870,16 +870,16 @@ mod tests {
             defender_sent_support: false,
             defender_base_strength: def_base,
         };
-        let feats = |g: &TnEGame| {
+        let feats = |g: &Match| {
             let mut f = [0f32; NFEAT];
             extract(g, &mut f);
             f
         };
-        g.internal_conflict = Some(revolt(3, 0, 0));
+        g.pending_revolt = Some(revolt(3, 0, 0));
         let ahead = feats(&g);
-        g.internal_conflict = Some(revolt(0, 3, 0));
+        g.pending_revolt = Some(revolt(0, 3, 0));
         let behind = feats(&g);
-        g.internal_conflict = Some(revolt(0, 3, 2));
+        g.pending_revolt = Some(revolt(0, 3, 2));
         let more_support = feats(&g);
         assert_ne!(ahead, behind, "base strength must reach the net");
         assert_ne!(behind, more_support, "support must reach the net");
@@ -887,10 +887,10 @@ mod tests {
 
     #[test]
     fn immediate_score_policy_feature_is_set() {
-        use crate::game::{Action, Leader, TileType};
+        use crate::game::{Action, Leader, TileKind};
 
         let mut g = MapSpec::default_map().start_game(2, 3);
-        g.process(Action::PlaceLeader {
+        g.try_step(Action::PlaceLeader {
             pos: Pos { x: 1, y: 0 },
             leader: Leader::Red,
         })
@@ -899,11 +899,11 @@ mod tests {
         let actions = [
             Action::PlaceTile {
                 pos: Pos { x: 0, y: 1 },
-                tile_type: TileType::Red,
+                tile_type: TileKind::Red,
             },
             Action::PlaceTile {
                 pos: Pos { x: 0, y: 1 },
-                tile_type: TileType::Green,
+                tile_type: TileKind::Green,
             },
         ];
         let slots = slots_for(&g, &actions);

@@ -3,7 +3,7 @@
 //!
 //! PRD refs: 003 §2 (factorization), §3 (priors), §6 (evaluator).
 
-use crate::game::{Action, Bitboard, Leader, Player, Pos, TileType, Tiles, TnEGame, H, W};
+use crate::game::{Action, Bitboard, Leader, Player, Pos, TileKind, Tiles, Match, H, W};
 
 /// Index into the `[red, blue, green, black]` arrays the game stores scores in.
 fn colour_index(l: Leader) -> usize {
@@ -22,11 +22,11 @@ fn colour_index(l: Leader) -> usize {
 /// bank has to go on one of these, because a tile only scores if it lands in a
 /// kingdom holding a matching leader. Walking the dilated bitboard touches only
 /// the set bits, so this stays cheap enough for a leaf evaluation.
-fn frontier_spaces(state: &TnEGame, mine: Bitboard) -> u32 {
+fn frontier_spaces(state: &Match, mine: Bitboard) -> u32 {
     let mut n = 0;
     for p in mine.dilate().iter() {
         if state.board.in_bounds(p)
-            && state.board.get_tile_type(p) == TileType::Empty
+            && state.board.get_tile_type(p) == TileKind::Empty
             && !state.board.river.get(p)
             && !state.board.get_catastrophe(p)
         {
@@ -40,7 +40,7 @@ fn frontier_spaces(state: &TnEGame, mine: Bitboard) -> u32 {
 ///
 /// This is the quantity the game actually rewards. A player's score at the end
 /// is the VP in their *fewest* colour (rulebook Goal), after treasures are
-/// dealt to the then-lowest colour. [`PlayerState::calculate_score`] only
+/// dealt to the then-lowest colour. [`SeatState::total_score`] only
 /// counts VP banked so far, so it cannot see tiles still in hand, tiles still
 /// in the bag, or a colour unlocked by a leader that is not on the board yet.
 ///
@@ -54,12 +54,12 @@ fn frontier_spaces(state: &TnEGame, mine: Bitboard) -> u32 {
 /// The bag is shared, so `supply / num_players` is the neutral expectation
 /// early and shrinks to nothing as the bag empties, which correctly makes banked
 /// VP dominate late. Treasures are wild and go to the then-lowest colour,
-/// exactly as `calculate_score` does.
+/// exactly as `total_score` does.
 ///
 /// The result is a first-order upper bound, not an exact forecast, but it is
 /// monotone in the right things and comparable across seats and player counts,
 /// which is what a search actually needs.
-pub fn expected_final_score(state: &TnEGame, player: Player) -> i32 {
+pub fn expected_final_score(state: &Match, player: Player) -> i32 {
     let ps = state.players.get(player);
     let bag = state.bag();
 
@@ -94,7 +94,7 @@ pub fn expected_final_score(state: &TnEGame, player: Player) -> i32 {
             }
             can_score[colour_index(l)] = true;
             if !mine.get(pos) {
-                mine |= state.board.find_kingdom_map_fast(pos, connectable);
+                mine |= state.board.kingdoms_by_cell_fast(pos, connectable);
             }
         }
     }
@@ -138,7 +138,7 @@ struct Position {
     pending_treasures: u32,
 }
 
-fn position_of(state: &TnEGame, player: Player) -> Position {
+fn position_of(state: &Match, player: Player) -> Position {
     let ps = state.players.get(player);
     let connectable = state.board.connectable_bitboard();
     let mut mine = Bitboard::new();
@@ -154,7 +154,7 @@ fn position_of(state: &TnEGame, player: Player) -> Position {
             p.leaders += 1;
             p.temple_support += (pos.neighbors() & state.board.red_tiles).count_ones() as u32;
             if !mine.get(pos) {
-                let k = state.board.find_kingdom_map_fast(pos, connectable);
+                let k = state.board.kingdoms_by_cell_fast(pos, connectable);
                 mine |= k;
                 p.kingdom_tiles += k.count_ones() as u32;
             }
@@ -172,13 +172,13 @@ fn position_of(state: &TnEGame, player: Player) -> Position {
 }
 
 /// Value of one player under the bag-aware evaluator, in the same rough units
-/// as [`PlayerState::get_eval`] so the two can be blended or A/B'd.
+/// as [`SeatState::get_eval`] so the two can be blended or A/B'd.
 ///
 /// [`expected_final_score`] carries the endgame, but it is flat at zero while
 /// no leaders are down — every seat looks identical at the start. The
 /// positional terms supply the gradient that opens the game, and they fade into
 /// irrelevance once the score term starts moving.
-pub fn modern_value(state: &TnEGame, player: Player) -> f32 {
+pub fn modern_value(state: &Match, player: Player) -> f32 {
     let pos = position_of(state, player);
     let frontier = {
         let connectable = state.board.connectable_bitboard();
@@ -187,7 +187,7 @@ pub fn modern_value(state: &TnEGame, player: Player) -> f32 {
         for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
             if let Some(p) = ps.get_leader(l) {
                 if !mine.get(p) {
-                    mine |= state.board.find_kingdom_map_fast(p, connectable);
+                    mine |= state.board.kingdoms_by_cell_fast(p, connectable);
                 }
             }
         }
@@ -205,7 +205,7 @@ pub fn modern_value(state: &TnEGame, player: Player) -> f32 {
 /// Coefficients of the domain evaluator.
 ///
 /// These are the numbers that were previously hard-coded inside
-/// `PlayerState::get_eval`. Extracting them costs nothing at runtime and makes
+/// `SeatState::get_eval`. Extracting them costs nothing at runtime and makes
 /// the one thing every agent is saturating against — the leaf value — actually
 /// fittable. The defaults reproduce the incumbent formula exactly, so switching
 /// to weights is behaviour-preserving.
@@ -369,8 +369,8 @@ pub const TUNED: LeafWeights = LeafWeights {
 /// The domain evaluator as a pure function of `(state, seat, weights)`.
 ///
 /// This is the form the tuner drives. It is a transcription of
-/// `PlayerState::get_eval`, which now delegates here with the default weights.
-pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
+/// `SeatState::get_eval`, which now delegates here with the default weights.
+pub fn tuned_value(state: &Match, player: Player, w: &LeafWeights) -> f32 {
     let ps = state.players.get(player);
     let min_colour = *[ps.score_red, ps.score_blue, ps.score_green, ps.score_black]
         .iter()
@@ -381,7 +381,7 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
         .max()
         .unwrap_or(&0);
 
-    let min_score = ps.calculate_score() as f32;
+    let min_score = ps.total_score() as f32;
     let mut s = w.min_score * min_score;
     // The first cube in any colour is progress, not imbalance: a colour at 0
     // has to reach 1 before it can count at all. Penalising the full spread
@@ -429,7 +429,7 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
         if let Some(pos) = ps.get_leader(leader) {
             s += w.nearby_red * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
             if !visited.get(pos) {
-                let kingdom = state.board.find_kingdom_map_fast(pos, connectable);
+                let kingdom = state.board.kingdoms_by_cell_fast(pos, connectable);
                 visited |= kingdom;
                 s += w.kingdom_size * kingdom.count_ones().min(15) as f32;
                 let tiles = match leader {
@@ -480,7 +480,7 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
     for m in &state.monuments {
         let kingdom = state
             .board
-            .find_kingdom_map_fast(m.pos_top_left, connectable);
+            .kingdoms_by_cell_fast(m.pos_top_left, connectable);
         for l in m.monument_type.unpack() {
             if let Some(pos) = ps.get_leader(l) {
                 if kingdom.get(pos) {
@@ -501,7 +501,7 @@ pub fn tuned_value(state: &TnEGame, player: Player, w: &LeafWeights) -> f32 {
 pub struct Factor {
     pub kind: ActionKind,
     pub pos: Option<Pos>,
-    pub colour: Option<TileType>,
+    pub colour: Option<TileKind>,
     pub magnitude: u8,
 }
 
@@ -529,10 +529,10 @@ impl Factor {
             .map(|p| (p.x as u32) * W as u32 + p.y as u32)
             .unwrap_or(0);
         let colour = match self.colour {
-            Some(TileType::Blue) => 1,
-            Some(TileType::Green) => 2,
-            Some(TileType::Red) => 3,
-            Some(TileType::Black) => 4,
+            Some(TileKind::Blue) => 1,
+            Some(TileKind::Green) => 2,
+            Some(TileKind::Red) => 3,
+            Some(TileKind::Black) => 4,
             _ => 0,
         };
         ((kind * (H as u32 * W as u32 + 1) + pos) * 5 + colour) * 8 + self.magnitude as u32
@@ -603,12 +603,12 @@ impl From<&Action> for Factor {
             // into a single action.
             Action::ReplaceTile(t) => {
                 let singles = [
-                    (TileType::Red, t.red),
-                    (TileType::Blue, t.blue),
-                    (TileType::Green, t.green),
-                    (TileType::Black, t.black),
+                    (TileKind::Red, t.red),
+                    (TileKind::Blue, t.blue),
+                    (TileKind::Green, t.green),
+                    (TileKind::Black, t.black),
                 ];
-                let non_zero: Vec<(TileType, u8)> = singles
+                let non_zero: Vec<(TileKind, u8)> = singles
                     .iter()
                     .filter(|(_, n)| *n > 0)
                     .map(|(c, n)| (*c, *n))
@@ -663,7 +663,7 @@ impl Default for EvalWeights {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DomainEvaluator {
     pub weights: EvalWeights,
-    /// Leaf coefficients under tuning. `None` = use `PlayerState::get_eval`
+    /// Leaf coefficients under tuning. `None` = use `SeatState::get_eval`
     /// unchanged.
     pub leaf_weights: Option<LeafWeights>,
 }
@@ -679,10 +679,10 @@ impl DomainEvaluator {
     /// Raw (unnormalised) heuristic value for one player.
     ///
     /// Delegates to the engine's tuned per-player heuristic
-    /// (`PlayerState::get_eval`), which is stronger than a hand-rolled blend.
+    /// (`SeatState::get_eval`), which is stronger than a hand-rolled blend.
     /// `EvalWeights.min_score` scales overall sharpness so alternate
     /// "personalities" remain possible.
-    fn raw_utility(&self, state: &TnEGame, player: Player) -> f32 {
+    fn raw_utility(&self, state: &Match, player: Player) -> f32 {
         let ps = state.players.get(player);
         match self.leaf_weights {
             Some(w) => crate::eval::tuned_value(state, player, &w),
@@ -705,7 +705,7 @@ impl DomainEvaluator {
     /// then has no gradient and picks moves essentially at random. Fixing the
     /// scale keeps the signal monotone and graded in the actual margin, which
     /// is what makes the tree search useful.
-    pub fn utility_vector(&self, state: &TnEGame) -> [f32; 4] {
+    pub fn utility_vector(&self, state: &Match) -> [f32; 4] {
         let n = state.num_players as usize;
         if n == 0 {
             return [0.0; 4];
@@ -723,7 +723,7 @@ impl DomainEvaluator {
     }
 
     /// Terminal utility vector: winner 1.0, losers 0.0, ties split evenly.
-    pub fn terminal_vector(state: &TnEGame) -> [f32; 4] {
+    pub fn terminal_vector(state: &Match) -> [f32; 4] {
         let n = state.num_players as usize;
         let mut u = [0.0f32; 4];
         if n == 0 {
@@ -753,13 +753,13 @@ impl DomainEvaluator {
     /// genuinely strong moves (rather than whatever the hand weights fancy)
     /// and the tree search refines them. Weights are shifted positive and
     /// unnormalised.
-    pub fn shallow_prior_weights(&self, state: &TnEGame, actions: &[Action]) -> Vec<f32> {
+    pub fn shallow_prior_weights(&self, state: &Match, actions: &[Action]) -> Vec<f32> {
         let actor = state.next_player();
         let raw: Vec<Option<f32>> = actions
             .iter()
             .map(|a| {
                 let mut child = state.clone();
-                if child.process(*a).is_err() {
+                if child.try_step(*a).is_err() {
                     return None;
                 }
                 Some(self.raw_utility(&child, actor))
@@ -931,7 +931,7 @@ impl PriorWeights {
 
 /// Heuristic prior weights for candidate actions, from the perspective of the
 /// player to move. Higher = more promising. Unnormalised.
-pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> Vec<f32> {
+pub fn prior_weights(state: &Match, actions: &[Action], pw: &PriorWeights) -> Vec<f32> {
     let actor = state.next_player();
     let ps = state.players.get(actor);
     let scores = [ps.score_red, ps.score_blue, ps.score_green, ps.score_black];
@@ -939,7 +939,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
     let connectable = state.board.connectable_bitboard();
 
     // Every leader's kingdom, computed ONCE. The previous version called
-    // `find_kingdom_map_fast` inside the per-action loop — twice for tile
+    // `kingdoms_by_cell_fast` inside the per-action loop — twice for tile
     // placements (own leader, then every opponent's every leader) — so a node
     // with ~150 tile actions ran on the order of 1800 identical flood fills.
     let mut kingdoms: Vec<(Player, Vec<(Leader, Bitboard)>)> = Vec::new();
@@ -950,7 +950,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
         for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
             if let Some(lp) = owner.get_leader(l) {
                 if !ks.iter().any(|(kl, _)| *kl == l) {
-                    ks.push((l, state.board.find_kingdom_map_fast(lp, connectable)));
+                    ks.push((l, state.board.kingdoms_by_cell_fast(lp, connectable)));
                 }
             }
         }
@@ -1015,7 +1015,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                             w += pw.attack_odds * attack_margin(state, *a, actor);
                         }
                     }
-                    if tile_type == TileType::Red {
+                    if tile_type == TileKind::Red {
                         w += pw.tile_red_bonus; // temple utility (leader support/defence)
                     }
                 }
@@ -1040,7 +1040,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                         let kmap = match placement_cache.iter().find(|(cp, _)| *cp == pos) {
                             Some((_, k)) => *k,
                             None => {
-                                let k = state.board.find_kingdom_map_fast(pos, connectable);
+                                let k = state.board.kingdoms_by_cell_fast(pos, connectable);
                                 placement_cache.push((pos, k));
                                 k
                             }
@@ -1055,7 +1055,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     // monument) cut off from a leader's kingdom is scoring room
                     // and war strength that leader loses. Leaders this kills
                     // are left to the leader-kill term below.
-                    if state.board.get_tile_type(pos) != TileType::Empty {
+                    if state.board.get_tile_type(pos) != TileKind::Empty {
                         let mut after = connectable;
                         after.reset(pos);
                         for (owner, ks) in &kingdoms {
@@ -1071,7 +1071,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                                 if temples.get(pos) && temples.count_ones() == 1 {
                                     continue;
                                 }
-                                let now = state.board.find_kingdom_map_fast(lp, after);
+                                let now = state.board.kingdoms_by_cell_fast(lp, after);
                                 // -1: the catastrophe square itself is not a cut.
                                 let cut =
                                     before.count_ones() as f32 - now.count_ones() as f32 - 1.0;
@@ -1083,7 +1083,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     // A catastrophe on a red tile that is a leader's *only*
                     // adjacent temple removes that leader (R11.3/L88). Reward
                     // killing an opponent, penalise killing one of our own.
-                    if state.board.get_tile_type(pos) == TileType::Red {
+                    if state.board.get_tile_type(pos) == TileKind::Red {
                         for i in 0..state.num_players as usize {
                             let owner = Player::from_index(i);
                             let owner_state = state.players.get(owner);
@@ -1110,7 +1110,7 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
                     // kingdom permanently removes a space that kingdom could
                     // have scored on. Denying an opponent is good; wasting our
                     // own capacity is bad.
-                    if state.board.get_tile_type(pos) == TileType::Empty
+                    if state.board.get_tile_type(pos) == TileKind::Empty
                         && !state.board.river.get(pos)
                     {
                         let neighbours = pos.neighbors();
@@ -1142,10 +1142,10 @@ pub fn prior_weights(state: &TnEGame, actions: &[Action], pw: &PriorWeights) -> 
 }
 
 /// Simple estimate of how favourable an ongoing conflict is for `actor`.
-fn conflict_prior(state: &TnEGame, actor: Player) -> f32 {
-    let c = if let Some(c) = state.internal_conflict.as_ref() {
+fn conflict_prior(state: &Match, actor: Player) -> f32 {
+    let c = if let Some(c) = state.pending_revolt.as_ref() {
         c
-    } else if let Some(ext) = state.external_conflict.as_ref() {
+    } else if let Some(ext) = state.pending_wars.as_ref() {
         // Use the most relevant conflict for the actor, else the first.
         ext.conflicts
             .iter()
@@ -1168,12 +1168,12 @@ fn conflict_prior(state: &TnEGame, actor: Player) -> f32 {
 /// strength plus matching tiles in hand, mine minus theirs. Ties go to the
 /// defender, so an attacker's margin is shifted down by one. 0 if `a` starts
 /// no conflict involving `actor`. Clamped so one fight can't swamp the prior.
-fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
+fn attack_margin(state: &Match, a: Action, actor: Player) -> f32 {
     let mut child = state.clone();
-    if child.process(a).is_err() {
+    if child.try_step(a).is_err() {
         return 0.0;
     }
-    let c = match (&child.internal_conflict, &child.external_conflict) {
+    let c = match (&child.pending_revolt, &child.pending_wars) {
         (Some(c), _) => *c,
         (None, Some(e)) => match e
             .conflicts
@@ -1205,13 +1205,13 @@ fn attack_margin(state: &TnEGame, a: Action, actor: Player) -> f32 {
     m.clamp(-4.0, 4.0)
 }
 
-fn leader_score(ps: &crate::game::PlayerState, t: TileType) -> u8 {
+fn leader_score(ps: &crate::game::SeatState, t: TileKind) -> u8 {
     match t {
-        TileType::Red => ps.score_red,
-        TileType::Blue => ps.score_blue,
-        TileType::Green => ps.score_green,
-        TileType::Black => ps.score_black,
-        TileType::Empty => 0,
+        TileKind::Red => ps.score_red,
+        TileKind::Blue => ps.score_blue,
+        TileKind::Green => ps.score_green,
+        TileKind::Black => ps.score_black,
+        TileKind::Empty => 0,
     }
 }
 
@@ -1244,33 +1244,33 @@ pub fn normalize_priors(weights: &[f32], epsilon: f32) -> Vec<f32> {
 }
 
 /// Compatibility helper: build a `Tiles` from a single colour count.
-pub fn tiles_of(t: TileType, n: u8) -> Tiles {
+pub fn tiles_of(t: TileKind, n: u8) -> Tiles {
     match t {
-        TileType::Red => Tiles {
+        TileKind::Red => Tiles {
             red: n,
             black: 0,
             green: 0,
             blue: 0,
         },
-        TileType::Black => Tiles {
+        TileKind::Black => Tiles {
             red: 0,
             black: n,
             green: 0,
             blue: 0,
         },
-        TileType::Green => Tiles {
+        TileKind::Green => Tiles {
             red: 0,
             black: 0,
             green: n,
             blue: 0,
         },
-        TileType::Blue => Tiles {
+        TileKind::Blue => Tiles {
             red: 0,
             black: 0,
             green: 0,
             blue: n,
         },
-        TileType::Empty => Tiles {
+        TileKind::Empty => Tiles {
             red: 0,
             black: 0,
             green: 0,
@@ -1283,14 +1283,14 @@ pub fn tiles_of(t: TileType, n: u8) -> Tiles {
 trait TileLeader {
     fn as_leader_via_type(&self) -> Leader;
 }
-impl TileLeader for TileType {
+impl TileLeader for TileKind {
     fn as_leader_via_type(&self) -> Leader {
         match self {
-            TileType::Red => Leader::Red,
-            TileType::Blue => Leader::Blue,
-            TileType::Green => Leader::Green,
-            TileType::Black => Leader::Black,
-            TileType::Empty => Leader::None,
+            TileKind::Red => Leader::Red,
+            TileKind::Blue => Leader::Blue,
+            TileKind::Green => Leader::Green,
+            TileKind::Black => Leader::Black,
+            TileKind::Empty => Leader::None,
         }
     }
 }
@@ -1388,7 +1388,7 @@ mod tests {
         // A red temple at (5,4) is the enemy leader's only adjacent temple.
         let temple = pos!(5, 4);
         let leader = pos!(5, 5);
-        game.board.set_tile_type(temple, TileType::Red);
+        game.board.set_tile_type(temple, TileKind::Red);
         game.board.set_leader(leader, Leader::Red);
         game.board.set_player(leader, enemy);
         game.players.0[enemy.index().unwrap()].placed_red_leader = Some(leader);
@@ -1431,10 +1431,10 @@ mod tests {
         game.board.set_leader(leader, Leader::Blue);
         game.board.set_player(leader, enemy);
         game.players.0[enemy.index().unwrap()].placed_blue_leader = Some(leader);
-        game.board.set_tile_type(pos!(7, 2), TileType::Red);
-        game.board.set_tile_type(pos!(8, 1), TileType::Red);
+        game.board.set_tile_type(pos!(7, 2), TileKind::Red);
+        game.board.set_tile_type(pos!(8, 1), TileKind::Red);
         for y in 3..=6 {
-            game.board.set_tile_type(pos!(7, y), TileType::Blue);
+            game.board.set_tile_type(pos!(7, y), TileKind::Blue);
         }
         let pw = PriorWeights::default();
         let split = Action::PlaceCatastrophe(pos!(7, 3));

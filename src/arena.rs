@@ -11,10 +11,10 @@
 //!   default; see `hide_hands` in `AzConfig`.
 
 use crate::az::AzAgent;
-use crate::game::{Action, Player, Rng, TnEGame};
+use crate::game::{Action, Player, Rng, Match};
 use crate::maps::{MapGeometry, MapSpec};
 use crate::puct::{Puct, PuctConfig};
-use crate::solver::{EngineEvaluator, EngineWeights, Evaluator, TigrisAndEuphrates};
+use crate::solver::{EngineEvaluator, EngineWeights, Evaluator, SearchGame};
 use minimax::{Game, IterativeOptions, IterativeSearch, Negamax, Strategy};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -67,15 +67,15 @@ pub struct GameRecord {
 }
 
 /// Build the strategy object for one seat.
-fn seat_agent(agent: &Agent4p, seed: u64) -> Box<dyn Strategy<TigrisAndEuphrates>> {
+fn seat_agent(agent: &Agent4p, seed: u64) -> Box<dyn Strategy<SearchGame>> {
     match agent {
-        Agent4p::Puct(c) => Box::new(Puct::new(*c, seed)) as Box<dyn Strategy<TigrisAndEuphrates>>,
+        Agent4p::Puct(c) => Box::new(Puct::new(*c, seed)) as Box<dyn Strategy<SearchGame>>,
         Agent4p::Az { cfg, net } => Box::new(AzAgent::new(
             *cfg,
             net.as_ref().map(|n| (**n).clone()),
             seed,
-        )) as Box<dyn Strategy<TigrisAndEuphrates>>,
-        Agent4p::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(seed)),
+        )) as Box<dyn Strategy<SearchGame>>,
+        Agent4p::Random => Box::new(minimax::Random::<SearchGame>::with_seed(seed)),
     }
 }
 
@@ -102,7 +102,7 @@ pub fn play_game(
 
     let mut srng = Rng::new(seed ^ 0xDEAD_BEEF_CAFE_F00D);
     let agent_seeds: Vec<u64> = (0..num_players).map(|_| srng.next_u64()).collect();
-    let mut seats: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = (0..num_players as usize)
+    let mut seats: Vec<Box<dyn Strategy<SearchGame>>> = (0..num_players as usize)
         .map(|s| seat_agent(&agents[s % agents.len()], agent_seeds[s]))
         .collect();
 
@@ -126,12 +126,12 @@ pub fn play_game(
             opening.push(crate::eval::Factor::from(&action).key());
         }
 
-        let had_conflict = game.internal_conflict.is_some() || game.external_conflict.is_some();
-        match TigrisAndEuphrates::apply(&mut game, action) {
+        let had_conflict = game.pending_revolt.is_some() || game.pending_wars.is_some();
+        match SearchGame::apply(&mut game, action) {
             Some(next) => game = next,
             None => break,
         }
-        if !had_conflict && (game.internal_conflict.is_some() || game.external_conflict.is_some()) {
+        if !had_conflict && (game.pending_revolt.is_some() || game.pending_wars.is_some()) {
             conflicts += 1;
         }
         if matches!(action, Action::BuildMonument(_)) {
@@ -170,7 +170,7 @@ pub fn play_game(
 }
 
 fn finalize(
-    game: &TnEGame,
+    game: &Match,
     start_seat: usize,
     moves: u32,
     conflicts: u32,
@@ -185,7 +185,7 @@ fn finalize(
     let mut raw_points = [[0u32; 4]; 4];
     for i in 0..np {
         let ps = &game.players.0[i];
-        scores[i] = ps.calculate_score();
+        scores[i] = ps.total_score();
         treasures[i] = ps.score_treasure;
         raw_points[i] = [
             ps.score_red as u32,
@@ -658,7 +658,7 @@ pub fn random_selfplay(
                 break;
             }
             let a = actions[rng.below(actions.len() as u64) as usize];
-            match TigrisAndEuphrates::apply(&mut game, a) {
+            match SearchGame::apply(&mut game, a) {
                 Some(s) => game = s,
                 None => break,
             }
@@ -712,7 +712,7 @@ pub struct EvalConfig {
     pub budgets: Vec<u32>,
     /// Force every starter once per tile-bag seed (common random numbers).
     pub seat_blocks: bool,
-    /// Optional rule: finish the round when the bag runs out (see `TnEGame`).
+    /// Optional rule: finish the round when the bag runs out (see `Match`).
     pub finish_round: bool,
 }
 
@@ -879,7 +879,7 @@ pub fn eval_fit(
     games: u32,
     seed: u64,
     max_moves: u32,
-    candidates: &[(&str, fn(&crate::game::TnEGame, Player) -> f64)],
+    candidates: &[(&str, fn(&crate::game::Match, Player) -> f64)],
 ) -> Vec<EvalFit> {
     let weights = EngineWeights::default();
     let mut margins: Vec<Vec<f64>> = (0..candidates.len()).map(|_| Vec::new()).collect();
@@ -913,7 +913,7 @@ pub fn eval_fit(
                 }
                 samples += 1.0;
             }
-            match action.and_then(|act| TigrisAndEuphrates::apply(&mut game, act)) {
+            match action.and_then(|act| SearchGame::apply(&mut game, act)) {
                 Some(next) => game = next,
                 None => break,
             }
@@ -923,8 +923,8 @@ pub fn eval_fit(
         if samples == 0.0 {
             continue;
         }
-        let real = game.players.get(Player::Player1).calculate_score() as f64
-            - game.players.get(Player::Player2).calculate_score() as f64;
+        let real = game.players.get(Player::Player1).total_score() as f64
+            - game.players.get(Player::Player2).total_score() as f64;
         if real == 0.0 {
             continue;
         }
@@ -976,22 +976,22 @@ pub fn worker_threads(games: u32) -> usize {
 }
 
 /// Candidate evaluators for [`eval_fit`].
-fn cand_true_score(state: &crate::game::TnEGame, p: Player) -> f64 {
-    state.players.get(p).calculate_score() as f64
+fn cand_true_score(state: &crate::game::Match, p: Player) -> f64 {
+    state.players.get(p).total_score() as f64
 }
-fn cand_old(state: &crate::game::TnEGame, p: Player) -> f64 {
+fn cand_old(state: &crate::game::Match, p: Player) -> f64 {
     state.players.get(p).get_eval(state, p) as f64
 }
-fn cand_modern(state: &crate::game::TnEGame, p: Player) -> f64 {
+fn cand_modern(state: &crate::game::Match, p: Player) -> f64 {
     crate::eval::modern_value(state, p) as f64
 }
-fn cand_final_only(state: &crate::game::TnEGame, p: Player) -> f64 {
+fn cand_final_only(state: &crate::game::Match, p: Player) -> f64 {
     crate::eval::expected_final_score(state, p) as f64
 }
 
 /// The standard candidate set: the true score as a control, the incumbent
 /// evaluator, and the bag-aware proposals.
-pub fn default_eval_candidates() -> Vec<(&'static str, fn(&crate::game::TnEGame, Player) -> f64)> {
+pub fn default_eval_candidates() -> Vec<(&'static str, fn(&crate::game::Match, Player) -> f64)> {
     vec![
         ("true_score(control)", cand_true_score),
         ("old get_eval", cand_old),
@@ -1202,18 +1202,18 @@ fn play_arena_game(
 ) -> (Vec<u8>, Vec<usize>) {
     let n = agents.len() as u8;
     let mut game = map.start_game(n, seed);
-    let mut seats: Vec<Box<dyn Strategy<TigrisAndEuphrates>>> = agents
+    let mut seats: Vec<Box<dyn Strategy<SearchGame>>> = agents
         .iter()
         .enumerate()
         .map(|(i, a)| match a {
             Agent4p::Puct(c) => Box::new(Puct::new(*c, seed ^ (0xA1 + i as u64 * 0x9E37)))
-                as Box<dyn Strategy<TigrisAndEuphrates>>,
+                as Box<dyn Strategy<SearchGame>>,
             Agent4p::Az { cfg, net } => Box::new(crate::az::AzAgent::new(
                 *cfg,
                 net.as_ref().map(|n| (**n).clone()),
                 seed ^ (0xC7 + i as u64 * 0x9E37),
-            )) as Box<dyn Strategy<TigrisAndEuphrates>>,
-            Agent4p::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(
+            )) as Box<dyn Strategy<SearchGame>>,
+            Agent4p::Random => Box::new(minimax::Random::<SearchGame>::with_seed(
                 seed ^ (0xB2 + i as u64),
             )),
         })
@@ -1226,7 +1226,7 @@ fn play_arena_game(
             None => break,
         };
         let action = seats[seat].choose_move(&game);
-        match action.and_then(|a| TigrisAndEuphrates::apply(&mut game, a)) {
+        match action.and_then(|a| SearchGame::apply(&mut game, a)) {
             Some(next) => game = next,
             None => break,
         }
@@ -1234,7 +1234,7 @@ fn play_arena_game(
     }
 
     let scores: Vec<u8> = (0..n as usize)
-        .map(|i| game.players.get(Player::from_index(i)).calculate_score())
+        .map(|i| game.players.get(Player::from_index(i)).total_score())
         .collect();
     let order: Vec<(Player, u8)> = game.standings();
     let mut ranks = vec![n as usize; n as usize];
@@ -1307,7 +1307,7 @@ pub(crate) fn build_engine(
         .with_countermove_history()
         // Null-move pruning is deliberately NOT enabled: T&E has no null move
         // (`Pass` spends one of the two actions in a turn, it does not hand the
-        // position over). See `TigrisAndEuphrates::null_move`.
+        // position over). See `SearchGame::null_move`.
         //
         // T&E turns are two actions, so leaf evaluations should land on turn
         // boundaries: complete only every second ply so odd (mid-turn) depths
@@ -1322,7 +1322,7 @@ pub(crate) fn build_engine(
     s
 }
 
-fn build_opponent(opponent: Opponent, game_seed: u64) -> Box<dyn Strategy<TigrisAndEuphrates>> {
+fn build_opponent(opponent: Opponent, game_seed: u64) -> Box<dyn Strategy<SearchGame>> {
     match opponent {
         Opponent::Negamax { depth } => {
             Box::new(Negamax::with_seed(Evaluator::default(), depth, game_seed))
@@ -1333,7 +1333,7 @@ fn build_opponent(opponent: Opponent, game_seed: u64) -> Box<dyn Strategy<Tigris
             game_seed,
             EngineWeights::default(),
         )),
-        Opponent::Random => Box::new(minimax::Random::<TigrisAndEuphrates>::with_seed(game_seed)),
+        Opponent::Random => Box::new(minimax::Random::<SearchGame>::with_seed(game_seed)),
     }
 }
 
@@ -1434,7 +1434,7 @@ fn play_head_to_head_game(
         .wrapping_add(g as u64 + 1);
     let mut game = map.start_game(2, game_seed);
 
-    let mut a: Box<dyn Strategy<TigrisAndEuphrates>> = match a_kind {
+    let mut a: Box<dyn Strategy<SearchGame>> = match a_kind {
         AgentA::Puct(cfg) => Box::new(Puct::new(cfg, game_seed ^ 0xA1)),
         AgentA::Engine {
             depth,
@@ -1456,7 +1456,7 @@ fn play_head_to_head_game(
         } else {
             b.choose_move(&game)
         };
-        match action.and_then(|act| TigrisAndEuphrates::apply(&mut game, act)) {
+        match action.and_then(|act| SearchGame::apply(&mut game, act)) {
             Some(next) => game = next,
             None => break,
         }
@@ -1543,7 +1543,7 @@ mod tests {
 
     #[test]
     fn two_player_draws_and_capped_games_have_no_winner() {
-        let mut game = TnEGame::with_start(2, 9, Player::Player1);
+        let mut game = Match::with_start(2, 9, Player::Player1);
         for i in 0..2 {
             game.players.0[i].score_red = 3;
             game.players.0[i].score_blue = 3;
@@ -1640,7 +1640,7 @@ mod tests {
         let mut agent = Puct::new(cfg, 1);
         let action = agent.choose_move(&game);
         assert!(action.is_some());
-        game.process(action.unwrap()).unwrap();
+        game.try_step(action.unwrap()).unwrap();
         assert!(agent.report().cap_hits > 0 || agent.report().sims > 0);
     }
 
@@ -1826,7 +1826,7 @@ mod tests {
         assert!(MapSpec::default_map().geometry().score(4) > 0.5);
     }
 
-    fn bare_game(finish_round: bool) -> TnEGame {
+    fn bare_game(finish_round: bool) -> Match {
         let mut g = MapSpec::default_map().start_game_start(4, 1, Player::Player1);
         g.finish_round = finish_round;
         g.bag = crate::game::Tiles {
@@ -1845,14 +1845,14 @@ mod tests {
         g
     }
 
-    fn play_turns(g: &mut TnEGame, max_turns: u32) -> u32 {
+    fn play_turns(g: &mut Match, max_turns: u32) -> u32 {
         let mut turns = 0;
         while !g.state.is_empty() && turns < max_turns {
             for _ in 0..2 {
                 if g.state.is_empty() {
                     break;
                 }
-                let _ = g.process(Action::Pass);
+                let _ = g.try_step(Action::Pass);
             }
             turns += 1;
         }
@@ -1873,11 +1873,11 @@ mod tests {
         let mut g = bare_game(true);
         assert_eq!(play_turns(&mut g, 20), 4);
         assert!(g.state.is_empty());
-        assert_eq!(g.player_turn, g.start_player);
+        assert_eq!(g.active_seat, g.start_player);
         assert_eq!(g.bag.sum(), 0);
     }
 
-    fn treasure_game(finish_round: bool) -> TnEGame {
+    fn treasure_game(finish_round: bool) -> Match {
         let mut g = MapSpec::default_map().start_game_start(4, 1, Player::Player1);
         g.finish_round = finish_round;
         g.bag = crate::game::Tiles {
@@ -1908,7 +1908,7 @@ mod tests {
         let mut g = treasure_game(true);
         assert_eq!(play_turns(&mut g, 20), 4);
         assert!(g.state.is_empty());
-        assert_eq!(g.player_turn, g.start_player);
+        assert_eq!(g.active_seat, g.start_player);
     }
 
     #[test]

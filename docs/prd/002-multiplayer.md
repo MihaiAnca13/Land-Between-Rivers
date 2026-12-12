@@ -6,8 +6,8 @@ Status: `SPEC` (implementation tasks M1–M9).
 
 - M1.1 `Player` becomes a 4-variant enum: `None, P1, P2, P3, P4` (rename
   `Player1..4`). Existing 2-player code keeps `P1`/`P2` semantics.
-- M1.2 `TnEGame` gains `num_players: u8` and `start_player: Player`.
-- M1.3 `Players` is `[PlayerState; 4]`; `get`/`get_mut` take `Player` and index
+- M1.2 `Match` gains `num_players: u8` and `start_player: Player`.
+- M1.3 `Players` is `[SeatState; 4]`; `get`/`get_mut` take `Player` and index
   by `0..num_players`, panicking on inactive seats.
 - M1.4 The board tracks owner per space via a 4-entry bitboard array
   (`players: [Bitboard; 4]`), replacing `player1`/`player2`. Keep accessors
@@ -28,9 +28,9 @@ Status: `SPEC` (implementation tasks M1–M9).
 
 ## 3. Turn rotation
 
-- M3.1 `play_action_stack` seeds two `Normal` actions for the start player.
+- M3.1 `prompt_stack` seeds two `Normal` actions for the start player.
 - M3.2 When the stack empties, run monument scoring, then push two `Normal`
-  actions for `current.next(num_players)` and set `player_turn`.
+  actions for `current.next(num_players)` and set `active_seat`.
 - M3.3 After the turn, every active player refreshes to 6 (M3.4).
 - M3.4 Refresh iterates `0..num_players`; a failed draw (empty bag) marks the
   game end (R13.1).
@@ -78,7 +78,7 @@ Status: `SPEC` (implementation tasks M1–M9).
 
 ## 8. Backwards compatibility
 
-- M8.1 Existing tests constructing `TnEGame::new()` MUST keep working; default
+- M8.1 Existing tests constructing `Match::new()` MUST keep working; default
   `num_players = 2`, `start_player = P1`.
 - M8.2 Serialised JSON from the 2-player era MAY be read (serde defaults for new
   fields).

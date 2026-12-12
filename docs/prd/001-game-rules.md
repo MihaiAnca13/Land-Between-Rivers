@@ -24,7 +24,7 @@ FAQ wins. This document is written as testable requirements.
   one cube per treasure, applied greedily.
 - R2.3 A player's score is the value of their **fewest-points colour** after
   all treasures are assigned (rulebook Goal, §Victory Points).
-- R2.4 `calculate_score` MUST minimise colour score after optimally assigning
+- R2.4 `total_score` MUST minimise colour score after optimally assigning
   each treasure to the then-lowest colour. (Current impl matches; keep.)
 
 ## 3. Turn structure
@@ -91,7 +91,7 @@ FAQ wins. This document is written as testable requirements.
 - R8.4 If the tile joins two kingdoms: place a unification tile, then resolve
   **conflicts between leaders of the same colour** (§9). No point for the tile
   itself.
-- R8.5 `can_place_tile` / `nearby_kingdom_count` MUST gate legality (R8.1,
+- R8.5 `can_place_tile` / `kingdoms_near_count` MUST gate legality (R8.1,
   R8.2).
 
 ## 9. War (external conflict)

@@ -1,46 +1,45 @@
-use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
 
-use crate::game::{Action, Error, Player, TnEGame};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::game::{Action, Error, Player, Match};
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct HistoryBuffer {
-    pub history: Vec<TnEGame>,
+pub struct Timeline {
+    pub history: Vec<Match>,
 }
 
-impl HistoryBuffer {
+impl Timeline {
     pub fn new() -> Self {
         Self {
-            history: vec![TnEGame::new()],
+            history: vec![Match::new()],
         }
     }
 
-    pub fn push(&mut self, game: TnEGame) {
+    pub fn push(&mut self, game: Match) {
         self.history.push(game);
     }
 
-    pub fn process(&mut self, action: Action) -> Result<(), Error> {
-        let mut game = self.history.last().cloned().unwrap();
-        game.process(action)?;
-        self.push(game);
+    pub fn try_step(&mut self, action: Action) -> Result<(), Error> {
+        let mut next = self.history.last().cloned().unwrap();
+        next.try_step(action)?;
+        self.push(next);
         Ok(())
     }
 
     pub fn save(&self, path: &str) -> Result<(), std::io::Error> {
-        let file = std::fs::File::create(path)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &self.history)?;
-        Ok(())
+        write_json(path, &self.history)
     }
 
     #[cfg(feature = "game")]
     pub fn load(path: &str) -> Result<Self, std::io::Error> {
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
-        let history = serde_json::from_reader(reader)?;
-        Ok(Self { history })
+        Ok(Self {
+            history: read_json(path)?,
+        })
     }
 
-    pub fn last_mut(&mut self) -> &mut TnEGame {
+    pub fn last_mut(&mut self) -> &mut Match {
         self.history.last_mut().unwrap()
     }
 }
@@ -49,12 +48,12 @@ impl HistoryBuffer {
 ///
 /// The action log says what was played but not what the UI was showing or which
 /// decision the engine was waiting on, so a stuck position is hard to reproduce
-/// after the fact. A dump captures the whole `TnEGame` plus the interactive
+/// after the fact. A dump captures the whole `Match` plus the interactive
 /// state — whose seat, which mode is armed, what is selected — so it can be
 /// reloaded headlessly with `inspect <file>`.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct GameDump {
-    pub game: TnEGame,
+pub struct SaveFile {
+    pub game: Match,
     pub human_seat: Player,
     #[serde(default)]
     pub self_play: bool,
@@ -70,20 +69,25 @@ pub struct GameDump {
     pub note: String,
 }
 
-impl GameDump {
+impl SaveFile {
     #[cfg(feature = "game")]
     pub fn save(&self, path: &str) -> Result<(), std::io::Error> {
-        let file = std::fs::File::create(path)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, self)?;
-        Ok(())
+        write_json(path, self)
     }
 
     pub fn load(path: &str) -> Result<Self, std::io::Error> {
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
-        Ok(serde_json::from_reader(reader)?)
+        read_json(path)
     }
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &str, value: &T) -> Result<(), std::io::Error> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    Ok(())
+}
+
+fn read_json<T: DeserializeOwned>(path: &str) -> Result<T, std::io::Error> {
+    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }
 
 #[cfg(test)]
@@ -97,9 +101,9 @@ mod dump_tests {
     #[test]
     fn dump_round_trips() {
         let game = MapSpec::default_map().start_game(4, 1234);
-        let dump = GameDump {
+        let dump = SaveFile {
             game: game.clone(),
-            human_seat: crate::game::Player::Player2,
+            human_seat: Player::Player2,
             self_play: false,
             swap_mode: false,
             catastrophe_mode: false,
@@ -108,9 +112,9 @@ mod dump_tests {
             note: "test".to_string(),
         };
         let json = serde_json::to_string(&dump).unwrap();
-        let back: GameDump = serde_json::from_str(&json).unwrap();
+        let back: SaveFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back.game, game);
-        assert_eq!(back.human_seat, crate::game::Player::Player2);
+        assert_eq!(back.human_seat, Player::Player2);
         assert_eq!(back.pending_support, Some(2));
         assert_eq!(back.selected.as_deref(), Some("leader Blue"));
     }

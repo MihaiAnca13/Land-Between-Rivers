@@ -55,7 +55,7 @@ vector.
 
 **The tree survives between plies.** A fresh tree per move throws away every
 simulation spent on the part of the position that has not changed. The retained
-subtree is reused when `TnEGame::identity_hash` — which covers *every* field
+subtree is reused when `Match::identity_hash` — which covers *every* field
 that can affect future play, unlike the leaner search hash — matches, which
 happens on the second action of a seat's own turn. `tree_reuse_agrees_with_a_fresh_search`
 pins this: reuse must not change the chosen move.

@@ -15,7 +15,7 @@
 //! The generated sequence depends only on `seed`.
 
 use crate::game::RIVER as DEFAULT_RIVER;
-use crate::game::{Bitboard, Board, Player, Pos, Rng, TnEGame, H, W};
+use crate::game::{Bitboard, Board, Player, Pos, Rng, Match, H, W};
 use crate::pos;
 use serde::{Deserialize, Serialize};
 
@@ -56,14 +56,14 @@ impl MapSpec {
         Board::from_layout(self.river, self.temples, self.width, self.height)
     }
 
-    pub fn start_game(&self, num_players: u8, seed: u64) -> TnEGame {
-        TnEGame::with_map(self.to_board(), num_players, seed)
+    pub fn start_game(&self, num_players: u8, seed: u64) -> Match {
+        Match::with_map(self.to_board(), num_players, seed)
     }
 
     /// Start with a forced first player. Same bag and tile order as
     /// `start_game` with the same seed.
-    pub fn start_game_start(&self, num_players: u8, seed: u64, start: Player) -> TnEGame {
-        TnEGame::with_map_start(self.to_board(), num_players, seed, start)
+    pub fn start_game_start(&self, num_players: u8, seed: u64, start: Player) -> Match {
+        Match::with_map_start(self.to_board(), num_players, seed, start)
     }
 
     /// The canonical rulebook map (E2).

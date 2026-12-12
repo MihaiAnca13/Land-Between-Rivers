@@ -9,8 +9,8 @@
 //! PRD refs: 003 §4–§7.
 
 use crate::eval::{self, DomainEvaluator};
-use crate::game::{Action, Player, PlayerAction, Rng, TnEGame};
-use crate::solver::TigrisAndEuphrates;
+use crate::game::{Action, Player, Prompt, Rng, Match};
+use crate::solver::SearchGame;
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
 use minimax::{Game, Strategy};
@@ -27,7 +27,7 @@ const TURN_EXTENSION_SLACK: u32 = 32;
 /// pending conflict/treasure/monument resolution. `same_player_continues` is
 /// not enough here — a war hands the action to the defender while the turn
 /// still belongs to the attacker, and that looked like a turn boundary.
-fn turn_continues(state: &TnEGame) -> bool {
+fn turn_continues(state: &Match) -> bool {
     state.turn_in_progress()
 }
 
@@ -66,7 +66,7 @@ pub struct PuctConfig {
     /// Utility squash scale passed to the default domain evaluator (PRD E2).
     pub value_scale: f32,
     /// Leaf-evaluation coefficients. `None` keeps the incumbent
-    /// `PlayerState::get_eval` path exactly as it was; `Some(w)` evaluates
+    /// `SeatState::get_eval` path exactly as it was; `Some(w)` evaluates
     /// leaves with `eval::tuned_value` under `w`, which is what the tuner
     /// searches over.
     pub leaf_weights: Option<crate::eval::LeafWeights>,
@@ -111,7 +111,7 @@ struct RootInfo {
 }
 
 struct Node {
-    state: TnEGame,
+    state: Match,
     actor: Player,
     actions: Vec<Action>,
     priors: Vec<f32>,
@@ -131,7 +131,7 @@ struct Node {
 const NO_PARENT: usize = usize::MAX;
 
 impl Node {
-    fn new(state: TnEGame, actor: Player, depth: u32, parent: usize, hash: u64) -> Self {
+    fn new(state: Match, actor: Player, depth: u32, parent: usize, hash: u64) -> Self {
         Node {
             state,
             actor,
@@ -152,8 +152,8 @@ impl Node {
     }
 }
 
-fn state_hash(state: &TnEGame) -> u64 {
-    <TigrisAndEuphrates as Game>::zobrist_hash(state)
+fn state_hash(state: &Match) -> u64 {
+    <SearchGame as Game>::zobrist_hash(state)
 }
 
 /// PUCT search agent.
@@ -197,7 +197,7 @@ impl Puct {
     }
 
     /// Diagnostic: run the search and return the top root actions by mean value.
-    pub fn root_debug(&mut self, state: &TnEGame, top: usize) -> Vec<(Action, u32, f32, f32)> {
+    pub fn root_debug(&mut self, state: &Match, top: usize) -> Vec<(Action, u32, f32, f32)> {
         match self.run(state.clone()) {
             Some(info) => {
                 let mut idx: Vec<usize> = (0..info.actions.len()).collect();
@@ -215,11 +215,11 @@ impl Puct {
         }
     }
 
-    fn terminal(&self, state: &TnEGame) -> bool {
+    fn terminal(&self, state: &Match) -> bool {
         state.state.is_empty()
     }
 
-    fn leaf_value(&self, state: &TnEGame) -> [f32; 4] {
+    fn leaf_value(&self, state: &Match) -> [f32; 4] {
         if self.terminal(state) {
             DomainEvaluator::terminal_vector(state)
         } else {
@@ -389,7 +389,7 @@ impl Puct {
                 let action = arena[node_idx].actions[slot];
                 let depth = arena[node_idx].depth + 1;
                 let mut child_state = arena[node_idx].state.clone();
-                let ok = child_state.process(action).is_ok();
+                let ok = child_state.try_step(action).is_ok();
                 let actor = if ok {
                     child_state.next_player()
                 } else {
@@ -466,7 +466,7 @@ impl Puct {
         depth
     }
 
-    fn rollout(&mut self, mut state: TnEGame) -> [f32; 4] {
+    fn rollout(&mut self, mut state: Match) -> [f32; 4] {
         let target = self.config.depth_cap.max(1);
         let ceiling = target.saturating_add(TURN_EXTENSION_SLACK);
         let mut plies = 0u32;
@@ -495,7 +495,7 @@ impl Puct {
                     break;
                 }
             }
-            if state.process(actions[pick]).is_err() {
+            if state.try_step(actions[pick]).is_err() {
                 break;
             }
             plies += 1;
@@ -526,7 +526,7 @@ impl Puct {
         }
     }
 
-    fn run(&mut self, root: TnEGame) -> Option<RootInfo> {
+    fn run(&mut self, root: Match) -> Option<RootInfo> {
         let start = Instant::now();
         self.rng = Rng::new(self.seed); // deterministic fixed-simulation mode
         let actor = root.next_player();
@@ -592,7 +592,7 @@ impl Puct {
 
     /// Pick the best root child for the *real* game, avoiding states already
     /// seen in this game (repetition avoidance).
-    fn pick(&self, info: &RootInfo, state: &TnEGame) -> Option<Action> {
+    fn pick(&self, info: &RootInfo, state: &Match) -> Option<Action> {
         let n = info.actions.len();
         if n == 0 {
             return None;
@@ -624,7 +624,7 @@ impl Puct {
         // First non-repeating candidate.
         for &i in &order {
             let mut child = state.clone();
-            if child.process(info.actions[i]).is_err() {
+            if child.try_step(info.actions[i]).is_err() {
                 continue;
             }
             let h = state_hash(&child);
@@ -648,11 +648,11 @@ fn ancestor_has_hash(arena: &[Node], node_idx: usize, hash: u64) -> bool {
     false
 }
 
-impl Strategy<TigrisAndEuphrates> for Puct {
+impl Strategy<SearchGame> for Puct {
     fn choose_move(
         &mut self,
-        state: &<TigrisAndEuphrates as Game>::S,
-    ) -> Option<<TigrisAndEuphrates as Game>::M> {
+        state: &<SearchGame as Game>::S,
+    ) -> Option<<SearchGame as Game>::M> {
         if state.state.is_empty() {
             return None;
         }
@@ -669,17 +669,17 @@ impl Strategy<TigrisAndEuphrates> for Puct {
 }
 
 /// Deterministic legal-action generation for the agent.
-pub fn legal_actions(state: &TnEGame) -> Vec<Action> {
+pub fn legal_actions(state: &Match) -> Vec<Action> {
     let pa = state.next_action();
     let mut actions = match pa {
-        PlayerAction::Normal => {
+        Prompt::Normal => {
             let mut v = pa.generate_moves(state);
             let ps = state.players.get(state.next_player());
             for t in [
-                crate::game::TileType::Red,
-                crate::game::TileType::Black,
-                crate::game::TileType::Green,
-                crate::game::TileType::Blue,
+                crate::game::TileKind::Red,
+                crate::game::TileKind::Black,
+                crate::game::TileKind::Green,
+                crate::game::TileKind::Blue,
             ] {
                 let have = ps.get_hand(t);
                 if have > 0 {
@@ -696,14 +696,14 @@ pub fn legal_actions(state: &TnEGame) -> Vec<Action> {
     // Drop candidates the rules engine would reject, so the search never treats
     // an illegal move as a silent no-op.
     //
-    // The kingdom count is computed ONCE here. `validate_action` derives it from
+    // The kingdom count is computed ONCE here. `check_action` derives it from
     // a full-board flood fill over every leader, and validating ~200 candidate
     // moves one at a time meant ~200 identical board-wide computations per tree
     // expansion — by far the hottest thing in the search.
     let gs = state.next_state();
     if !actions.is_empty() {
-        let kingdom_count = state.board.nearby_kingdom_count();
-        actions.retain(|a| state.validate_action_with(*a, gs, &kingdom_count).is_ok());
+        let kingdom_count = state.board.kingdoms_near_count();
+        actions.retain(|a| state.check_action_with(*a, gs, &kingdom_count).is_ok());
     }
     // `sort_by_key` recomputes the key on every comparison — and the key builds
     // a `Factor` and hashes it. For ~250 actions that is thousands of redundant

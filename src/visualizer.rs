@@ -1,11 +1,11 @@
 use crate::az::{AzAgent, AzConfig};
-use crate::history::GameDump;
+use crate::history::SaveFile;
 use crate::nn::Net;
 use macroquad::{miniquad::conf::Icon, prelude::*};
 use std::time::Instant;
 
 use crate::game::{
-    Action, Bitboard, Leader, MonumentType, Player, PlayerAction, Pos, TileType, Tiles, TnEGame, H,
+    Action, Bitboard, Leader, MonumentKind, Player, Prompt, Pos, TileKind, Tiles, Match, H,
     RIVER, W,
 };
 use crate::pos;
@@ -27,6 +27,14 @@ const LOGICAL_GRID_START_X: f32 = 17. * SCALE;
 // logical size of the screen
 const LOGICAL_W: f32 = 240. * SCALE;
 const LOGICAL_H: f32 = 160. * SCALE;
+
+/// The gold used for panel rules, frames and outlines.
+const RULE_GOLD: Color = Color {
+    r: 0.85,
+    g: 0.72,
+    b: 0.35,
+    a: 0.9,
+};
 
 // draw the hand at the right side of the screen
 const HAND_X: f32 = 226. * SCALE;
@@ -67,9 +75,24 @@ fn logical_to_grid(pos: Vec2) -> Pos {
     }
 }
 
-// if mouse is in the one of the grid cells
+/// Every board square in row-major order, the order the board is painted in.
+fn board_squares() -> impl Iterator<Item = Pos> {
+    (0..H).flat_map(|x| (0..W).map(move |y| pos!(x as u8, y as u8)))
+}
+
+/// Whether `pos` falls on the tile drawn at `tile` (both logical units).
 fn in_tile(pos: Vec2, tile: Vec2) -> bool {
-    pos.x >= tile.x && pos.x <= tile.x + TILE_W && pos.y >= tile.y && pos.y <= tile.y + TILE_W
+    in_rect(pos.x, pos.y, tile.x, tile.y, TILE_W, TILE_W)
+}
+
+/// Inclusive point-in-rectangle test.
+fn in_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+fn clicked_in(x: f32, y: f32, w: f32, h: f32) -> bool {
+    let (mx, my) = mouse_position();
+    is_mouse_button_pressed(MouseButton::Left) && in_rect(mx, my, x, y, w, h)
 }
 
 /// The four seat marks on the leader pieces (rows of `assets/leaders.png`).
@@ -114,7 +137,7 @@ impl SeatMark {
 /// Which seat mark each chair uses.
 ///
 /// The mark used to be fixed to the seat index, which is why changing it had
-/// no effect. Keeping the mapping here (rather than in `TnEGame`) leaves the
+/// no effect. Keeping the mapping here (rather than in `Match`) leaves the
 /// engine, serialization and search untouched by a purely visual choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SeatMarks([SeatMark; 4]);
@@ -179,38 +202,14 @@ impl Textures {
             .await
             .unwrap()
             .get_texture_data();
-        macro_rules! tile_img {
-            ($i:expr) => {{
-                let t = Texture2D::from_image(&tiles.sub_image(Rect {
-                    x: 96. * $i,
-                    y: 0.,
-                    w: 96.,
-                    h: 104.,
-                }));
-                t.set_filter(FilterMode::Nearest);
-                t
-            }};
-        }
-        macro_rules! sheet_img {
-            ($f:expr, $i:expr, $h:expr, $w:expr) => {{
-                let t = Texture2D::from_image(&$f.sub_image(Rect {
-                    x: $w * $i,
-                    y: 0.,
-                    w: $w,
-                    h: $h,
-                }));
-                t.set_filter(FilterMode::Nearest);
-                t
-            }};
-        }
-
-        let unification = tile_img!(0.);
-        let treasure = tile_img!(2.);
-        let t_red = tile_img!(1.);
-        let t_blue = tile_img!(3.);
-        let t_black = tile_img!(4.);
-        let t_green = tile_img!(5.);
-        let catastrophe = tile_img!(6.);
+        let tile = |index: f32| sprite(&tiles, index, 96., 104.);
+        let unification = tile(0.);
+        let treasure = tile(2.);
+        let t_red = tile(1.);
+        let t_blue = tile(3.);
+        let t_black = tile(4.);
+        let t_green = tile(5.);
+        let catastrophe = tile(6.);
 
         // Leaders come from a separate high-resolution sheet: 4 dynasties
         // (rows: eye, wings, vase, lion) by 4 leader colours (cols: blue,
@@ -222,14 +221,14 @@ impl Textures {
         let mut leaders = Vec::with_capacity(16);
         for row in 0..4u8 {
             for col in 0..4u8 {
-                let t = Texture2D::from_image(&leader_img.sub_image(Rect {
+                let texture = Texture2D::from_image(&leader_img.sub_image(Rect {
                     x: 96. * col as f32,
                     y: 96. * row as f32,
                     w: 96.,
                     h: 96.,
                 }));
-                t.set_filter(FilterMode::Linear);
-                leaders.push(t);
+                texture.set_filter(FilterMode::Linear);
+                leaders.push(texture);
             }
         }
 
@@ -242,12 +241,13 @@ impl Textures {
             .await
             .unwrap()
             .get_texture_data();
-        let monument_red_blue = sheet_img!(monuments, 0., 208., 208.);
-        let monument_black_green = sheet_img!(monuments, 1., 208., 208.);
-        let monument_black_blue = sheet_img!(monuments, 2., 208., 208.);
-        let monument_black_red = sheet_img!(monuments, 3., 208., 208.);
-        let monument_green_blue = sheet_img!(monuments, 4., 208., 208.);
-        let monument_red_green = sheet_img!(monuments, 5., 208., 208.);
+        let monument = |index: f32| sprite(&monuments, index, 208., 208.);
+        let monument_red_blue = monument(0.);
+        let monument_black_green = monument(1.);
+        let monument_black_blue = monument(2.);
+        let monument_black_red = monument(3.);
+        let monument_green_blue = monument(4.);
+        let monument_red_green = monument(5.);
 
         Self {
             monument_red_blue,
@@ -292,150 +292,73 @@ impl Textures {
     }
 
     fn draw_leader_logical(&self, leader: Leader, player: Player, pos: Vec2) {
-        if let Some(t) = self.leader_texture(leader, player) {
-            self.draw_leader_at_logical(t, pos);
+        if let Some(texture) = self.leader_texture(leader, player) {
+            Self::draw_leader_at_logical(texture, pos);
         }
     }
 
     /// Leaders are square disks, centred in the (taller) cell.
-    fn draw_leader_at_logical(&self, texture: Texture2D, pos: Vec2) {
-        let pos = logical_to_physical(
-            pos - Vec2 {
-                x: 0.,
-                y: SCALE * 0.5,
-            },
-        );
-        let size = logical_to_physical(Vec2 {
-            x: TILE_W,
-            y: TILE_W,
-        });
-        draw_texture_ex(
-            texture,
-            pos.x,
-            pos.y,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(size),
-                ..Default::default()
-            },
-        )
+    fn draw_leader_at_logical(texture: Texture2D, pos: Vec2) {
+        draw_logical(texture, pos - vec2(0., SCALE * 0.5), vec2(TILE_W, TILE_W));
     }
 
-    fn draw_leader_at_grid(&self, leader: Leader, player: Player, pos: Pos) {
-        if let Some(t) = self.leader_texture(leader, player) {
-            self.draw_leader_at_logical(t, grid_to_logical(pos));
+    fn draw_tile_logical(&self, tile_type: TileKind, pos: Vec2) {
+        if let Some(texture) = self.tile_texture(tile_type) {
+            Self::draw_texture_at_logical(texture, pos)
         }
     }
 
-    fn draw_tile_logical(&self, tile_type: TileType, pos: Vec2) {
-        let texture = match tile_type {
-            TileType::Red => Some(self.t_red),
-            TileType::Blue => Some(self.t_blue),
-            TileType::Black => Some(self.t_black),
-            TileType::Green => Some(self.t_green),
-            _ => None,
-        };
-        if let Some(t) = texture {
-            self.draw_texture_at_logical(t, pos)
+    fn tile_texture(&self, tile_type: TileKind) -> Option<Texture2D> {
+        match tile_type {
+            TileKind::Red => Some(self.t_red),
+            TileKind::Blue => Some(self.t_blue),
+            TileKind::Black => Some(self.t_black),
+            TileKind::Green => Some(self.t_green),
+            TileKind::Empty => None,
         }
     }
 
-    fn draw_texture_at_logical(&self, texture: Texture2D, pos: Vec2) {
-        let pos = logical_to_physical(pos - Vec2 { x: 0., y: SCALE });
-        let size = logical_to_physical(Vec2 {
-            x: TILE_W,
-            y: TILE_H,
-        });
-        draw_texture_ex(
-            texture,
-            pos.x,
-            pos.y,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(size),
-                ..Default::default()
-            },
-        )
+    fn draw_texture_at_logical(texture: Texture2D, pos: Vec2) {
+        draw_logical(texture, pos - vec2(0., SCALE), vec2(TILE_W, TILE_H));
     }
 
     fn draw_texture_at_grid(&self, texture: Texture2D, pos: Pos) {
-        let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
-        let size = logical_to_physical(Vec2 {
-            x: TILE_W,
-            y: TILE_H,
-        });
-        draw_texture_ex(
-            texture,
-            pos.x,
-            pos.y,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(size.into()),
-                ..Default::default()
-            },
-        )
+        Self::draw_texture_at_logical(texture, grid_to_logical(pos));
     }
 
-    fn monument_texture(&self, m: MonumentType) -> Texture2D {
+    fn monument_texture(&self, m: MonumentKind) -> Texture2D {
         match m {
-            MonumentType::RedBlue => self.monument_red_blue,
-            MonumentType::BlackGreen => self.monument_black_green,
-            MonumentType::BlackBlue => self.monument_black_blue,
-            MonumentType::BlackRed => self.monument_black_red,
-            MonumentType::GreenBlue => self.monument_green_blue,
-            MonumentType::RedGreen => self.monument_red_green,
+            MonumentKind::RedBlue => self.monument_red_blue,
+            MonumentKind::BlackGreen => self.monument_black_green,
+            MonumentKind::BlackBlue => self.monument_black_blue,
+            MonumentKind::BlackRed => self.monument_black_red,
+            MonumentKind::GreenBlue => self.monument_green_blue,
+            MonumentKind::RedGreen => self.monument_red_green,
         }
     }
 
     /// The tile / monument / treasure art on a square, without any leader.
-    fn draw_tile(&self, game: &TnEGame, pos: Pos) {
+    fn draw_tile(&self, game: &Match, pos: Pos) {
         if game.board.get_monument(pos) {
-            let Some(m) = game.monuments.iter().find(|m| m.pos_top_left == pos) else {
-                return;
-            };
-            let texture = match m.monument_type {
-                MonumentType::RedBlue => self.monument_red_blue,
-                MonumentType::BlackGreen => self.monument_black_green,
-                MonumentType::BlackBlue => self.monument_black_blue,
-                MonumentType::BlackRed => self.monument_black_red,
-                MonumentType::GreenBlue => self.monument_green_blue,
-                MonumentType::RedGreen => self.monument_red_green,
-            };
-
-            let pos = logical_to_physical(grid_to_logical(pos) - Vec2 { x: 0., y: SCALE });
-            let size = logical_to_physical(Vec2 {
-                x: 25. * SCALE,
-                y: 24. * SCALE,
-            });
-            draw_texture_ex(
-                texture,
-                pos.x,
-                pos.y,
-                WHITE,
-                DrawTextureParams {
-                    dest_size: Some(size.into()),
-                    ..Default::default()
-                },
-            );
+            // A monument covers a 2x2 block; it is drawn once, from its top-left.
+            if let Some(m) = game.monuments.iter().find(|m| m.pos_top_left == pos) {
+                draw_logical(
+                    self.monument_texture(m.monument_type),
+                    grid_to_logical(pos) - vec2(0., SCALE),
+                    vec2(25. * SCALE, 24. * SCALE),
+                );
+            }
             return;
         }
-        if game.board.get_catastrophe(pos) {
-            self.draw_texture_at_grid(self.catastrophe, pos);
-            return;
-        }
-        let tile = if game.board.get_treasure(pos) {
+        let texture = if game.board.get_catastrophe(pos) {
+            Some(self.catastrophe)
+        } else if game.board.get_treasure(pos) {
             Some(self.treasure)
         } else {
-            match game.board.get_tile_type(pos) {
-                TileType::Red => Some(self.t_red),
-                TileType::Blue => Some(self.t_blue),
-                TileType::Black => Some(self.t_black),
-                TileType::Green => Some(self.t_green),
-                _ => None,
-            }
+            self.tile_texture(game.board.get_tile_type(pos))
         };
-        if let Some(t) = tile {
-            self.draw_texture_at_grid(t, pos);
+        if let Some(texture) = texture {
+            self.draw_texture_at_grid(texture, pos);
         }
     }
 
@@ -444,11 +367,48 @@ impl Textures {
     /// Drawn separately from the tiles so the conflict warning can sit between
     /// the two: the warning tile is opaque (it replaces the square's colour), so
     /// it must go *under* the piece, while the war ring goes *over* it.
-    fn draw_leader(&self, game: &TnEGame, pos: Pos) {
-        if game.board.get_leader(pos) != Leader::None {
-            self.draw_leader_at_grid(game.board.get_leader(pos), game.board.get_player(pos), pos);
+    fn draw_leader(&self, game: &Match, pos: Pos) {
+        if let Some(texture) =
+            self.leader_texture(game.board.get_leader(pos), game.board.get_player(pos))
+        {
+            Self::draw_leader_at_logical(texture, grid_to_logical(pos));
         }
     }
+}
+
+/// Cut sprite `index` out of a horizontal strip of `width` x `height` frames.
+fn sprite(sheet: &Image, index: f32, width: f32, height: f32) -> Texture2D {
+    let texture = Texture2D::from_image(&sheet.sub_image(Rect {
+        x: width * index,
+        y: 0.,
+        w: width,
+        h: height,
+    }));
+    texture.set_filter(FilterMode::Nearest);
+    texture
+}
+
+/// Draw `texture` stretched to `size` at `top_left`, both in screen pixels.
+fn draw_stretched(texture: Texture2D, top_left: Vec2, size: Vec2) {
+    draw_texture_ex(
+        texture,
+        top_left.x,
+        top_left.y,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(size),
+            ..Default::default()
+        },
+    );
+}
+
+/// [`draw_stretched`] with position and size given in logical canvas units.
+fn draw_logical(texture: Texture2D, top_left: Vec2, size: Vec2) {
+    draw_stretched(
+        texture,
+        logical_to_physical(top_left),
+        logical_to_physical(size),
+    );
 }
 
 /// The board background is 240x160, the original Gameboy canvas: a grid of
@@ -607,7 +567,7 @@ fn board_texture(base: &Image, river: &Bitboard, width: u8, height: u8) -> Textu
 
 struct GameUIState {
     textures: Textures,
-    selected: Option<Result<TileType, Leader>>,
+    selected: Option<Result<TileKind, Leader>>,
     map: Texture2D,
     /// The shipped board art, kept so the background can be repainted when the
     /// player picks another map.
@@ -622,7 +582,7 @@ struct GameUIState {
 }
 
 impl GameUIState {
-    async fn new(game: &TnEGame) -> Self {
+    async fn new(game: &Match) -> Self {
         let textures = Textures::new(SeatMarks::identity()).await;
         let map_base = load_texture("assets/map.png")
             .await
@@ -661,115 +621,93 @@ impl GameUIState {
 
     fn get_hand(
         &self,
-        game: &TnEGame,
+        game: &Match,
         include_tiles: bool,
-    ) -> Vec<(Result<TileType, Leader>, Vec2)> {
-        let mut ret = vec![];
+    ) -> Vec<(Result<TileKind, Leader>, Vec2)> {
         let player = game.players.get(game.next_player());
-        let hand = player.hand_to_vec();
-        let mut i = 0;
-        if include_tiles {
-            for t in hand.iter() {
-                let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
-                ret.push((Ok(*t), pos));
-                i += 1;
-            }
-        }
+        let tiles = include_tiles
+            .then(|| player.hand_to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(Ok);
         // Off-board leaders stay visible even when the seat's tiles are hidden:
         // they are public information and are needed to plan a turn.
-        for leader in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black].iter() {
-            if player.get_leader(*leader).is_none() {
-                let pos = vec2(HAND_X, HAND_Y + i as f32 * (TILE_H + 2. * SCALE));
-                ret.push((Err(*leader), pos));
-                i += 1;
-            }
-        }
-
-        ret
+        let leaders = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black]
+            .into_iter()
+            .filter(|leader| player.get_leader(*leader).is_none())
+            .map(Err);
+        tiles
+            .chain(leaders)
+            .enumerate()
+            .map(|(row, piece)| {
+                (
+                    piece,
+                    vec2(HAND_X, HAND_Y + row as f32 * (TILE_H + 2. * SCALE)),
+                )
+            })
+            .collect()
     }
 
-    fn draw_hand(&self, game: &TnEGame) {
+    fn draw_hand(&self, game: &Match) {
         let owner = game.next_player();
         // Hide an opponent's tiles while it is their turn, unless the player
         // asked to see other seats' hands. Their off-board leaders stay.
         let show_tiles = self.opponents_visible() || owner == self.human_seat;
-        for (ty, pos) in self.get_hand(game, show_tiles) {
-            match ty {
-                Result::Ok(t) => self.textures.draw_tile_logical(t, pos),
-                Result::Err(l) => self.textures.draw_leader_logical(l, owner, pos),
+        for (piece, pos) in self.get_hand(game, show_tiles) {
+            match piece {
+                Ok(tile) => self.textures.draw_tile_logical(tile, pos),
+                Err(leader) => self.textures.draw_leader_logical(leader, owner, pos),
             }
         }
     }
 
     fn draw_map(&self) {
-        // draw the map
-        draw_texture_ex(
+        draw_stretched(
             self.map,
-            0.,
-            0.,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(screen_width(), screen_height() - BAR_H)),
-                ..Default::default()
-            },
+            Vec2::ZERO,
+            vec2(screen_width(), screen_height() - BAR_H),
         );
     }
 
-    fn draw(&self, game: &TnEGame) {
+    fn draw(&self, game: &Match) {
         self.draw_map();
 
-        // draw unification tile (under the pieces)
-        if let Some(unification_tile_pos) = game
-            .external_conflict
-            .as_ref()
-            .map(|i| i.unification_tile_pos)
-        {
-            self.textures
-                .draw_texture_at_grid(self.textures.unification, unification_tile_pos);
+        let textures = &self.textures;
+        // The unification tile goes under the pieces.
+        if let Some(conflict) = game.pending_wars.as_ref() {
+            textures.draw_texture_at_grid(textures.unification, conflict.unification_tile_pos);
         }
 
-        // draw the tiles (no leaders yet)
-        for x in 0..H {
-            for y in 0..W {
-                self.textures.draw_tile(game, pos!(x as u8, y as u8));
-            }
+        for pos in board_squares() {
+            textures.draw_tile(game, pos);
         }
 
         // Internal-conflict warnings sit between the tiles and the pieces: the
         // warning is an opaque tile that replaces the square's colour, so it
         // must be drawn over the tile but under the leader standing on it.
-        if let Some(conflict) = game.internal_conflict.as_ref() {
-            self.textures
-                .draw_texture_at_grid(self.textures.warning, conflict.attacker_pos);
-            self.textures
-                .draw_texture_at_grid(self.textures.warning, conflict.defender_pos);
+        if let Some(conflict) = game.pending_revolt.as_ref() {
+            textures.draw_texture_at_grid(textures.warning, conflict.attacker_pos);
+            textures.draw_texture_at_grid(textures.warning, conflict.defender_pos);
         }
 
-        // draw the leaders on top of the tiles and warnings
-        for x in 0..H {
-            for y in 0..W {
-                self.textures.draw_leader(game, pos!(x as u8, y as u8));
-            }
+        for pos in board_squares() {
+            textures.draw_leader(game, pos);
         }
 
-        // draw external conflict, a ring around leaders
-        //
-        // Every leader in every live conflict is circled, not just the active
+        // Ring every leader in every live conflict is circled, not just the active
         // player's. A war is between two *other* seats often enough — the active
         // player places the joining tile — and circling only the seated
         // player's leaders made those conflicts invisible on the board. The ring
         // goes over the pieces: the leader disks are opaque, so a ring drawn
         // first would be hidden.
         for pos in conflict_leader_positions(game) {
-            self.textures
-                .draw_texture_at_grid(self.textures.circle, pos);
+            textures.draw_texture_at_grid(textures.circle, pos);
         }
 
-        // if we can take treasure, draw treasure tiles
-        if let PlayerAction::TakeTreasure(ts) = game.next_action() {
-            for t in ts {
-                self.textures
-                    .draw_texture_at_grid(self.textures.treasure, t);
+        // Highlight the treasures that may be taken.
+        if let Prompt::TakeTreasure(treasures) = game.next_action() {
+            for pos in treasures {
+                textures.draw_texture_at_grid(textures.treasure, pos);
             }
         }
 
@@ -777,12 +715,9 @@ impl GameUIState {
         // rather than as a second copy of the piece following the cursor.
         if let Some(Err(leader)) = self.selected {
             if let Some(from) = game.players.get(game.next_player()).get_leader(leader) {
-                let p = logical_to_physical(grid_to_logical(from) - Vec2 { x: 0., y: SCALE });
-                let size = logical_to_physical(Vec2 {
-                    x: TILE_W,
-                    y: TILE_H,
-                });
-                draw_rectangle_lines(p.x, p.y, size.x, size.y, 2.0, YELLOW);
+                let corner = logical_to_physical(grid_to_logical(from) - vec2(0., SCALE));
+                let size = logical_to_physical(vec2(TILE_W, TILE_H));
+                draw_rectangle_lines(corner.x, corner.y, size.x, size.y, 2.0, YELLOW);
             }
         }
 
@@ -797,17 +732,14 @@ impl GameUIState {
     /// the six monuments — there is no reference on the board for a monument
     /// that has not been built. This shows the artwork for each option, the
     /// number that selects it, and its colours.
-    fn draw_monument_choice(&self, game: &TnEGame) {
+    fn draw_monument_choice(&self, game: &Match) {
         let options = monument_options(game);
         if options.is_empty() {
             return;
         }
         let sw = screen_width();
-        let sh = screen_height();
         let h = MONUMENT_PANEL_H;
-        let top = sh - BAR_H - h;
-        draw_rectangle(0.0, top, sw, h, Color::new(0.10, 0.07, 0.05, 0.95));
-        draw_line(0.0, top, sw, top, 1.5, Color::new(0.85, 0.72, 0.35, 0.9));
+        let top = draw_panel_above_bar(h);
         draw_text(
             "2x2 formed — press a number to build, or N to decline",
             12.0,
@@ -818,25 +750,16 @@ impl GameUIState {
 
         let cell_w = (sw - 24.0) / options.len() as f32;
         let size = h - 28.0;
-        for (i, (label, m)) in options.iter().enumerate() {
+        for (i, (label, monument)) in options.iter().enumerate() {
             let x = 12.0 + i as f32 * cell_w;
-            let tex = self.textures.monument_texture(*m);
-            draw_texture_ex(
-                tex,
-                x,
-                top + 22.0,
-                WHITE,
-                DrawTextureParams {
-                    dest_size: Some(vec2(size, size)),
-                    ..Default::default()
-                },
-            );
+            let texture = self.textures.monument_texture(*monument);
+            draw_stretched(texture, vec2(x, top + 22.0), vec2(size, size));
             draw_text(label, x + size + 6.0, top + 22.0 + size * 0.7, 15.0, WHITE);
         }
     }
 }
 
-async fn run_history(history: Vec<TnEGame>) {
+async fn run_history(history: Vec<Match>) {
     let ui = GameUIState::new(&history[0]).await;
     let mut i = history.len() - 1;
     loop {
@@ -883,7 +806,6 @@ async fn player_setup(
         ui.draw_map();
         let sw = screen_width();
         let sh = screen_height();
-        let (mx, my) = mouse_position();
         draw_rectangle(0., 0., sw, sh, Color::new(0.05, 0.04, 0.03, 0.72));
 
         let title = "PLAYER SETUP";
@@ -895,14 +817,7 @@ async fn player_setup(
         let box_h = 40.;
         let box_x = (sw - box_w) / 2.;
         let box_y = 105.;
-        draw_rectangle_lines(
-            box_x,
-            box_y,
-            box_w,
-            box_h,
-            2.,
-            Color::new(0.85, 0.72, 0.35, 0.9),
-        );
+        draw_rectangle_lines(box_x, box_y, box_w, box_h, 2., RULE_GOLD);
         let cursor = if get_time() % 1.0 < 0.5 { "|" } else { " " };
         let (shown, shown_colour) = if name.is_empty() {
             (format!("name{cursor}"), LIGHTGRAY)
@@ -931,17 +846,8 @@ async fn player_setup(
             if selected {
                 draw_rectangle_lines(x - 5., y - 5., icon + 10., icon + 10., 3., YELLOW);
             }
-            if let Some(t) = ui.textures.mark_texture(*mark, Leader::Blue) {
-                draw_texture_ex(
-                    t,
-                    x,
-                    y,
-                    WHITE,
-                    DrawTextureParams {
-                        dest_size: Some(vec2(icon, icon)),
-                        ..Default::default()
-                    },
-                );
+            if let Some(texture) = ui.textures.mark_texture(*mark, Leader::Blue) {
+                draw_stretched(texture, vec2(x, y), vec2(icon, icon));
             }
             let label = mark.name();
             let lw = measure_text(label, None, 20, 1.0).width;
@@ -952,12 +858,7 @@ async fn player_setup(
                 20.,
                 if selected { YELLOW } else { WHITE },
             );
-            if is_mouse_button_pressed(MouseButton::Left)
-                && mx >= x
-                && mx <= x + icon
-                && my >= y
-                && my <= y + icon
-            {
+            if clicked_in(x, y, icon, icon) {
                 chosen = *mark;
             }
         }
@@ -969,16 +870,16 @@ async fn player_setup(
         for m in &maps {
             total += measure_text(&m.name, None, 20, 1.0).width + 30.0;
         }
-        let mut mx0 = (sw - total) / 2.;
+        let mut entry_x = (sw - total) / 2.;
         let map_y = 382.;
-        draw_text(map_label, mx0, map_y + 18., 18., LIGHTGRAY);
-        mx0 += lw + 18.0;
+        draw_text(map_label, entry_x, map_y + 18., 18., LIGHTGRAY);
+        entry_x += lw + 18.0;
         for (i, m) in maps.iter().enumerate() {
             let tw = measure_text(&m.name, None, 20, 1.0).width;
             let selected = i == map_idx;
             if selected {
                 draw_rectangle(
-                    mx0 - 8.,
+                    entry_x - 8.,
                     map_y - 4.,
                     tw + 16.,
                     32.,
@@ -987,20 +888,15 @@ async fn player_setup(
             }
             draw_text(
                 &m.name,
-                mx0,
+                entry_x,
                 map_y + 18.,
                 20.,
                 if selected { YELLOW } else { WHITE },
             );
-            if is_mouse_button_pressed(MouseButton::Left)
-                && mx >= mx0 - 8.
-                && mx <= mx0 + tw + 8.
-                && my >= map_y - 6.
-                && my <= map_y + 30.
-            {
+            if clicked_in(entry_x - 8., map_y - 6., tw + 16., 36.) {
                 map_idx = i;
             }
-            mx0 += tw + 30.0;
+            entry_x += tw + 30.0;
         }
         if map_idx != shown_map {
             shown_map = map_idx;
@@ -1027,7 +923,7 @@ async fn player_setup(
         let cb = 24.;
         let cb_x = (sw - 520.) / 2.;
         let cb_y = 332.;
-        draw_rectangle_lines(cb_x, cb_y, cb, cb, 2., Color::new(0.85, 0.72, 0.35, 0.9));
+        draw_rectangle_lines(cb_x, cb_y, cb, cb, 2., RULE_GOLD);
         if finish_round {
             draw_rectangle(cb_x + 4., cb_y + 4., cb - 8., cb - 8., YELLOW);
         }
@@ -1038,12 +934,7 @@ async fn player_setup(
             18.,
             WHITE,
         );
-        if is_mouse_button_pressed(MouseButton::Left)
-            && mx >= cb_x - 4.
-            && mx <= cb_x + 520.
-            && my >= cb_y - 4.
-            && my <= cb_y + cb + 4.
-        {
+        if clicked_in(cb_x - 4., cb_y - 4., 524., cb + 8.) {
             finish_round = !finish_round;
         }
 
@@ -1091,7 +982,7 @@ async fn player_setup(
 }
 
 async fn run(
-    mut game: TnEGame,
+    mut game: Match,
     self_play: bool,
     human_seat: Player,
     cfg: AzConfig,
@@ -1142,7 +1033,7 @@ async fn run(
     // taken back without restarting. Snapshots are taken at the *start* of a
     // human turn (not before an AI move), so pressing U rewinds the human's own
     // decisions and the opponent does not simply replay the move that was undone.
-    let mut undo: Vec<TnEGame> = Vec::new();
+    let mut undo: Vec<Match> = Vec::new();
     let mut turn_open = false;
     let mut pending: Option<Instant> = None;
     // A war's tile commitment is chosen, not committed on the keypress: digits
@@ -1152,12 +1043,7 @@ async fn run(
     // Tile swap (rulebook L89-90) has no board target, so it needs its own mode:
     // pick how many of each colour to discard, then confirm.
     let mut swap_mode = false;
-    let mut swap_counts = Tiles {
-        red: 0,
-        black: 0,
-        green: 0,
-        blue: 0,
-    };
+    let mut swap_counts = NO_SWAP;
     // Catastrophe placement is the one action with no selectable hand piece:
     // the hand column is already full at six tiles plus four leaders, so the
     // mode itself is the selection. C arms it, a click on a legal square fires
@@ -1209,7 +1095,7 @@ async fn run(
 
         // One snapshot per human turn, taken as the turn opens. The turn may
         // span several sub-actions (war steps, monument, treasure), which is why
-        // this keys off the transition rather than every process() call.
+        // this keys off the transition rather than every try_step() call.
         if my_turn {
             if !turn_open {
                 undo.push(game.clone());
@@ -1221,27 +1107,22 @@ async fn run(
 
         // Decisions that only belong to one sub-state are cleared when the game
         // moves on, so a stale count cannot be carried into the next war.
-        if !matches!(game.next_action(), PlayerAction::AddSupport(_)) {
+        if !matches!(game.next_action(), Prompt::AddSupport(_)) {
             pending_support = None;
         }
-        if swap_mode && !matches!(game.next_action(), PlayerAction::Normal) {
+        if swap_mode && !matches!(game.next_action(), Prompt::Normal) {
             swap_mode = false;
-            swap_counts = Tiles {
-                red: 0,
-                black: 0,
-                green: 0,
-                blue: 0,
-            };
+            swap_counts = NO_SWAP;
         }
         // A catastrophe is a normal-turn action: leaving Normal, or the turn
         // moving on, must not leave the mode armed waiting for someone's click.
-        if !human_turn || !matches!(game.next_action(), PlayerAction::Normal) {
+        if !human_turn || !matches!(game.next_action(), Prompt::Normal) {
             catastrophe_mode = false;
         }
 
         if human_turn {
             match game.next_action() {
-                PlayerAction::SelectLeader { .. } => {
+                Prompt::SelectLeader { .. } => {
                     // War: the active player chooses which colour resolves
                     // first (L66-67). That is a choice of colour, not of
                     // piece, and the chooser may own no leader in the war at
@@ -1250,18 +1131,16 @@ async fn run(
                     // own leader squares, both sides; looking the colour up
                     // among the chooser's pieces (as this did) left those
                     // wars with nothing clickable and the game stuck.
-                    let clickable = war_selectable_leaders(&game);
-                    for (leader, pos) in clickable {
-                        if is_mouse_button_pressed(MouseButton::Left)
-                            && in_tile(mouse_logical, grid_to_logical(pos))
-                        {
-                            process(&mut game, Action::WarSelectLeader(leader));
-                            break;
-                        }
+                    let clicked = is_mouse_button_pressed(MouseButton::Left);
+                    let target = war_selectable_leaders(&game)
+                        .into_iter()
+                        .find(|(_, pos)| clicked && in_tile(mouse_logical, grid_to_logical(*pos)));
+                    if let Some((leader, _)) = target {
+                        try_step(&mut game, Action::WarSelectLeader(leader));
                     }
                 }
 
-                PlayerAction::AddSupport(colour) => {
+                Prompt::AddSupport(colour) => {
                     // A war: choose how many tiles of `colour` to commit, then
                     // confirm. Digits set the pending count (0 is legal); Enter
                     // commits it. A digit on its own used to commit instantly,
@@ -1278,99 +1157,79 @@ async fn run(
                         || is_key_pressed(KeyCode::KpEnter)
                         || is_key_pressed(KeyCode::Space)
                     {
-                        process(&mut game, Action::AddSupport(pending_support.unwrap_or(0)));
+                        try_step(&mut game, Action::AddSupport(pending_support.unwrap_or(0)));
                         pending_support = None;
                     }
                 }
 
-                PlayerAction::BuildMonument(_, avail) => {
+                Prompt::BuildMonument(_, avail) => {
                     // A 2x2 of one colour has formed: build one of the available
                     // monuments, or decline.
                     if let Some(n) = digit_pressed() {
                         if n >= 1 && (n as usize) <= avail.len() {
-                            process(&mut game, Action::BuildMonument(avail[n as usize - 1]));
+                            try_step(&mut game, Action::BuildMonument(avail[n as usize - 1]));
                         }
                     }
                     if is_key_pressed(KeyCode::N) {
-                        process(&mut game, Action::DeclineMonument);
+                        try_step(&mut game, Action::DeclineMonument);
                     }
                 }
 
-                PlayerAction::TakeTreasure(ts) => {
-                    for t in ts {
-                        if logical_to_grid(mouse_logical) == t
+                Prompt::TakeTreasure(treasures) => {
+                    for pos in treasures {
+                        if logical_to_grid(mouse_logical) == pos
                             && is_mouse_button_pressed(MouseButton::Left)
                         {
-                            process(&mut game, Action::TakeTreasure(t));
+                            try_step(&mut game, Action::TakeTreasure(pos));
                         }
                     }
                 }
 
-                PlayerAction::Normal => {
+                Prompt::Normal => {
                     if swap_mode {
                         // Swap mode: digits 1-4 toggle a whole colour in/out,
                         // Enter performs the swap, Esc abandons it.
-                        let ps = game.players.get(game.next_player());
-                        for (d, colour) in [
-                            (1u8, TileType::Red),
-                            (2, TileType::Blue),
-                            (3, TileType::Green),
-                            (4, TileType::Black),
+                        let hand = game.players.get(game.next_player());
+                        for (key, colour) in [
+                            (KeyCode::Key1, TileKind::Red),
+                            (KeyCode::Key2, TileKind::Blue),
+                            (KeyCode::Key3, TileKind::Green),
+                            (KeyCode::Key4, TileKind::Black),
                         ] {
-                            if is_key_pressed(match d {
-                                1 => KeyCode::Key1,
-                                2 => KeyCode::Key2,
-                                3 => KeyCode::Key3,
-                                _ => KeyCode::Key4,
-                            }) {
-                                let have = ps.get_hand(colour);
-                                let field = match colour {
-                                    TileType::Red => &mut swap_counts.red,
-                                    TileType::Blue => &mut swap_counts.blue,
-                                    TileType::Green => &mut swap_counts.green,
-                                    _ => &mut swap_counts.black,
+                            if !is_key_pressed(key) {
+                                continue;
+                            }
+                            if let Some(count) = swap_count_mut(&mut swap_counts, colour) {
+                                *count = if *count == 0 {
+                                    hand.get_hand(colour)
+                                } else {
+                                    0
                                 };
-                                *field = if *field == 0 { have } else { 0 };
                             }
                         }
                         if is_key_pressed(KeyCode::Enter) {
                             if swap_counts.sum() > 0
                                 && game
-                                    .validate_action(
+                                    .check_action(
                                         Action::ReplaceTile(swap_counts),
                                         game.next_state(),
                                     )
                                     .is_ok()
                             {
-                                process(&mut game, Action::ReplaceTile(swap_counts));
+                                try_step(&mut game, Action::ReplaceTile(swap_counts));
                             }
                             swap_mode = false;
-                            swap_counts = Tiles {
-                                red: 0,
-                                black: 0,
-                                green: 0,
-                                blue: 0,
-                            };
+                            swap_counts = NO_SWAP;
                         }
                         if is_key_pressed(KeyCode::Escape) {
                             swap_mode = false;
-                            swap_counts = Tiles {
-                                red: 0,
-                                black: 0,
-                                green: 0,
-                                blue: 0,
-                            };
+                            swap_counts = NO_SWAP;
                         }
                     } else {
                         if is_key_pressed(KeyCode::X) {
                             swap_mode = true;
                             catastrophe_mode = false;
-                            swap_counts = Tiles {
-                                red: 0,
-                                black: 0,
-                                green: 0,
-                                blue: 0,
-                            };
+                            swap_counts = NO_SWAP;
                             ui.selected = None;
                         }
                         // C arms catastrophe placement; the board click below
@@ -1383,7 +1242,7 @@ async fn run(
                             catastrophe_mode = false;
                         }
                         if is_key_pressed(KeyCode::P) {
-                            process(&mut game, Action::Pass);
+                            try_step(&mut game, Action::Pass);
                         }
                     }
                 }
@@ -1401,14 +1260,10 @@ async fn run(
                     }
                     if let Ok(tile_type) = hand {
                         let have = game.players.get(game.next_player()).get_hand(tile_type);
-                        let field = match tile_type {
-                            TileType::Red => &mut swap_counts.red,
-                            TileType::Blue => &mut swap_counts.blue,
-                            TileType::Green => &mut swap_counts.green,
-                            TileType::Black => &mut swap_counts.black,
-                            TileType::Empty => continue,
+                        let Some(count) = swap_count_mut(&mut swap_counts, tile_type) else {
+                            continue;
                         };
-                        *field = (*field + 1) % (have + 1);
+                        *count = (*count + 1) % (have + 1);
                     }
                     break;
                 }
@@ -1420,28 +1275,22 @@ async fn run(
                 // would take.
                 let pos = logical_to_grid(mouse_logical);
                 let action = Action::PlaceCatastrophe(pos);
-                if game.validate_action(action, game.next_state()).is_ok() {
-                    process(&mut game, action);
+                if game.check_action(action, game.next_state()).is_ok() {
+                    try_step(&mut game, action);
                 }
                 catastrophe_mode = false;
             } else {
-                // if we are holding a tile
-                if let Some(holding_type) = ui.selected {
+                if let Some(held) = ui.selected {
+                    // A click drops the held piece: on a legal square it is
+                    // placed, anywhere else it simply returns to the hand.
                     if in_grid(mouse_logical) {
-                        let pos = logical_to_grid(mouse_logical);
-
-                        let action = match holding_type {
-                            Ok(tile_type) => Action::PlaceTile { pos, tile_type },
-                            Err(leader) => Action::PlaceLeader { pos: pos, leader },
-                        };
-
-                        if let Ok(()) = game.validate_action(action, game.next_state()) {
-                            process(&mut game, action);
+                        let action = placement(held, logical_to_grid(mouse_logical));
+                        if game.check_action(action, game.next_state()).is_ok() {
+                            try_step(&mut game, action);
                         }
                     }
-
                     ui.selected = None;
-                } else if matches!(game.next_action(), PlayerAction::Normal)
+                } else if matches!(game.next_action(), Prompt::Normal)
                     && in_grid(mouse_logical)
                 {
                     // Nothing is held: clicking one of your own leaders on the
@@ -1456,52 +1305,34 @@ async fn run(
                     }
                 }
 
-                for (i, pos) in ui.get_hand(&game, true) {
-                    if in_tile(mouse_logical, pos) {
-                        ui.selected = Some(i);
-                        catastrophe_mode = false;
-                        break;
-                    }
+                if let Some((piece, _)) = ui
+                    .get_hand(&game, true)
+                    .into_iter()
+                    .find(|(_, pos)| in_tile(mouse_logical, *pos))
+                {
+                    ui.selected = Some(piece);
+                    catastrophe_mode = false;
                 }
             }
         }
 
-        // if we are holding a tile
-        if human_turn && !swap_mode {
-            if let Some(holding_type) = ui.selected {
-                // if clicked in the grid
-                let pos = if in_grid(mouse_logical) {
-                    // snap to grid
-                    let x = (mouse_logical.x - LOGICAL_GRID_START_X) / CELL;
-                    let grid_x = x.floor();
-                    let x = grid_x * CELL + LOGICAL_GRID_START_X;
-                    let y = (mouse_logical.y - LOGICAL_GRID_START_Y) / CELL;
-                    let grid_y = y.floor();
-                    let y = grid_y * CELL + LOGICAL_GRID_START_Y;
-
-                    let action = match holding_type {
-                        Ok(tile_type) => Action::PlaceTile {
-                            pos: pos!(grid_y as u8, grid_x as u8),
-                            tile_type,
-                        },
-                        Err(leader) => Action::PlaceLeader {
-                            pos: pos!(grid_y as u8, grid_x as u8),
-                            leader,
-                        },
-                    };
-                    match game.validate_action(action, game.next_state()) {
-                        Ok(_) => Some(vec2(x, y)),
-                        Err(_) => None,
-                    }
-                } else {
-                    Some(mouse_logical)
-                };
-
-                if let Some(pos) = pos {
-                    match holding_type {
-                        Ok(t) => ui.textures.draw_tile_logical(t, pos),
-                        Err(l) => ui.textures.draw_leader_logical(l, game.next_player(), pos),
-                    }
+        // The held piece follows the cursor off the board and snaps to a
+        // square on it, but only to squares where it may legally go.
+        if let (true, false, Some(held)) = (human_turn, swap_mode, ui.selected) {
+            let ghost_at = if in_grid(mouse_logical) {
+                let square = logical_to_grid(mouse_logical);
+                game.check_action(placement(held, square), game.next_state())
+                    .is_ok()
+                    .then(|| grid_to_logical(square))
+            } else {
+                Some(mouse_logical)
+            };
+            if let Some(at) = ghost_at {
+                match held {
+                    Ok(tile) => ui.textures.draw_tile_logical(tile, at),
+                    Err(leader) => ui
+                        .textures
+                        .draw_leader_logical(leader, game.next_player(), at),
                 }
             }
         }
@@ -1514,7 +1345,7 @@ async fn run(
         if human_turn && catastrophe_mode && in_grid(mouse_logical) {
             let pos = logical_to_grid(mouse_logical);
             if game
-                .validate_action(Action::PlaceCatastrophe(pos), game.next_state())
+                .check_action(Action::PlaceCatastrophe(pos), game.next_state())
                 .is_ok()
             {
                 ui.textures
@@ -1525,7 +1356,7 @@ async fn run(
         draw_conflict(&game, human_seat);
         ui.draw_monument_choice(&game);
         if human_turn {
-            if let PlayerAction::AddSupport(colour) = game.next_action() {
+            if let Prompt::AddSupport(colour) = game.next_action() {
                 let have = game.players.get(game.next_player()).get_hand(colour);
                 let msg = match pending_support {
                     Some(n) => format!(
@@ -1580,12 +1411,11 @@ async fn run(
         // D writes the whole position — engine and UI mode — so a stuck game can
         // be reloaded and diagnosed offline with `inspect dump.json`.
         if is_key_pressed(KeyCode::D) {
-            let selected = match ui.selected {
-                Some(Ok(t)) => Some(format!("tile {t:?}")),
-                Some(Err(l)) => Some(format!("leader {l:?}")),
-                None => None,
-            };
-            let dump = GameDump {
+            let selected = ui.selected.map(|held| match held {
+                Ok(tile) => format!("tile {tile:?}"),
+                Err(leader) => format!("leader {leader:?}"),
+            });
+            let dump = SaveFile {
                 game: game.clone(),
                 human_seat,
                 self_play,
@@ -1617,18 +1447,13 @@ async fn run(
                 ui.selected = None;
                 swap_mode = false;
                 catastrophe_mode = false;
-                swap_counts = Tiles {
-                    red: 0,
-                    black: 0,
-                    green: 0,
-                    blue: 0,
-                };
+                swap_counts = NO_SWAP;
                 pending_support = None;
                 // The restored state is the start of this turn, which is already
                 // on the stack's terms: don't immediately snapshot it again.
                 turn_open = true;
-                for a in agents.iter_mut() {
-                    a.reset_tree();
+                for agent in agents.iter_mut() {
+                    agent.reset_tree();
                 }
             }
         }
@@ -1659,23 +1484,49 @@ async fn run(
                 Some(_) => {
                     pending = None;
                     match agents[seat].search(&game).map(|r| r.action) {
-                        Some(m) => {
-                            process(&mut game, m);
+                        Some(action) => {
+                            try_step(&mut game, action);
                             move_count += 1;
                         }
-                        None => {
-                            if !game.state.is_empty() {
-                                println!("no legal move found; stopping");
-                                screenshot("no_move.png");
-                                return;
-                            }
+                        None if !game.state.is_empty() => {
+                            println!("no legal move found; stopping");
+                            screenshot("no_move.png");
+                            return;
                         }
+                        None => {}
                     }
                 }
             }
         } else {
             pending = None;
         }
+    }
+}
+
+/// An empty swap selection.
+const NO_SWAP: Tiles = Tiles {
+    red: 0,
+    black: 0,
+    green: 0,
+    blue: 0,
+};
+
+/// The swap count for one colour, or `None` for an empty square.
+fn swap_count_mut(counts: &mut Tiles, colour: TileKind) -> Option<&mut u8> {
+    match colour {
+        TileKind::Red => Some(&mut counts.red),
+        TileKind::Blue => Some(&mut counts.blue),
+        TileKind::Green => Some(&mut counts.green),
+        TileKind::Black => Some(&mut counts.black),
+        TileKind::Empty => None,
+    }
+}
+
+/// The action that puts a held hand piece on `pos`.
+fn placement(held: Result<TileKind, Leader>, pos: Pos) -> Action {
+    match held {
+        Ok(tile_type) => Action::PlaceTile { pos, tile_type },
+        Err(leader) => Action::PlaceLeader { pos, leader },
     }
 }
 
@@ -1733,22 +1584,27 @@ fn seat_tag(p: Player, human: Player) -> String {
 /// Without this the game asks "commit 0-4 tiles" with no indication of who is
 /// attacking, what the current numbers are, or what a tie does — and the answer
 /// to "why did I lose that war" is invisible. The figures are recomputed from
-/// the board (`TnEGame::conflict_standings`), not read off the conflict record,
+/// the board (`Match::conflict_standings`), not read off the conflict record,
 /// so what is shown is what the resolution will use.
-fn draw_conflict(game: &TnEGame, human: Player) {
+fn draw_conflict(game: &Match, human: Player) {
     let lines = conflict_lines(game, human);
     if lines.is_empty() {
         return;
     }
-    let sw = screen_width();
-    let sh = screen_height();
-    let h = 18.0 + 18.0 * lines.len() as f32;
-    let top = sh - BAR_H - h;
-    draw_rectangle(0.0, top, sw, h, Color::new(0.10, 0.07, 0.05, 0.95));
-    draw_line(0.0, top, sw, top, 1.5, Color::new(0.85, 0.72, 0.35, 0.9));
-    for (i, l) in lines.iter().enumerate() {
-        draw_text(l, 12.0, top + 15.0 + i as f32 * 18.0, 15.0, WHITE);
+    let top = draw_panel_above_bar(18.0 + 18.0 * lines.len() as f32);
+    for (i, line) in lines.iter().enumerate() {
+        draw_text(line, 12.0, top + 15.0 + i as f32 * 18.0, 15.0, WHITE);
     }
+}
+
+/// A full-width dark panel of height `h` resting on the status bar, with a
+/// gold rule along its top edge. Returns the panel's top y.
+fn draw_panel_above_bar(h: f32) -> f32 {
+    let sw = screen_width();
+    let top = screen_height() - BAR_H - h;
+    draw_rectangle(0.0, top, sw, h, Color::new(0.10, 0.07, 0.05, 0.95));
+    draw_line(0.0, top, sw, top, 1.5, RULE_GOLD);
+    top
 }
 
 /// A centred banner for a decision that is waiting on a confirmation key.
@@ -1772,8 +1628,8 @@ fn draw_banner(msg: &str) {
 /// that share leaders of several colours, and the player is asked to choose the
 /// order. Showing one line while offering four choices is how a player ends up
 /// believing the game asked about a colour that is not in conflict.
-fn conflict_lines(game: &TnEGame, human: Player) -> Vec<String> {
-    if game.next_action() == PlayerAction::Normal {
+fn conflict_lines(game: &Match, human: Player) -> Vec<String> {
+    if game.next_action() == Prompt::Normal {
         return Vec::new();
     }
     game.conflict_standings()
@@ -1806,17 +1662,17 @@ fn conflict_lines(game: &TnEGame, human: Player) -> Vec<String> {
 
 /// Every leader square involved in a live conflict — both sides, every colour.
 ///
-/// The circle overlay used to be built from `PlayerAction::SelectLeader`, which
+/// The circle overlay used to be built from `Prompt::SelectLeader`, which
 /// only knows the active player's options, so a conflict between two other
 /// seats drew nothing at all. These positions come from the conflict records
 /// themselves, so both participants are always marked.
-fn conflict_leader_positions(game: &TnEGame) -> Vec<Pos> {
+fn conflict_leader_positions(game: &Match) -> Vec<Pos> {
     let mut positions = Vec::new();
-    if let Some(c) = game.internal_conflict.as_ref() {
+    if let Some(c) = game.pending_revolt.as_ref() {
         positions.push(c.attacker_pos);
         positions.push(c.defender_pos);
     }
-    if let Some(ec) = game.external_conflict.as_ref() {
+    if let Some(ec) = game.pending_wars.as_ref() {
         for c in ec.conflicts.iter() {
             positions.push(c.attacker_pos);
             positions.push(c.defender_pos);
@@ -1832,8 +1688,8 @@ fn conflict_leader_positions(game: &TnEGame) -> Vec<Pos> {
 /// the active player and not necessarily a combatant — a tile joining two
 /// other seats' kingdoms makes them fight, and the ordering choice still
 /// belongs to the tile's player.
-fn war_selectable_leaders(game: &TnEGame) -> Vec<(Leader, Pos)> {
-    let Some(ex) = game.external_conflict.as_ref() else {
+fn war_selectable_leaders(game: &Match) -> Vec<(Leader, Pos)> {
+    let Some(ex) = game.pending_wars.as_ref() else {
         return Vec::new();
     };
     ex.conflicts
@@ -1852,9 +1708,9 @@ fn war_selectable_leaders(game: &TnEGame) -> Vec<(Leader, Pos)> {
 /// The keyboard numbers a choice but does not show what the choice *is* — six
 /// two-colour monuments are not distinguishable from "K+B" alone, and there is
 /// no artwork on the board for a monument that has not been built yet.
-fn monument_options(game: &TnEGame) -> Vec<(String, MonumentType)> {
+fn monument_options(game: &Match) -> Vec<(String, MonumentKind)> {
     match game.next_action() {
-        PlayerAction::BuildMonument(_, avail) => avail
+        Prompt::BuildMonument(_, avail) => avail
             .iter()
             .enumerate()
             .map(|(i, m)| (format!("{} {}", i + 1, monument_name(*m)), *m))
@@ -1870,15 +1726,15 @@ fn monument_options(game: &TnEGame) -> Vec<(String, MonumentType)> {
 /// treasure for a click — and without spelling it out the number keys look like
 /// they do nothing. This is the difference between a playable game and one that
 /// appears frozen.
-fn prompt(game: &TnEGame) -> Option<String> {
+fn prompt(game: &Match) -> Option<String> {
     let me = game.next_player();
     let hand = game.players.get(me);
     Some(match game.next_action() {
-        PlayerAction::Normal => return None,
-        PlayerAction::SelectLeader { .. } => {
+        Prompt::Normal => return None,
+        Prompt::SelectLeader { .. } => {
             "WAR — click a circled leader to resolve that colour".to_string()
         }
-        PlayerAction::AddSupport(colour) => {
+        Prompt::AddSupport(colour) => {
             let have = hand.get_hand(colour);
             format!(
                 "WAR — commit {} ({}) tiles: press 0-{have}   (you hold {have})",
@@ -1886,8 +1742,8 @@ fn prompt(game: &TnEGame) -> Option<String> {
                 colour_hint(colour),
             )
         }
-        PlayerAction::TakeTreasure(_) => "click a highlighted treasure to take it".to_string(),
-        PlayerAction::BuildMonument(_, avail) => {
+        Prompt::TakeTreasure(_) => "click a highlighted treasure to take it".to_string(),
+        Prompt::BuildMonument(_, avail) => {
             let opts: Vec<String> = avail
                 .iter()
                 .enumerate()
@@ -1920,39 +1776,37 @@ fn catastrophe_hint(left: u8) -> String {
     }
 }
 
-fn colour_name(c: TileType) -> &'static str {
+fn colour_name(c: TileKind) -> &'static str {
     match c {
-        TileType::Red => "red",
-        TileType::Blue => "blue",
-        TileType::Green => "green",
-        TileType::Black => "black",
-        TileType::Empty => "?",
+        TileKind::Red => "red",
+        TileKind::Blue => "blue",
+        TileKind::Green => "green",
+        TileKind::Black => "black",
+        TileKind::Empty => "?",
     }
 }
 
-fn colour_hint(c: TileType) -> &'static str {
+fn colour_hint(c: TileKind) -> &'static str {
     match c {
-        TileType::Red => "temple",
-        TileType::Blue => "farm",
-        TileType::Green => "market",
-        TileType::Black => "settlement",
-        TileType::Empty => "?",
+        TileKind::Red => "temple",
+        TileKind::Blue => "farm",
+        TileKind::Green => "market",
+        TileKind::Black => "settlement",
+        TileKind::Empty => "?",
     }
 }
 
-fn monument_name(m: MonumentType) -> &'static str {
+fn monument_name(m: MonumentKind) -> &'static str {
     match m {
-        MonumentType::RedGreen => "R+G",
-        MonumentType::RedBlue => "R+B",
-        MonumentType::GreenBlue => "G+B",
-        MonumentType::BlackRed => "K+R",
-        MonumentType::BlackGreen => "K+G",
-        MonumentType::BlackBlue => "K+B",
+        MonumentKind::RedGreen => "R+G",
+        MonumentKind::RedBlue => "R+B",
+        MonumentKind::GreenBlue => "G+B",
+        MonumentKind::BlackRed => "K+R",
+        MonumentKind::BlackGreen => "K+G",
+        MonumentKind::BlackBlue => "K+B",
     }
 }
 
-/// Bottom status bar: whose turn it is, every seat's live score, and whether an
-/// opponent is thinking.
 /// Height of the bottom bar. The panels above it (conflict, monument choice)
 /// are laid out relative to this so they cannot overlap it.
 const BAR_H: f32 = 58.0;
@@ -1960,12 +1814,12 @@ const MONUMENT_PANEL_H: f32 = 76.0;
 
 /// One player's cubes, and the score they add up to.
 ///
-/// The bar used to show only `calculate_score` — the weakest colour — which is
+/// The bar used to show only `total_score` — the weakest colour — which is
 /// the number that decides the game but tells you nothing about *why* it is
 /// that number, and in particular hides how many of each colour you still need.
 /// This shows the four colour totals, the wild treasures, the final (weakest)
 /// score, and names the colour(s) still holding the score down.
-fn cube_line(ps: &crate::game::PlayerState) -> String {
+fn cube_line(ps: &crate::game::SeatState) -> String {
     let need: String = ps
         .needed_colours()
         .iter()
@@ -1983,18 +1837,18 @@ fn cube_line(ps: &crate::game::PlayerState) -> String {
         } else {
             String::new()
         },
-        ps.calculate_score(),
+        ps.total_score(),
         need,
     )
 }
 
-fn colour_letter(c: TileType) -> char {
+fn colour_letter(c: TileKind) -> char {
     match c {
-        TileType::Red => 'R',
-        TileType::Blue => 'B',
-        TileType::Green => 'G',
-        TileType::Black => 'K',
-        TileType::Empty => '?',
+        TileKind::Red => 'R',
+        TileKind::Blue => 'B',
+        TileKind::Green => 'G',
+        TileKind::Black => 'K',
+        TileKind::Empty => '?',
     }
 }
 
@@ -2004,7 +1858,7 @@ fn colour_letter(c: TileType) -> char {
 /// shows the six tiles and the off-board leaders, and the two catastrophes are
 /// exactly what does not fit in that column. A human with no catastrophes left
 /// still gets the entry (at 0) so the key does not vanish mid-game.
-fn key_help(game: &TnEGame, human_seat: Player) -> String {
+fn key_help(game: &Match, human_seat: Player) -> String {
     match human_seat.index() {
         Some(i) => format!(
             "C catastrophe ({})   X swap   U undo   P pass   S screenshot   D dump",
@@ -2031,12 +1885,13 @@ fn opponents_toggle_rect() -> (f32, f32, f32, f32) {
 
 fn toggle_opponents_clicked() -> bool {
     let (x, y, w, h) = opponents_toggle_rect();
-    let (mx, my) = mouse_position();
-    is_mouse_button_pressed(MouseButton::Left) && mx >= x && mx <= x + w && my >= y && my <= y + h
+    clicked_in(x, y, w, h)
 }
 
+/// Bottom status bar: whose turn it is, every seat's live score, and whether an
+/// opponent is thinking.
 fn draw_status(
-    game: &TnEGame,
+    game: &Match,
     human_seat: Player,
     marks: SeatMarks,
     human_name: &str,
@@ -2046,21 +1901,9 @@ fn draw_status(
 ) {
     let sw = screen_width();
     let sh = screen_height();
-    draw_rectangle(
-        0.0,
-        sh - BAR_H,
-        sw,
-        BAR_H,
-        Color::new(0.08, 0.07, 0.06, 0.95),
-    );
-    draw_line(
-        0.0,
-        sh - BAR_H,
-        sw,
-        sh - BAR_H,
-        1.5,
-        Color::new(0.85, 0.72, 0.35, 0.9),
-    );
+    let bar_top = sh - BAR_H;
+    draw_rectangle(0.0, bar_top, sw, BAR_H, Color::new(0.08, 0.07, 0.06, 0.95));
+    draw_line(0.0, bar_top, sw, bar_top, 1.5, RULE_GOLD);
 
     let to_move = game.next_player();
     let mut x = 12.0;
@@ -2112,10 +1955,8 @@ fn draw_status(
     } else if let Some(e) = extra {
         e.to_string()
     } else if game.next_player() == human_seat {
-        match prompt(game) {
-            Some(p) => p,
-            None => "your turn — click a piece on the right, then a square".to_string(),
-        }
+        prompt(game)
+            .unwrap_or_else(|| "your turn — click a piece on the right, then a square".to_string())
     } else {
         "your opponent is playing".to_string()
     };
@@ -2137,7 +1978,7 @@ fn draw_status(
             "opponents: hidden [H]"
         };
         draw_rectangle(bx, by, bw, bh, Color::new(0.14, 0.12, 0.10, 1.0));
-        draw_rectangle_lines(bx, by, bw, bh, 1.0, Color::new(0.85, 0.72, 0.35, 0.9));
+        draw_rectangle_lines(bx, by, bw, bh, 1.0, RULE_GOLD);
         draw_text(
             label,
             bx + 5.0,
@@ -2170,7 +2011,7 @@ fn seat_label(p: Player, ui: &GameUIState) -> String {
 
 /// Final-results overlay. Unlike the live bar this always shows everyone's
 /// cubes: the game is over, so there is nothing left to keep hidden.
-fn draw_end_screen(game: &TnEGame, ui: &GameUIState) {
+fn draw_end_screen(game: &Match, ui: &GameUIState) {
     let sw = screen_width();
     let sh = screen_height();
     draw_rectangle(0., 0., sw, sh, Color::new(0.03, 0.02, 0.02, 0.82));
@@ -2233,7 +2074,7 @@ fn draw_end_screen(game: &TnEGame, ui: &GameUIState) {
 /// The end of the game is "the bag runs dry" (R13.1), and the hand column gives
 /// no sign of how close that is. The count is the whole shared bag, not this
 /// seat's hand.
-fn draw_bag_count(game: &TnEGame) {
+fn draw_bag_count(game: &Match) {
     let text = format!("bag {}", game.bag().sum());
     let size = 14.0;
     let margin = 6.0;
@@ -2255,8 +2096,7 @@ fn screenshot(filename: &str) {
 
 fn mouse_position_logical() -> Vec2 {
     let (x, y) = mouse_position();
-    let mouse_logical = physical_to_logical(vec2(x, y));
-    mouse_logical
+    physical_to_logical(vec2(x, y))
 }
 
 fn in_grid(Vec2 { x, y }: Vec2) -> bool {
@@ -2266,7 +2106,7 @@ fn in_grid(Vec2 { x, y }: Vec2) -> bool {
         && y < LOGICAL_GRID_START_Y + TILE_W * H as f32 + H as f32
 }
 
-pub fn history_viewer(games: Vec<TnEGame>) {
+pub fn replay_viewer(games: Vec<Match>) {
     macroquad::Window::from_config(
         Conf {
             window_title: "Tigris and Euphrates".to_string(),
@@ -2280,7 +2120,7 @@ pub fn history_viewer(games: Vec<TnEGame>) {
     );
 }
 
-pub fn play_self_play(game: TnEGame) {
+pub fn watch_self_play(game: Match) {
     play_with_options(
         game,
         true,
@@ -2319,8 +2159,8 @@ pub fn default_cfg(sims: u32, alpha: f32) -> AzConfig {
 }
 
 /// Human plays `human_seat`; the agent plays every other seat.
-pub fn play_against(
-    game: TnEGame,
+pub fn play_vs_ai(
+    game: Match,
     human_seat: Player,
     cfg: AzConfig,
     net: Option<Net>,
@@ -2331,7 +2171,7 @@ pub fn play_against(
 }
 
 fn play_with_options(
-    game: TnEGame,
+    game: Match,
     self_play: bool,
     human_seat: Player,
     cfg: AzConfig,
@@ -2339,22 +2179,17 @@ fn play_with_options(
     seed: u64,
     map_name: String,
 ) {
-    let small = Image::from_file_with_format(include_bytes!("../assets/icon_small.png"), None)
-        .bytes
-        .leak()
-        .try_into()
-        .unwrap();
-    let medium = Image::from_file_with_format(include_bytes!("../assets/icon_medium.png"), None)
-        .bytes
-        .leak()
-        .try_into()
-        .unwrap();
-    let big = Image::from_file_with_format(include_bytes!("../assets/icon_big.png"), None)
-        .bytes
-        .leak()
-        .try_into()
-        .unwrap();
-    let icon = Icon { small, medium, big };
+    fn pixels<const N: usize>(png: &[u8]) -> [u8; N] {
+        Image::from_file_with_format(png, None)
+            .bytes
+            .try_into()
+            .unwrap()
+    }
+    let icon = Icon {
+        small: pixels(include_bytes!("../assets/icon_small.png")),
+        medium: pixels(include_bytes!("../assets/icon_medium.png")),
+        big: pixels(include_bytes!("../assets/icon_big.png")),
+    };
 
     macroquad::Window::from_config(
         Conf {
@@ -2370,12 +2205,13 @@ fn play_with_options(
     );
 }
 
-fn process(game: &mut TnEGame, action: Action) {
-    let ret = game.process(action);
-    if let Ok(_) = ret {
-        println!("{:?}: {:?}", game.last_action_player, &action);
-    } else {
-        dbg!(ret.unwrap_err());
+/// Apply `action`, logging it, or log why the engine refused it.
+fn try_step(game: &mut Match, action: Action) {
+    match game.try_step(action) {
+        Ok(_) => println!("{:?}: {:?}", game.last_action_player, &action),
+        Err(e) => {
+            dbg!(e);
+        }
     }
 }
 
@@ -2431,12 +2267,12 @@ mod prompt_tests {
                 }
                 // Normal play needs no prompt: the board itself says what to do.
                 let p = match game.next_action() {
-                    PlayerAction::Normal => {
+                    Prompt::Normal => {
                         assert!(prompt(&game).is_none(), "Normal must not prompt");
                         let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                             break;
                         };
-                        if game.process(pick).is_err() {
+                        if game.try_step(pick).is_err() {
                             break;
                         }
                         continue;
@@ -2445,7 +2281,7 @@ mod prompt_tests {
                         .unwrap_or_else(|| panic!("{:?} produced no prompt", game.next_action())),
                 };
                 match game.next_action() {
-                    PlayerAction::AddSupport(colour) => {
+                    Prompt::AddSupport(colour) => {
                         seen_support = true;
                         let have = game.players.get(game.next_player()).get_hand(colour);
                         assert!(p.contains("WAR"), "support prompt lacks WAR: {p:?}");
@@ -2458,7 +2294,7 @@ mod prompt_tests {
                             "support prompt lacks the count: {p:?}"
                         );
                     }
-                    PlayerAction::BuildMonument(_, avail) => {
+                    Prompt::BuildMonument(_, avail) => {
                         seen_monument = true;
                         assert!(
                             p.contains("N"),
@@ -2476,7 +2312,7 @@ mod prompt_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
             }
@@ -2537,7 +2373,7 @@ mod display_tests {
                     checked += 1;
                 }
 
-                if let PlayerAction::BuildMonument(_, avail) = game.next_action() {
+                if let Prompt::BuildMonument(_, avail) = game.next_action() {
                     let opts = monument_options(&game);
                     assert_eq!(opts.len(), avail.len(), "monument options dropped a choice");
                     for (i, (label, m)) in opts.iter().enumerate() {
@@ -2552,7 +2388,7 @@ mod display_tests {
                 let Some(pick) = minimax::Strategy::choose_move(&mut agent, &game) else {
                     break;
                 };
-                if game.process(pick).is_err() {
+                if game.try_step(pick).is_err() {
                     break;
                 }
             }
@@ -2564,7 +2400,7 @@ mod display_tests {
     /// colour(s) still holding the score down.
     #[test]
     fn score_line_names_the_bottleneck_colour() {
-        let mut ps = crate::game::PlayerState::new();
+        let mut ps = crate::game::SeatState::new();
         ps.score_red = 3;
         ps.score_blue = 1;
         ps.score_green = 4;
@@ -2633,14 +2469,14 @@ mod display_tests {
         assert!(catastrophe_hint(1).contains("1 left"));
         assert!(catastrophe_hint(0).contains("no tiles left"));
 
-        // The gate the click uses — validate_action, then process — must find
+        // The gate the click uses — check_action, then process — must find
         // at least one square on a fresh board, or C would arm and never fire.
         let mut spot = None;
         for x in 0..H {
             for y in 0..W {
                 let p = pos!(x as u8, y as u8);
                 if game
-                    .validate_action(Action::PlaceCatastrophe(p), game.next_state())
+                    .check_action(Action::PlaceCatastrophe(p), game.next_state())
                     .is_ok()
                 {
                     spot = Some(p);
@@ -2654,7 +2490,7 @@ mod display_tests {
         let spot = spot.expect("no legal catastrophe square on the default map");
         let mut game = game;
         let placer = game.next_player();
-        game.process(Action::PlaceCatastrophe(spot)).unwrap();
+        game.try_step(Action::PlaceCatastrophe(spot)).unwrap();
         assert!(game.board.get_catastrophe(spot));
         assert_eq!(game.players.get(placer).num_catastrophes, 1);
     }
@@ -2671,8 +2507,8 @@ mod display_tests {
     /// joining tile and has no leader in the war.
     #[test]
     fn war_order_is_clickable_when_the_chooser_has_no_leader_in_it() {
-        let mut game = TnEGame::with_start(3, 4242, Player::Player1);
-        game.board.set_tile_type(pos!(3, 5), TileType::Red);
+        let mut game = Match::with_start(3, 4242, Player::Player1);
+        game.board.set_tile_type(pos!(3, 5), TileKind::Red);
         game.board.set_leader(pos!(3, 6), Leader::Red);
         game.board.set_player(pos!(3, 6), Player::Player2);
         game.board.set_leader(pos!(3, 7), Leader::Black);
@@ -2684,21 +2520,21 @@ mod display_tests {
         game.board.set_player(pos!(3, 9), Player::Player3);
         game.board.set_leader(pos!(3, 10), Leader::Red);
         game.board.set_player(pos!(3, 10), Player::Player3);
-        game.board.set_tile_type(pos!(3, 11), TileType::Red);
+        game.board.set_tile_type(pos!(3, 11), TileKind::Red);
         game.players.0[2].placed_black_leader = Some(pos!(3, 9));
         game.players.0[2].placed_red_leader = Some(pos!(3, 10));
 
         game.players.0[0].hand_red = 1;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(3, 8),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
 
         assert_eq!(game.next_player(), Player::Player1);
         assert!(matches!(
             game.next_action(),
-            PlayerAction::SelectLeader { .. }
+            Prompt::SelectLeader { .. }
         ));
 
         let clickable = war_selectable_leaders(&game);
@@ -2714,16 +2550,16 @@ mod display_tests {
                 "the chooser owns no side of this war"
             );
             assert!(
-                game.validate_action(Action::WarSelectLeader(leader), game.next_state())
+                game.check_action(Action::WarSelectLeader(leader), game.next_state())
                     .is_ok(),
                 "clicking {pos:?} for {leader:?} must be accepted"
             );
         }
 
         // Resolving red leaves the black conflict, still to P1's choice.
-        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
         assert_eq!(game.next_player(), Player::Player1);
         let remaining = war_selectable_leaders(&game);
         assert_eq!(

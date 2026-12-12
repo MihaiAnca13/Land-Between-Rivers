@@ -1,118 +1,94 @@
 use crate::{
-    game::{Action, Bitboard, Leader, Player, PlayerAction, Pos, TileType, TnEGame},
+    game::{Action, Bitboard, Leader, Player, Prompt, Pos, TileKind, Match},
     pos,
 };
 
-pub struct TigrisAndEuphrates;
+pub struct SearchGame;
 
-/// Full state hash used by the transposition table and repetition detector.
-///
-/// Delegates to `TnEGame::position_hash`, which covers every field that can
-/// affect future play (treasures, stack payloads, conflict details, monument
-/// lists, turn fields) but not the RNG stream. Keeping one implementation
-/// stops the search hash and the identity hash from drifting apart.
-fn compute_zobrist_hash(state: &TnEGame) -> u64 {
-    state.position_hash()
-}
+const LEADERS: [Leader; 4] = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black];
 
-impl minimax::Game for TigrisAndEuphrates {
-    type S = TnEGame;
-    type M = Action; // Action is Copy
+impl minimax::Game for SearchGame {
+    type S = Match;
+    type M = Action;
 
+    /// Legal moves, most promising first.
+    ///
+    /// The generator is a superset in some conflict sub-states, so candidates
+    /// the rules engine rejects are dropped here: the search must never treat
+    /// an illegal move as a silent no-op. The kingdom count is a board-wide
+    /// flood fill, so it is computed once per node, not once per candidate.
     fn generate_moves(state: &Self::S, moves: &mut Vec<Self::M>) {
-        let action = state.next_action();
-        let raw_moves = action.generate_moves(state);
-        let gs = state.next_state();
-
-        // Move ordering: prioritize moves that are likely to be good.
-        // This improves alpha-beta pruning efficiency. Also drop any candidate
-        // the rules engine would reject (generation is a superset in some
-        // conflict sub-states), so the search never treats an illegal move as a
-        // silent no-op.
-        // The kingdom count is computed ONCE for the whole batch rather than
-        // per move: `validate_action` derives it from a full-board flood fill
-        // over every leader, so validating candidates one at a time meant ~200
-        // identical board-wide computations per node.
-        let kingdom_count = state.board.nearby_kingdom_count();
-        let mut scored_moves: Vec<(i16, Action)> = raw_moves
+        let phase = state.next_state();
+        let kingdom_count = state.board.kingdoms_near_count();
+        let mut ranked: Vec<(i16, Action)> = state
+            .next_action()
+            .generate_moves(state)
             .into_iter()
-            .filter(|a| state.validate_action_with(*a, gs, &kingdom_count).is_ok())
-            .map(|a| (score_move(state, &a), a))
+            .filter(|a| {
+                state
+                    .check_action_with(*a, phase, &kingdom_count)
+                    .is_ok()
+            })
+            .map(|a| (ordering_score(state, &a), a))
             .collect();
-
-        // Sort by score descending (highest scored moves first)
-        scored_moves.sort_by(|a, b| b.0.cmp(&a.0));
-
-        for (_, a) in scored_moves {
-            moves.push(a);
-        }
+        // Stable sort: equal scores keep generation order.
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        moves.extend(ranked.into_iter().map(|(_, a)| a));
     }
 
+    /// The terminal value belongs to the seat queued to move, not the seat
+    /// that acted last. They differ when a war support or treasure grab ends
+    /// the game: the action closes one turn, but the next turn is already
+    /// queued for the other seat.
     fn get_winner(state: &Self::S) -> Option<minimax::Winner> {
-        if state.state.is_empty() {
-            // Terminal value is read from the seat queued to move, not from the
-            // last seat that acted. They differ when the game ends on a war
-            // support or a treasure grab: the action belongs to the previous
-            // turn, but `set_next_player_if_player_turn_over` has already
-            // queued the next turn for the other seat.
-            let to_move = state.play_action_stack.last().map(|(p, _)| *p);
-            match state.winner() {
-                Player::None => Some(minimax::Winner::Draw),
-                t if Some(t) == to_move => Some(minimax::Winner::PlayerToMove),
-                _ => Some(minimax::Winner::PlayerJustMoved),
-            }
-        } else {
-            None
+        if !state.state.is_empty() {
+            return None;
         }
+        let to_move = state.prompt_stack.last().map(|(p, _)| *p);
+        Some(match state.winner() {
+            Player::None => minimax::Winner::Draw,
+            w if Some(w) == to_move => minimax::Winner::PlayerToMove,
+            _ => minimax::Winner::PlayerJustMoved,
+        })
     }
 
+    /// Returns the successor; the library keeps the old state for undo.
     fn apply(state: &mut Self::S, m: Self::M) -> Option<Self::S> {
-        // Clone the state, apply the move to the clone, and return the new state
-        // The minimax library will use this new state and keep the old one for undo
-        let mut new_state = state.clone();
-        match new_state.process(m) {
-            Ok(_) => {
-                // Return the new state - minimax will swap it in
-                Some(new_state)
-            }
-            Err(e) => {
-                // This shouldn't happen if generate_moves is correct
-                let vok = state
-                    .state
-                    .last()
-                    .map(|gs| state.validate_action(m, *gs).is_ok())
-                    .unwrap_or(false);
-                eprintln!(
-                    "Warning: Invalid move {:?} in state {:?}: {:?} (validate_ok={})",
-                    m,
-                    state.next_action(),
-                    e,
-                    vok
-                );
-                // Return None to indicate no change (skip this move)
-                None
-            }
-        }
+        let mut next = state.clone();
+        let Err(e) = next.try_step(m) else {
+            return Some(next);
+        };
+        // Unreachable if `generate_moves` is correct.
+        let validates = state
+            .state
+            .last()
+            .map(|phase| state.check_action(m, *phase).is_ok())
+            .unwrap_or(false);
+        eprintln!(
+            "Warning: Invalid move {:?} in state {:?}: {:?} (validate_ok={})",
+            m,
+            state.next_action(),
+            e,
+            validates
+        );
+        None
     }
 
-    fn undo(_state: &mut Self::S, _m: Self::M) {
-        // Not used when apply returns Some - the library handles state restoration
-    }
+    /// Nothing to do: `apply` always returns a fresh state.
+    fn undo(_state: &mut Self::S, _m: Self::M) {}
 
+    /// Same hash as the repetition detector, so the two never drift apart.
     fn zobrist_hash(state: &Self::S) -> u64 {
-        compute_zobrist_hash(state)
+        state.position_hash()
     }
 
+    /// True mid-turn (two actions per turn) and during pending conflicts.
     fn same_player_continues(state: &Self::S) -> bool {
-        // In T&E, the same player moves again if:
-        // 1. It's still their turn (2 actions per turn)
-        // 2. They have pending conflict resolution
-        // We check by comparing last_action_player with the player whose turn it is
         state.last_action_player == state.next_player() && state.last_action_player != Player::None
     }
 
+    /// Compact index for countermove/history ordering; collisions are fine.
     fn table_index(m: Self::M) -> u16 {
-        // Compact index for countermove/history ordering (collisions are fine).
         crate::eval::Factor::from(&m).key() as u16
     }
 
@@ -120,142 +96,23 @@ impl minimax::Game for TigrisAndEuphrates {
         u16::MAX
     }
 
-    fn null_move(state: &Self::S) -> Option<Self::M> {
-        // T&E has no null move. `Action::Pass` is a *legal game action* that
-        // spends one of the active player's two actions for the turn; it does
-        // not hand the position to the opponent. Treating it as a null move
-        // was doubly wrong:
-        //
-        //  1. In a forced-conflict sub-state (`AddSupport`, `SelectLeader`)
-        //     `Pass` is illegal, so `apply` fails, returns `None`, and
-        //     `AppliedMove` derefs to the *unchanged* state. The
-        //     `same_player_continues` guard then reads the wrong state and the
-        //     "null" search runs on the very same position, negated, at reduced
-        //     depth. A bogus `value >= beta` from that is a silent wrong
-        //     cutoff that prunes the true best move.
-        //  2. Even where legal, it is not a pass of the turn, so the pruning
-        //     assumption does not hold.
-        //
-        // Returning `None` disables null-move pruning for T&E entirely, which
-        // is the correct behaviour.
-        let _ = state;
+    /// There is no null move. `Pass` spends one of the turn's two actions
+    /// rather than handing over the position, and it is illegal in forced
+    /// conflict sub-states, where a failed `apply` would make null-move
+    /// pruning search the unchanged position and cut off the best move.
+    fn null_move(_state: &Self::S) -> Option<Self::M> {
         None
     }
 }
 
-/// Heuristic scoring for move ordering.
-/// Higher scores = more promising moves that should be searched first.
-fn score_move(state: &TnEGame, action: &Action) -> i16 {
+/// Move-ordering heuristic: higher means search earlier.
+fn ordering_score(state: &Match, action: &Action) -> i16 {
     match action {
-        // Wars/conflicts are game-changing - search these first
         Action::WarSelectLeader(_) => 1000,
         Action::AddSupport(n) => 900 + (*n as i16),
-
-        // Tile placements - prioritize tiles that will score points
-        Action::PlaceTile { pos, tile_type } => {
-            let current_player = state.next_player();
-            let opponent = match current_player {
-                Player::Player1 => Player::Player2,
-                Player::Player2 => Player::Player1,
-                Player::Player3 => Player::Player4,
-                Player::Player4 => Player::Player3,
-                Player::None => Player::None,
-            };
-            let player_state = state.players.get(current_player);
-            let opponent_state = state.players.get(opponent);
-            let leader = match tile_type {
-                TileType::Red => Leader::Red,
-                TileType::Blue => Leader::Blue,
-                TileType::Green => Leader::Green,
-                TileType::Black => Leader::Black,
-                TileType::Empty => return 50,
-            };
-
-            let connectable = state.board.connectable_bitboard();
-            let pos_neighbors = pos.neighbors();
-
-            // Check if opponent would score from this tile
-            let opponent_scores = if let Some(opp_pos) = opponent_state.get_leader(leader) {
-                let opp_kingdom = state.board.find_kingdom_map_fast(opp_pos, connectable);
-                (pos_neighbors & opp_kingdom).count_ones() > 0
-            } else {
-                false
-            };
-
-            // Check if we have a matching leader on the board
-            if let Some(leader_pos) = player_state.get_leader(leader) {
-                let leader_kingdom = state.board.find_kingdom_map_fast(leader_pos, connectable);
-
-                // Adjacent to leader's kingdom - this tile will score!
-                if (pos_neighbors & leader_kingdom).count_ones() > 0 {
-                    // We score! But penalize if opponent also scores
-                    if opponent_scores {
-                        600
-                    } else {
-                        850
-                    }
-                } else {
-                    // Tile far from our leader - lower priority
-                    let dist = pos.manhattan_distance(leader_pos);
-                    150 - dist.min(10) as i16
-                }
-            } else if opponent_scores {
-                // We don't have leader but opponent does - avoid!
-                -50
-            } else if *tile_type == TileType::Red {
-                // Red tiles are useful for revolt defense
-                300
-            } else {
-                // No matching leader - lower priority
-                100
-            }
-        }
-
-        // Leader placement - valuable, especially early game
-        Action::PlaceLeader { pos, leader } => {
-            let current_player = state.next_player();
-            let player_state = state.players.get(current_player);
-
-            // A `PlaceLeader` for a leader already on the board is a *move*
-            // (rulebook L45-49). It used to be scored as worthless here, which
-            // buried the relocations the generator now produces; score it like
-            // a placement so the ordering does not starve them.
-
-            // Prioritize placing leaders in colors where we're weak
-            let scores = [
-                player_state.score_red,
-                player_state.score_blue,
-                player_state.score_green,
-                player_state.score_black,
-            ];
-            let min_score = *scores.iter().min().unwrap();
-            let our_score = match leader {
-                Leader::Red => player_state.score_red,
-                Leader::Blue => player_state.score_blue,
-                Leader::Green => player_state.score_green,
-                Leader::Black => player_state.score_black,
-                Leader::None => 0,
-            };
-
-            // Check revolt defense (nearby red tiles)
-            let neighbors = pos.neighbors();
-            let nearby_red = (neighbors & state.board.red_tiles).count_ones();
-
-            // Check kingdom size - larger kingdoms have more scoring potential
-            let connectable = state.board.connectable_bitboard();
-            let kingdom = state.board.find_kingdom_map_fast(*pos, connectable);
-            let kingdom_size = kingdom.count_ones().min(20) as i16;
-
-            // Bonus for weak color leader, good defense, large kingdom
-            let weak_color_bonus = if our_score == min_score { 50 } else { 0 };
-
-            600 + weak_color_bonus + (nearby_red as i16 * 25) + (kingdom_size * 3)
-        }
-
-        // Withdrawing leaders is usually bad
+        Action::PlaceTile { pos, tile_type } => tile_score(state, *pos, *tile_type),
+        Action::PlaceLeader { pos, leader } => leader_score(state, *pos, *leader),
         Action::WithdrawLeader(_) => -50,
-
-        // Strategic actions
         Action::PlaceCatastrophe(_) => 450,
         Action::TakeTreasure(_) => 850,
         Action::BuildMonument(_) => 800,
@@ -265,302 +122,289 @@ fn score_move(state: &TnEGame, action: &Action) -> i16 {
     }
 }
 
-impl PlayerAction {
-    pub fn generate_moves(&self, state: &TnEGame) -> Vec<Action> {
-        let current_player = state.next_player();
-        let mut moves = vec![];
+/// The seat whose kingdoms a placement is checked against.
+fn rival(player: Player) -> Player {
+    match player {
+        Player::Player1 => Player::Player2,
+        Player::Player2 => Player::Player1,
+        Player::Player3 => Player::Player4,
+        Player::Player4 => Player::Player3,
+        Player::None => Player::None,
+    }
+}
 
+/// Prefer tiles that score for us, avoid tiles that score only for the rival.
+fn tile_score(state: &Match, pos: Pos, tile_type: TileKind) -> i16 {
+    let leader = match tile_type {
+        TileKind::Red => Leader::Red,
+        TileKind::Blue => Leader::Blue,
+        TileKind::Green => Leader::Green,
+        TileKind::Black => Leader::Black,
+        TileKind::Empty => return 50,
+    };
+    let me = state.next_player();
+    let connectable = state.board.connectable_bitboard();
+    let neighbors = pos.neighbors();
+    let touches_kingdom_of = |leader_pos: Pos| {
+        let kingdom = state.board.kingdoms_by_cell_fast(leader_pos, connectable);
+        (neighbors & kingdom).count_ones() > 0
+    };
+
+    let rival_scores = state
+        .players
+        .get(rival(me))
+        .get_leader(leader)
+        .is_some_and(|p| touches_kingdom_of(p));
+
+    match state.players.get(me).get_leader(leader) {
+        Some(own) if touches_kingdom_of(own) => {
+            if rival_scores {
+                600
+            } else {
+                850
+            }
+        }
+        Some(own) => 150 - pos.manhattan_distance(own).min(10) as i16,
+        None if rival_scores => -50,
+        // Red tiles help defend against revolts.
+        None if tile_type == TileKind::Red => 300,
+        None => 100,
+    }
+}
+
+/// Placing or moving a leader: favour weak colours, temple support and big
+/// kingdoms. A leader already on the board is moved, which is scored the
+/// same way so the ordering does not starve relocations.
+fn leader_score(state: &Match, pos: Pos, leader: Leader) -> i16 {
+    let me = state.players.get(state.next_player());
+    let weakest = *[me.score_red, me.score_blue, me.score_green, me.score_black]
+        .iter()
+        .min()
+        .unwrap();
+    let colour_score = match leader {
+        Leader::Red => me.score_red,
+        Leader::Blue => me.score_blue,
+        Leader::Green => me.score_green,
+        Leader::Black => me.score_black,
+        Leader::None => 0,
+    };
+    let weak_colour_bonus = if colour_score == weakest { 50 } else { 0 };
+
+    let temples = (pos.neighbors() & state.board.red_tiles).count_ones();
+    let connectable = state.board.connectable_bitboard();
+    let kingdom_size = state
+        .board
+        .kingdoms_by_cell_fast(pos, connectable)
+        .count_ones()
+        .min(20) as i16;
+
+    600 + weak_colour_bonus + (temples as i16 * 25) + (kingdom_size * 3)
+}
+
+impl Prompt {
+    pub fn generate_moves(&self, state: &Match) -> Vec<Action> {
+        let me = state.next_player();
         match self {
-            PlayerAction::AddSupport(tile_type) => {
-                let max = state.players.get(current_player).get_hand(*tile_type);
-                for n in 0..=max {
-                    moves.push(Action::AddSupport(n));
-                }
+            Prompt::AddSupport(tile_type) => {
+                let held = state.players.get(me).get_hand(*tile_type);
+                (0..=held).map(Action::AddSupport).collect()
             }
-            PlayerAction::Normal => {
-                // Precompute kingdom count for checking tile placements
-                let kingdom_count = state.board.nearby_kingdom_count();
-
-                // Only consider tile placements adjacent to existing tiles
-                // This dramatically reduces the search space
-                let existing_tiles = state.board.connectable_bitboard();
-                let adjacent_to_tiles = existing_tiles.dilate();
-
-                // find all possible tile placements (pruned to adjacent to existing tiles)
-                for x in 0..state.board.height {
-                    for y in 0..state.board.width {
-                        let pos = pos!(x, y);
-
-                        // Skip positions not adjacent to any existing tiles
-                        // (unless the board is nearly empty)
-                        if existing_tiles.count_ones() > 3 && !adjacent_to_tiles.get(pos) {
-                            continue;
-                        }
-
-                        let river = state.board.river.get(pos);
-                        for tile_type in [
-                            TileType::Black,
-                            TileType::Red,
-                            TileType::Green,
-                            TileType::Blue,
-                        ]
-                        .into_iter()
-                        {
-                            if state.players.get(current_player).get_hand(tile_type) > 0
-                                && state.board.can_place_tile(pos)
-                                && (river == (tile_type == TileType::Blue))
-                                && kingdom_count[x as usize][y as usize] <= 2
-                            {
-                                moves.push(Action::PlaceTile { pos, tile_type });
-                            }
-                        }
-                    }
-                }
-
-                // move leader - only place leaders we don't already have on board
-                let player_state = state.players.get(current_player);
-                let scores = [
-                    (Leader::Red, player_state.score_red),
-                    (Leader::Blue, player_state.score_blue),
-                    (Leader::Green, player_state.score_green),
-                    (Leader::Black, player_state.score_black),
-                ];
-
-                // Sort leaders by score (weakest first) for better pruning
-                let mut sorted_leaders: Vec<_> = scores.iter().collect();
-                sorted_leaders.sort_by_key(|(_, score)| *score);
-
-                // Leader placement: every legal space, not a truncated prefix.
-                //
-                // This used to keep only the first 5 spaces in bitboard
-                // (row-major) order. That is not a neutral narrowing: early
-                // game the agent only ever saw leader placements in one region
-                // of the board, a systematic positional bias shipped in the
-                // agent the user plays against. Leader placement is one of the
-                // highest-leverage decisions in the game, so the search is
-                // allowed to see them all; breadth is then bounded downstream
-                // by `PuctConfig::max_children`, which prunes by prior rather
-                // than by an arbitrary ordering.
-                let leader_spaces: Vec<Pos> = state
-                    .board
-                    .find_empty_leader_space_next_to_red()
-                    .iter()
-                    .collect();
-
-                for (leader, _) in sorted_leaders {
-                    // Rulebook L45-49: "Move one of your leaders off the board
-                    // or (from off the board or from any space) to an empty
-                    // non-river space next to a red temple". A leader that is
-                    // already on the board may therefore be moved to any legal
-                    // empty space, and may also be withdrawn for good.
-                    //
-                    // The generator used to emit only WithdrawLeader for an
-                    // on-board leader and then `continue`, so neither the human
-                    // nor the agent could ever relocate a leader. That silently
-                    // removed one of the four actions from the game for both
-                    // sides.
-                    //
-                    // `PlaceLeader` already implements the move: the engine
-                    // removes the leader from its old square before placing it
-                    // at the new one. The current square is occupied, so it is
-                    // never in `leader_spaces`.
-                    if let Some(from) = player_state.get_leader(*leader) {
-                        moves.push(Action::WithdrawLeader(from));
-                    }
-                    for &pos in &leader_spaces {
-                        moves.push(Action::PlaceLeader {
-                            pos,
-                            leader: *leader,
-                        });
-                    }
-                }
-
-                // Catastrophe placements: every legal square (R11.1 includes
-                // empty spaces, not only tiled ones), not the first five in
-                // row-major order.
-                if state.players.get(current_player).num_catastrophes > 0 {
-                    for pos in state.board.find_catastrophe_positions().iter() {
-                        moves.push(Action::PlaceCatastrophe(*pos));
-                    }
-                }
-
-                // Swap tiles (R12): "Discard facedown any number of tiles ...
-                // and refresh that many from the bag" (rulebook L89-90), so
-                // every count up to the number held is a distinct legal move.
-                // Previously only 1-of-a-colour and all-of-a-colour were
-                // offered, so e.g. swapping two of three was unreachable.
-                {
-                    let ps = state.players.get(current_player);
-                    for t in [
-                        TileType::Red,
-                        TileType::Black,
-                        TileType::Green,
-                        TileType::Blue,
-                    ] {
-                        for n in 1..=ps.get_hand(t) {
-                            moves.push(Action::ReplaceTile(crate::eval::tiles_of(t, n)));
-                        }
-                    }
-                }
-
-                moves.push(Action::Pass);
-            }
-            PlayerAction::SelectLeader {
+            Prompt::Normal => normal_turn_moves(state, me),
+            Prompt::SelectLeader {
                 red,
                 blue,
                 green,
                 black,
             } => {
-                // Get the external conflict to check if leaders are still connected
-                let mut any_valid = false;
-                if let Some(conflicts) = &state.external_conflict {
-                    for conflict in &conflicts.conflicts {
-                        // Only generate move if leaders are still connected
-                        if state
-                            .board
-                            .path_find(conflict.attacker_pos, conflict.defender_pos)
-                        {
-                            let leader = conflict.conflict_leader;
-                            match leader {
-                                Leader::Red if *red => {
-                                    moves.push(Action::WarSelectLeader(Leader::Red));
-                                    any_valid = true;
-                                }
-                                Leader::Blue if *blue => {
-                                    moves.push(Action::WarSelectLeader(Leader::Blue));
-                                    any_valid = true;
-                                }
-                                Leader::Green if *green => {
-                                    moves.push(Action::WarSelectLeader(Leader::Green));
-                                    any_valid = true;
-                                }
-                                Leader::Black if *black => {
-                                    moves.push(Action::WarSelectLeader(Leader::Black));
-                                    any_valid = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-
-                // If no valid moves due to disconnection, generate all options
-                // and let the game handle the invalid ones (they get skipped)
-                if !any_valid {
-                    if *red {
-                        moves.push(Action::WarSelectLeader(Leader::Red));
-                    }
-                    if *blue {
-                        moves.push(Action::WarSelectLeader(Leader::Blue));
-                    }
-                    if *green {
-                        moves.push(Action::WarSelectLeader(Leader::Green));
-                    }
-                    if *black {
-                        moves.push(Action::WarSelectLeader(Leader::Black));
-                    }
-                }
+                let selectable = |leader: Leader| match leader {
+                    Leader::Red => *red,
+                    Leader::Blue => *blue,
+                    Leader::Green => *green,
+                    Leader::Black => *black,
+                    Leader::None => false,
+                };
+                war_leader_moves(state, selectable)
             }
-            PlayerAction::TakeTreasure(ts) => {
-                // Rulebook L40 / ruling 2026-10-10: only the treasures nearest a board
-                // edge may be taken while such a treasure remains; ties are the
-                // player's choice. Offering the full set would make the
-                // generator emit moves that `validate_action` rejects.
-                let nearest = ts
+            Prompt::TakeTreasure(treasures) => {
+                // Rulebook L40 / ruling 2026-10-10: only the treasures nearest
+                // a board edge may be taken while one remains; ties are the
+                // player's choice.
+                let nearest = treasures
                     .iter()
                     .map(|t| state.board.edge_distance(*t))
                     .min()
                     .unwrap_or(u8::MAX);
-                for t in ts.iter() {
-                    if state.board.edge_distance(*t) == nearest {
-                        moves.push(Action::TakeTreasure(*t));
-                    }
-                }
+                treasures
+                    .iter()
+                    .filter(|t| state.board.edge_distance(**t) == nearest)
+                    .map(|t| Action::TakeTreasure(*t))
+                    .collect()
             }
-            PlayerAction::BuildMonument(_, types) => {
-                for t in types {
-                    moves.push(Action::BuildMonument(*t));
-                }
-                // Player can also decline to build a monument
-                moves.push(Action::DeclineMonument);
-            }
+            Prompt::BuildMonument(_, monuments) => monuments
+                .iter()
+                .map(|m| Action::BuildMonument(*m))
+                .chain([Action::DeclineMonument])
+                .collect(),
         }
-
-        moves
     }
 }
 
+/// Every action of an ordinary turn, in a fixed order: tiles, leaders,
+/// catastrophes, swaps, pass. Lists are never truncated; breadth is bounded
+/// downstream by `PuctConfig::max_children`, which prunes by prior.
+fn normal_turn_moves(state: &Match, me: Player) -> Vec<Action> {
+    let mut moves = vec![];
+    push_tile_moves(state, me, &mut moves);
+    let hand = state.players.get(me);
+
+    // Rulebook L45-49: a leader moves from off the board or from any space to
+    // an empty non-river space next to a temple, or is withdrawn. Its own
+    // square is occupied, so it is never among the targets. Weakest colour
+    // first for better pruning.
+    let mut leaders = [
+        (Leader::Red, hand.score_red),
+        (Leader::Blue, hand.score_blue),
+        (Leader::Green, hand.score_green),
+        (Leader::Black, hand.score_black),
+    ];
+    leaders.sort_by_key(|(_, score)| *score);
+    let targets: Vec<Pos> = state
+        .board
+        .free_cell_for_leader()
+        .iter()
+        .collect();
+    for (leader, _) in leaders {
+        if let Some(from) = hand.get_leader(leader) {
+            moves.push(Action::WithdrawLeader(from));
+        }
+        moves.extend(
+            targets
+                .iter()
+                .map(|&pos| Action::PlaceLeader { pos, leader }),
+        );
+    }
+
+    // R11.1: any legal square, empty ones included.
+    if hand.num_catastrophes > 0 {
+        moves.extend(
+            state
+                .board
+                .catastrophe_cells()
+                .iter()
+                .map(|pos| Action::PlaceCatastrophe(*pos)),
+        );
+    }
+
+    // R12 (rulebook L89-90): swapping any count up to the number held is a
+    // distinct legal move.
+    for colour in [
+        TileKind::Red,
+        TileKind::Black,
+        TileKind::Green,
+        TileKind::Blue,
+    ] {
+        for count in 1..=hand.get_hand(colour) {
+            moves.push(Action::ReplaceTile(crate::eval::tiles_of(colour, count)));
+        }
+    }
+
+    moves.push(Action::Pass);
+    moves
+}
+
+/// Tile placements, limited to squares next to existing tiles once the board
+/// has more than three of them.
+fn push_tile_moves(state: &Match, me: Player, moves: &mut Vec<Action>) {
+    let kingdom_count = state.board.kingdoms_near_count();
+    let tiles = state.board.connectable_bitboard();
+    let frontier = tiles.dilate();
+    let prune_to_frontier = tiles.count_ones() > 3;
+    let hand = state.players.get(me);
+
+    for x in 0..state.board.height {
+        for y in 0..state.board.width {
+            let pos = pos!(x, y);
+            if prune_to_frontier && !frontier.get(pos) {
+                continue;
+            }
+            let on_river = state.board.river.get(pos);
+            for tile_type in [
+                TileKind::Black,
+                TileKind::Red,
+                TileKind::Green,
+                TileKind::Blue,
+            ] {
+                if hand.get_hand(tile_type) > 0
+                    && state.board.can_place_tile(pos)
+                    && on_river == (tile_type == TileKind::Blue)
+                    && kingdom_count[x as usize][y as usize] <= 2
+                {
+                    moves.push(Action::PlaceTile { pos, tile_type });
+                }
+            }
+        }
+    }
+}
+
+/// War leader choices for leaders still connected to their opponent. If a
+/// disconnection leaves none, every selectable leader is offered and the
+/// engine skips the invalid ones.
+fn war_leader_moves(state: &Match, selectable: impl Fn(Leader) -> bool) -> Vec<Action> {
+    let connected: Vec<Action> = state
+        .pending_wars
+        .iter()
+        .flat_map(|ext| &ext.conflicts)
+        .filter(|c| state.board.path_find(c.attacker_pos, c.defender_pos))
+        .map(|c| c.conflict_leader)
+        .filter(|l| selectable(*l))
+        .map(Action::WarSelectLeader)
+        .collect();
+    if !connected.is_empty() {
+        return connected;
+    }
+    LEADERS
+        .into_iter()
+        .filter(|l| selectable(*l))
+        .map(Action::WarSelectLeader)
+        .collect()
+}
+
+/// Flip a player-1-minus-player-2 value to the side to move (negamax).
+fn for_side_to_move<T: std::ops::Neg<Output = T>>(state: &Match, p1_minus_p2: T) -> T {
+    if state.next_player() == Player::Player1 {
+        p1_minus_p2
+    } else {
+        -p1_minus_p2
+    }
+}
+
+#[derive(Default)]
 pub struct Evaluator;
 
-impl Default for Evaluator {
-    fn default() -> Self {
-        Self {}
-    }
-}
-
 impl minimax::Evaluator for Evaluator {
-    type G = TigrisAndEuphrates;
+    type G = SearchGame;
 
     fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
-        let s1 = state
-            .players
-            .get(Player::Player1)
-            .get_eval(state, Player::Player1);
-        let s2 = state
-            .players
-            .get(Player::Player2)
-            .get_eval(state, Player::Player2);
-
-        // Standard negamax expects: positive = good for player to move
-        // Return value from perspective of player to move
-        let next = state.next_player();
-        if next == Player::Player1 {
-            s1 - s2
-        } else {
-            s2 - s1
-        }
+        let value = |p| state.players.get(p).get_eval(state, p);
+        for_side_to_move(state, value(Player::Player1) - value(Player::Player2))
     }
 }
 
-/// A simple evaluator that only considers the raw score (for testing the old AI)
+/// Raw-score evaluator, the baseline for strength tests.
 #[cfg(test)]
+#[derive(Default)]
 pub struct SimpleEvaluator;
 
 #[cfg(test)]
-impl Default for SimpleEvaluator {
-    fn default() -> Self {
-        Self {}
-    }
-}
-
-#[cfg(test)]
-impl SimpleEvaluator {
-    /// Simple evaluation - just uses raw scores like the old AI
-    fn simple_eval(player_state: &crate::game::PlayerState) -> i16 {
-        let mut s: i16 = 0;
-        // Old evaluation: 20 points for final score
-        s += player_state.calculate_score() as i16 * 20;
-        // 1 point for each raw score point
-        s += player_state.score_sum() as i16;
-        s
-    }
-}
-
-#[cfg(test)]
 impl minimax::Evaluator for SimpleEvaluator {
-    type G = TigrisAndEuphrates;
+    type G = SearchGame;
 
     fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
-        let s1 = Self::simple_eval(state.players.get(Player::Player1));
-        let s2 = Self::simple_eval(state.players.get(Player::Player2));
-
-        // Standard negamax: positive = good for player to move
-        let next = state.next_player();
-        if next == Player::Player1 {
-            s1 - s2
-        } else {
-            s2 - s1
-        }
+        let value = |p| {
+            let seat = state.players.get(p);
+            seat.total_score() as i16 * 20 + seat.score_sum() as i16
+        };
+        for_side_to_move(state, value(Player::Player1) - value(Player::Player2))
     }
 }
 
@@ -569,7 +413,7 @@ impl minimax::Evaluator for SimpleEvaluator {
 /// the extra terms can be tuned without changing the baseline behaviour.
 #[derive(Clone, Copy, Debug)]
 pub struct EngineWeights {
-    /// Weight on the existing tuned heuristic (`PlayerState::get_eval`).
+    /// Weight on the existing tuned heuristic (`SeatState::get_eval`).
     pub base: f32,
     /// Hand tiles matching the player's weakest colour (raising the min score).
     pub weak_tiles: f32,
@@ -612,79 +456,83 @@ impl EngineEvaluator {
         Self { weights }
     }
 
-    fn features(&self, state: &TnEGame, p: Player) -> f32 {
+    /// Weighted value of one seat. Terms with zero weight are skipped, and
+    /// the accumulation order is fixed so results are bit-identical.
+    fn seat_value(&self, state: &Match, player: Player) -> f32 {
         let w = &self.weights;
-        let ps = state.players.get(p);
-        let mut s = w.base * ps.get_eval(state, p) as f32;
+        let seat = state.players.get(player);
+        let mut value = w.base * seat.get_eval(state, player) as f32;
 
         if w.modern != 0.0 {
-            s += w.modern * crate::eval::modern_value(state, p);
+            value += w.modern * crate::eval::modern_value(state, player);
         }
 
         if w.weak_tiles != 0.0 {
-            let scores = [ps.score_red, ps.score_blue, ps.score_green, ps.score_black];
-            let hands = [ps.hand_red, ps.hand_blue, ps.hand_green, ps.hand_black];
+            let scores = [
+                seat.score_red,
+                seat.score_blue,
+                seat.score_green,
+                seat.score_black,
+            ];
+            let hand = [
+                seat.hand_red,
+                seat.hand_blue,
+                seat.hand_green,
+                seat.hand_black,
+            ];
             let weakest = scores
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, v)| **v)
+                .min_by_key(|(_, s)| **s)
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            s += w.weak_tiles * hands[weakest] as f32;
+            value += w.weak_tiles * hand[weakest] as f32;
         }
 
         if w.temples != 0.0 || w.kingdom != 0.0 {
             let connectable = state.board.connectable_bitboard();
-            let mut visited = Bitboard::new();
-            for l in [Leader::Red, Leader::Blue, Leader::Green, Leader::Black] {
-                if let Some(pos) = ps.get_leader(l) {
-                    if w.temples != 0.0 {
-                        s += w.temples
-                            * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
-                    }
-                    if w.kingdom != 0.0 && !visited.get(pos) {
-                        let kmap = state.board.find_kingdom_map_fast(pos, connectable);
-                        visited |= kmap;
-                        s += w.kingdom * kmap.count_ones() as f32;
-                    }
+            let mut counted = Bitboard::new();
+            for pos in LEADERS.into_iter().filter_map(|l| seat.get_leader(l)) {
+                if w.temples != 0.0 {
+                    value +=
+                        w.temples * (pos.neighbors() & state.board.red_tiles).count_ones() as f32;
+                }
+                if w.kingdom != 0.0 && !counted.get(pos) {
+                    let kingdom = state.board.kingdoms_by_cell_fast(pos, connectable);
+                    counted |= kingdom;
+                    value += w.kingdom * kingdom.count_ones() as f32;
                 }
             }
         }
 
         if w.treasure != 0.0 {
-            s += w.treasure * ps.score_treasure as f32;
+            value += w.treasure * seat.score_treasure as f32;
         }
 
         if w.monument != 0.0 {
             let connectable = state.board.connectable_bitboard();
-            for m in &state.monuments {
-                let kmap = state
+            for monument in &state.monuments {
+                let kingdom = state
                     .board
-                    .find_kingdom_map_fast(m.pos_top_left, connectable);
-                for l in m.monument_type.unpack() {
-                    if let Some(pos) = ps.get_leader(l) {
-                        if kmap.get(pos) {
-                            s += w.monument;
-                        }
+                    .kingdoms_by_cell_fast(monument.pos_top_left, connectable);
+                for leader in monument.monument_type.unpack() {
+                    if seat.get_leader(leader).is_some_and(|pos| kingdom.get(pos)) {
+                        value += w.monument;
                     }
                 }
             }
         }
-        s
+        value
     }
 }
 
 impl minimax::Evaluator for EngineEvaluator {
-    type G = TigrisAndEuphrates;
+    type G = SearchGame;
 
     fn evaluate(&self, state: &<Self::G as minimax::Game>::S) -> minimax::Evaluation {
-        let diff = self.features(state, Player::Player1) - self.features(state, Player::Player2);
-        let v = diff.round().clamp(-30_000.0, 30_000.0) as i16;
-        if state.next_player() == Player::Player1 {
-            v
-        } else {
-            -v
-        }
+        let diff =
+            self.seat_value(state, Player::Player1) - self.seat_value(state, Player::Player2);
+        for_side_to_move(state, diff.round().clamp(-30_000.0, 30_000.0) as i16)
     }
 }
 
@@ -705,9 +553,9 @@ mod tests {
     /// silently pruned the best move.
     #[test]
     fn tne_has_no_null_move() {
-        let state = TnEGame::new();
+        let state = Match::new();
         assert!(
-            <TigrisAndEuphrates as minimax::Game>::null_move(&state).is_none(),
+            <SearchGame as minimax::Game>::null_move(&state).is_none(),
             "T&E has no null move: Pass spends one of the two actions in a turn"
         );
     }
@@ -717,7 +565,7 @@ mod tests {
     /// turn, the two are the same seat in 2p, which used to invert the sign.
     #[test]
     fn terminal_value_is_signed_from_the_next_seat() {
-        let mut game = TnEGame::with_start(2, 7, Player::Player1);
+        let mut game = Match::with_start(2, 7, Player::Player1);
         game.players.0[0].score_red = 3;
         game.players.0[0].score_blue = 3;
         game.players.0[0].score_green = 3;
@@ -727,16 +575,16 @@ mod tests {
         game.players.0[1].score_green = 1;
         game.players.0[1].score_black = 1;
         game.state.clear();
-        game.player_turn = Player::Player2;
+        game.active_seat = Player::Player2;
         game.last_player = Player::Player2;
         game.last_action_player = Player::Player2;
-        game.play_action_stack = vec![
-            (Player::Player2, PlayerAction::Normal),
-            (Player::Player2, PlayerAction::Normal),
+        game.prompt_stack = vec![
+            (Player::Player2, Prompt::Normal),
+            (Player::Player2, Prompt::Normal),
         ];
 
         assert_eq!(
-            <TigrisAndEuphrates as minimax::Game>::get_winner(&game),
+            <SearchGame as minimax::Game>::get_winner(&game),
             Some(minimax::Winner::PlayerJustMoved),
             "P1 won, so the value is a loss for the player to move (P2)"
         );
@@ -746,7 +594,7 @@ mod tests {
         game.players.0[1].score_green = 5;
         game.players.0[1].score_black = 5;
         assert_eq!(
-            <TigrisAndEuphrates as minimax::Game>::get_winner(&game),
+            <SearchGame as minimax::Game>::get_winner(&game),
             Some(minimax::Winner::PlayerToMove),
             "P2 won and is also the player to move"
         );
@@ -762,17 +610,17 @@ mod tests {
             let mut engine = crate::arena::build_engine(depth, 0, 0xBEEF, EngineWeights::default());
             let mut cur = state.clone();
             let mut plies = 0;
-            while <TigrisAndEuphrates as minimax::Game>::get_winner(&cur).is_none() && plies < 24 {
+            while <SearchGame as minimax::Game>::get_winner(&cur).is_none() && plies < 24 {
                 let m = match engine.choose_move(&cur) {
                     Some(m) => m,
                     None => break,
                 };
                 let gs = cur.next_state();
                 assert!(
-                    cur.validate_action(m, gs).is_ok(),
+                    cur.check_action(m, gs).is_ok(),
                     "engine produced an inapplicable move at ply {plies}: {m:?}"
                 );
-                match cur.process(m) {
+                match cur.try_step(m) {
                     Ok(_) => {}
                     Err(_) => panic!("valid move failed to process at ply {plies}"),
                 }
@@ -783,15 +631,15 @@ mod tests {
 
     /// Helper function to play a single game between two strategies
     /// Returns the winner (Player1, Player2, or None for draw)
-    fn play_game<S1: Strategy<TigrisAndEuphrates>, S2: Strategy<TigrisAndEuphrates>>(
+    fn play_game<S1: Strategy<SearchGame>, S2: Strategy<SearchGame>>(
         p1_strategy: &mut S1,
         p2_strategy: &mut S2,
         max_moves: usize,
     ) -> Player {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         let mut move_count = 0;
 
-        while TigrisAndEuphrates::get_winner(&game).is_none() && move_count < max_moves {
+        while SearchGame::get_winner(&game).is_none() && move_count < max_moves {
             let curr_player = game.next_player();
             let m = match curr_player {
                 Player::Player1 => p1_strategy.choose_move(&game),
@@ -803,7 +651,7 @@ mod tests {
                 Some(mv) => {
                     // `apply` clones and returns the successor; the caller MUST
                     // adopt it (see the minimax `Game::apply` contract).
-                    if let Some(next) = TigrisAndEuphrates::apply(&mut game, mv) {
+                    if let Some(next) = SearchGame::apply(&mut game, mv) {
                         game = next;
                     }
                     move_count += 1;
@@ -833,12 +681,12 @@ mod tests {
         for seed in 0u64..8 {
             // Both seats: play the improved AI first, then second.
             for improved_is_p1 in [true, false] {
-                let mut game = TnEGame::with_start(2, seed, Player::Player1);
+                let mut game = Match::with_start(2, seed, Player::Player1);
                 let mut improved_ai = Negamax::new(Evaluator::default(), 2);
                 let mut simple_ai = Negamax::new(SimpleEvaluator::default(), 1);
 
                 let mut moves = 0;
-                while TigrisAndEuphrates::get_winner(&game).is_none() && moves < 200 {
+                while SearchGame::get_winner(&game).is_none() && moves < 200 {
                     let cur = game.next_player();
                     let improved_to_move = (cur == Player::Player1) == improved_is_p1;
                     let m = if improved_to_move {
@@ -846,7 +694,7 @@ mod tests {
                     } else {
                         simple_ai.choose_move(&game)
                     };
-                    match m.and_then(|mv| TigrisAndEuphrates::apply(&mut game, mv)) {
+                    match m.and_then(|mv| SearchGame::apply(&mut game, mv)) {
                         Some(next) => {
                             game = next;
                             moves += 1;
@@ -896,7 +744,7 @@ mod tests {
 
             // Use depth 2 for faster tests
             let mut ai_strategy = Negamax::new(Evaluator::default(), 2);
-            let mut random_strategy = Random::<TigrisAndEuphrates>::new();
+            let mut random_strategy = Random::<SearchGame>::new();
 
             let winner = if ai_is_p1 {
                 play_game(&mut ai_strategy, &mut random_strategy, 200)
@@ -1002,7 +850,7 @@ mod tests {
             .collect();
         let spaces: Vec<Pos> = state
             .board
-            .find_empty_leader_space_next_to_red()
+            .free_cell_for_leader()
             .iter()
             .collect();
         let unplaced: Vec<Leader> = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black]
@@ -1044,11 +892,11 @@ mod tests {
         let mut game = crate::maps::MapSpec::default_map().start_game(2, 0x1EAD);
         let start = game
             .board
-            .find_empty_leader_space_next_to_red()
+            .free_cell_for_leader()
             .iter()
             .next()
             .expect("fixture needs a leader space");
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: start,
             leader: Leader::Red,
         })
@@ -1083,7 +931,7 @@ mod tests {
 
         // And the move really relocates the leader through the engine.
         let to = destinations[0];
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: to,
             leader: Leader::Red,
         })
@@ -1111,10 +959,10 @@ mod tests {
             .collect();
         let ps = state.players.get(state.next_player());
         for t in [
-            TileType::Red,
-            TileType::Black,
-            TileType::Green,
-            TileType::Blue,
+            TileKind::Red,
+            TileKind::Black,
+            TileKind::Green,
+            TileKind::Blue,
         ] {
             let have = ps.get_hand(t);
             for n in 1..=have {
@@ -1133,11 +981,11 @@ mod tests {
     /// war opened and never cleared, so `is_connectable` reported that cell
     /// occupied for the rest of the game. A catastrophe landing there would
     /// leave the two tile groups on either side falsely fused across an empty
-    /// space, feeding `neighboring_kingdoms` and therefore war detection.
+    /// space, feeding `adjacent_kingdoms` and therefore war detection.
     #[test]
     fn unification_marker_is_cleared_when_the_war_ends() {
-        let mut game = TnEGame::new();
-        game.process(Action::PlaceLeader {
+        let mut game = Match::new();
+        game.try_step(Action::PlaceLeader {
             pos: pos!(1, 0),
             leader: Leader::Black,
         })
@@ -1145,27 +993,27 @@ mod tests {
         // Hands refresh at the end of every turn, so top them up at the point
         // of use rather than once at the top.
         game.players.get_mut(Player::Player1).hand_red = 5;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 3),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(0, 3),
             leader: Leader::Black,
         })
         .unwrap();
         game.players.get_mut(Player::Player2).hand_black = 5;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(0, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
 
         game.players.get_mut(Player::Player1).hand_black = 5;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(1, 2),
-            tile_type: TileType::Black,
+            tile_type: TileKind::Black,
         })
         .unwrap();
         assert_eq!(
@@ -1174,13 +1022,13 @@ mod tests {
             "the marker is set while the war is open"
         );
 
-        game.process(Action::WarSelectLeader(Leader::Black))
+        game.try_step(Action::WarSelectLeader(Leader::Black))
             .unwrap();
         game.players.get_mut(Player::Player1).hand_black = 5;
-        game.process(Action::AddSupport(2)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(2)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
-        assert!(game.external_conflict.is_none(), "the war is over");
+        assert!(game.pending_wars.is_none(), "the war is over");
         assert_eq!(
             game.board.unification_tile, None,
             "the unification tile is removed when the war ends (L78)"
@@ -1197,24 +1045,24 @@ mod tests {
     /// revolt offered it.
     #[test]
     fn placing_a_green_trader_onto_treasures_collects_them() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
         // One kingdom holding two treasures, with a red temple next to the
         // empty square the trader moves onto. The setup used to leave an
         // empty cell between the treasures and have the leader join the two
         // groups, which L45-49 forbids now that leaderless groups count.
-        game.board.set_tile_type(pos!(3, 5), TileType::Red);
-        game.board.set_tile_type(pos!(3, 6), TileType::Red);
-        game.board.set_tile_type(pos!(3, 7), TileType::Black);
-        game.board.set_tile_type(pos!(3, 8), TileType::Red);
+        game.board.set_tile_type(pos!(3, 5), TileKind::Red);
+        game.board.set_tile_type(pos!(3, 6), TileKind::Red);
+        game.board.set_tile_type(pos!(3, 7), TileKind::Black);
+        game.board.set_tile_type(pos!(3, 8), TileKind::Red);
         game.board.set_treasure(pos!(3, 5), true);
         game.board.set_treasure(pos!(3, 7), true);
 
         let target = pos!(3, 9);
         assert_eq!(game.board.get_leader(target), Leader::None);
-        assert_eq!(game.board.get_tile_type(target), TileType::Empty);
+        assert_eq!(game.board.get_tile_type(target), TileKind::Empty);
 
         let before = 2; // the two placed above
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: target,
             leader: Leader::Green,
         })
@@ -1226,9 +1074,9 @@ mod tests {
             "the trader must actually be on the board"
         );
         let offered = game
-            .play_action_stack
+            .prompt_stack
             .iter()
-            .any(|(_, a)| matches!(a, PlayerAction::TakeTreasure(_)));
+            .any(|(_, a)| matches!(a, Prompt::TakeTreasure(_)));
         assert!(
             offered,
             "a green trader landing in a kingdom with two treasures must be \
@@ -1238,9 +1086,9 @@ mod tests {
 
     #[test]
     fn revolt_treasure_grab_uses_the_surviving_leader_square() {
-        let mut game = TnEGame::new();
-        game.board.set_tile_type(pos!(3, 5), TileType::Red);
-        game.board.set_tile_type(pos!(3, 7), TileType::Black);
+        let mut game = Match::new();
+        game.board.set_tile_type(pos!(3, 5), TileKind::Red);
+        game.board.set_tile_type(pos!(3, 7), TileKind::Black);
         game.board.set_treasure(pos!(3, 5), true);
         game.board.set_treasure(pos!(3, 7), true);
 
@@ -1250,14 +1098,14 @@ mod tests {
         game.players.0[1].placed_green_leader = Some(pos!(3, 6));
 
         // P1 attacks it. Equal base strength, so the tie goes to P2.
-        game.process(Action::PlaceLeader {
+        game.try_step(Action::PlaceLeader {
             pos: pos!(3, 4),
             leader: Leader::Green,
         })
         .unwrap();
-        assert!(game.internal_conflict.is_some());
-        game.process(Action::AddSupport(0)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        assert!(game.pending_revolt.is_some());
+        game.try_step(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         assert_eq!(
             game.board.get_leader(pos!(3, 6)),
@@ -1265,9 +1113,9 @@ mod tests {
             "P2's trader survived the revolt"
         );
         let offered = game
-            .play_action_stack
+            .prompt_stack
             .iter()
-            .any(|(_, a)| matches!(a, PlayerAction::TakeTreasure(_)));
+            .any(|(_, a)| matches!(a, Prompt::TakeTreasure(_)));
         assert!(
             offered,
             "the surviving green trader still sits in a kingdom with two \
@@ -1289,10 +1137,10 @@ mod tests {
     /// other leader, so it must disintegrate.
     #[test]
     fn losing_leader_does_not_protect_its_own_temple() {
-        let mut game = TnEGame::new();
+        let mut game = Match::new();
 
         // P2's kingdom on the left.
-        game.board.set_tile_type(pos!(3, 6), TileType::Red);
+        game.board.set_tile_type(pos!(3, 6), TileKind::Red);
         game.board.set_leader(pos!(3, 7), Leader::Red);
         game.board.set_player(pos!(3, 7), Player::Player2);
         game.players.0[1].placed_red_leader = Some(pos!(3, 7));
@@ -1302,26 +1150,26 @@ mod tests {
         game.board.set_leader(pos!(3, 9), Leader::Red);
         game.board.set_player(pos!(3, 9), Player::Player1);
         game.players.0[0].placed_red_leader = Some(pos!(3, 9));
-        game.board.set_tile_type(pos!(3, 10), TileType::Red);
+        game.board.set_tile_type(pos!(3, 10), TileKind::Red);
 
         assert_eq!(
             game.board.get_tile_type(pos!(3, 10)),
-            TileType::Red,
+            TileKind::Red,
             "the temple must exist before the war"
         );
 
         // Both sides hold exactly one red tile, so the attacker (P1) loses the
         // tie and its leader is taken off the board.
         game.players.0[0].hand_red = 5;
-        game.process(Action::PlaceTile {
+        game.try_step(Action::PlaceTile {
             pos: pos!(3, 8),
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         })
         .unwrap();
-        game.process(Action::WarSelectLeader(Leader::Red)).unwrap();
+        game.try_step(Action::WarSelectLeader(Leader::Red)).unwrap();
         game.players.0[1].hand_red = 5;
-        game.process(Action::AddSupport(0)).unwrap();
-        game.process(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
+        game.try_step(Action::AddSupport(0)).unwrap();
 
         assert_eq!(
             game.board.get_leader(pos!(3, 9)),
@@ -1330,7 +1178,7 @@ mod tests {
         );
         assert_eq!(
             game.board.get_tile_type(pos!(3, 10)),
-            TileType::Empty,
+            TileKind::Empty,
             "its temple touches no other leader, so it disintegrates (L73/L74)"
         );
         assert_eq!(
@@ -1351,7 +1199,7 @@ mod tests {
         let t = Instant::now();
         let mut acc = 0usize;
         for _ in 0..n {
-            acc += g.board.nearby_kingdom_count()[0][0] as usize;
+            acc += g.board.kingdoms_near_count()[0][0] as usize;
         }
         let d_count = t.elapsed();
         std::hint::black_box(acc);
@@ -1359,7 +1207,7 @@ mod tests {
         let t = Instant::now();
         let mut acc2 = 0usize;
         for _ in 0..n {
-            acc2 += g.board.find_empty_leader_space_next_to_red().count_ones() as usize;
+            acc2 += g.board.free_cell_for_leader().count_ones() as usize;
         }
         let d_leaders = t.elapsed();
         std::hint::black_box(acc2);
@@ -1384,7 +1232,7 @@ mod tests {
         let t = Instant::now();
         for _ in 0..n {
             for a in &acts {
-                std::hint::black_box(g.validate_action(*a, g.next_state()).is_ok());
+                std::hint::black_box(g.check_action(*a, g.next_state()).is_ok());
             }
         }
         let d_val = t.elapsed();
@@ -1401,7 +1249,7 @@ mod tests {
         let mut acc5 = 0usize;
         for _ in 0..n {
             let mut c = g.clone();
-            if c.process(Action::Pass).is_ok() {
+            if c.try_step(Action::Pass).is_ok() {
                 acc5 += 1;
             }
         }
@@ -1436,11 +1284,11 @@ mod tests {
 
         let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / n as f64;
         println!("  prior_weights ({tiles} tiles)   {:>9.2}", per(d_prior));
-        println!("  TnEGame::clone             {:>9.2}", per(d_clone));
+        println!("  Match::clone             {:>9.2}", per(d_clone));
         println!("  clone + process(Pass)      {:>9.2}", per(d_process));
         println!("  tuned_value (leaf eval)    {:>9.2}", per(d_eval));
         println!("BENCH per-call microseconds:");
-        println!("  nearby_kingdom_count      {:>9.2}", per(d_count));
+        println!("  kingdoms_near_count      {:>9.2}", per(d_count));
         println!("  find_empty_leader_spaces  {:>9.2}", per(d_leaders));
         println!("  generate_moves (raw)      {:>9.2}", per(d_gen));
         println!("  legal_actions (total)     {:>9.2}", per(d_legal));
@@ -1460,10 +1308,10 @@ mod tests {
         let state = crate::maps::MapSpec::default_map().start_game(2, 0x5A9);
         let ps = state.players.get(state.next_player());
         let expected: Vec<Tiles> = [
-            TileType::Red,
-            TileType::Blue,
-            TileType::Green,
-            TileType::Black,
+            TileKind::Red,
+            TileKind::Blue,
+            TileKind::Green,
+            TileKind::Black,
         ]
         .into_iter()
         .flat_map(|t| (1..=ps.get_hand(t)).map(move |n| crate::eval::tiles_of(t, n)))
@@ -1559,7 +1407,7 @@ mod tests {
                     let winner = match (i, j) {
                         // Random vs others
                         (0, 1) => {
-                            let mut p1 = Random::<TigrisAndEuphrates>::new();
+                            let mut p1 = Random::<SearchGame>::new();
                             let mut p2 = Negamax::new(SimpleEvaluator::default(), 1);
                             if i_is_p1 {
                                 play_game(&mut p1, &mut p2, 200)
@@ -1568,7 +1416,7 @@ mod tests {
                             }
                         }
                         (0, 2) => {
-                            let mut p1 = Random::<TigrisAndEuphrates>::new();
+                            let mut p1 = Random::<SearchGame>::new();
                             let mut p2 = Negamax::new(SimpleEvaluator::default(), 2);
                             if i_is_p1 {
                                 play_game(&mut p1, &mut p2, 200)
@@ -1577,7 +1425,7 @@ mod tests {
                             }
                         }
                         (0, 3) => {
-                            let mut p1 = Random::<TigrisAndEuphrates>::new();
+                            let mut p1 = Random::<SearchGame>::new();
                             let mut p2 = Negamax::new(Evaluator::default(), 1);
                             if i_is_p1 {
                                 play_game(&mut p1, &mut p2, 200)
@@ -1586,7 +1434,7 @@ mod tests {
                             }
                         }
                         (0, 4) => {
-                            let mut p1 = Random::<TigrisAndEuphrates>::new();
+                            let mut p1 = Random::<SearchGame>::new();
                             let mut p2 = Negamax::new(Evaluator::default(), 2);
                             if i_is_p1 {
                                 play_game(&mut p1, &mut p2, 200)

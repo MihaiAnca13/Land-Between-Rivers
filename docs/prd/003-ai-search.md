@@ -96,7 +96,7 @@ of the current baseline, not the target.
 ## 6. Domain-specific leaf evaluator
 
 - A22: `DomainEvaluator` blends, per player:
-  - finalised `calculate_score()` (min colour after treasures) — dominant term,
+  - finalised `total_score()` (min colour after treasures) — dominant term,
   - colour balance penalty (max−min spread),
   - leader presence and adjacency to temples,
   - kingdom size and matching-tile counts,

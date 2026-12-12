@@ -103,7 +103,7 @@ faster overall, 79 s → ~14 s** on a fixed 16-game 4p benchmark, results
 byte-identical at every step.
 
 Per simulation ~49–55 µs, of which **2.7 expansions × 14.4 µs `expand()` is
-~80%**. Wins: hoisting `nearby_kingdom_count` out of per-move validation (~200
+~80%**. Wins: hoisting `kingdoms_near_count` out of per-move validation (~200
 board-wide flood fills per expansion), precomputing leader kingdoms in
 `prior_weights` (~1800 per expansion), `sort_by_cached_key`, keys precomputed
 before the top-K sort, a membership mask replacing an O(n²) `contains`, and an

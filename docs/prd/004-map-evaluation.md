@@ -15,7 +15,7 @@ This is the final section of the PRD and the capstone of the AI work.
   - optional `land_mask` constraints.
 - E2: The default `MapSpec` reproduces the rulebook board exactly (so existing
   tests and perft results are unchanged).
-- E3: `MapSpec::to_board()` builds a `Board`; `TnEGame::with_map(spec, players,
+- E3: `MapSpec::to_board()` builds a `Board`; `Match::with_map(spec, players,
   seed)` starts a game on it.
 
 ## 2. Generation

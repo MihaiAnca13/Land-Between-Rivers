@@ -1,6 +1,6 @@
 //! Land Between Rivers bridge for the live AI service.
 //!
-//! The donor engine is the policy: an LBR position is mapped onto `TnEGame`,
+//! The donor engine is the policy: an LBR position is mapped onto `Match`,
 //! the shipped `az` agent picks an action, and that action is returned in LBR's
 //! own vocabulary. The rules that *apply* the action stay in `LBRrules.js`, run
 //! headlessly by the Django worker, so no rule is duplicated here.
@@ -17,8 +17,8 @@ use crate::az::{self, AzAgent, AzConfig, SharedNet};
 #[path = "lbr_wasm.rs"]
 mod wasm;
 use crate::game::{
-    Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType,
-    MoveHistory, Player, PlayerAction, PlayerState, Players, Pos, Rng, TileType, Tiles, TnEGame, W,
+    Bitboard, Board, Conflict, WarSet, Stage, Leader, Monument, MonumentKind,
+    MoveLog, Player, Prompt, SeatState, Players, Pos, Rng, TileKind, Tiles, Match, W,
 };
 use crate::nn::Net;
 
@@ -185,12 +185,12 @@ fn player_of(seat: usize) -> Result<Player, String> {
     Ok(player)
 }
 
-fn colour_tile(letter: &str) -> Result<TileType, String> {
+fn colour_tile(letter: &str) -> Result<TileKind, String> {
     match letter {
-        "R" => Ok(TileType::Red),
-        "B" => Ok(TileType::Blue),
-        "G" => Ok(TileType::Green),
-        "K" => Ok(TileType::Black),
+        "R" => Ok(TileKind::Red),
+        "B" => Ok(TileKind::Blue),
+        "G" => Ok(TileKind::Green),
+        "K" => Ok(TileKind::Black),
         other => Err(format!("unknown colour {other}")),
     }
 }
@@ -205,13 +205,13 @@ fn colour_leader(letter: &str) -> Result<Leader, String> {
     }
 }
 
-fn tile_letter(tile: TileType) -> Result<&'static str, String> {
+fn tile_letter(tile: TileKind) -> Result<&'static str, String> {
     match tile {
-        TileType::Red => Ok("R"),
-        TileType::Blue => Ok("B"),
-        TileType::Green => Ok("G"),
-        TileType::Black => Ok("K"),
-        TileType::Empty => Err("empty tile has no colour".into()),
+        TileKind::Red => Ok("R"),
+        TileKind::Blue => Ok("B"),
+        TileKind::Green => Ok("G"),
+        TileKind::Black => Ok("K"),
+        TileKind::Empty => Err("empty tile has no colour".into()),
     }
 }
 
@@ -225,37 +225,37 @@ fn leader_letter(leader: Leader) -> Result<&'static str, String> {
     }
 }
 
-fn monument_type(code: &str) -> Result<MonumentType, String> {
+fn monument_type(code: &str) -> Result<MonumentKind, String> {
     match code {
-        "RG" => Ok(MonumentType::RedGreen),
-        "RB" => Ok(MonumentType::RedBlue),
-        "GB" => Ok(MonumentType::GreenBlue),
-        "KR" => Ok(MonumentType::BlackRed),
-        "KG" => Ok(MonumentType::BlackGreen),
-        "KB" => Ok(MonumentType::BlackBlue),
+        "RG" => Ok(MonumentKind::RedGreen),
+        "RB" => Ok(MonumentKind::RedBlue),
+        "GB" => Ok(MonumentKind::GreenBlue),
+        "KR" => Ok(MonumentKind::BlackRed),
+        "KG" => Ok(MonumentKind::BlackGreen),
+        "KB" => Ok(MonumentKind::BlackBlue),
         other => Err(format!("unknown monument {other}")),
     }
 }
 
-fn monument_code(monument: MonumentType) -> &'static str {
+fn monument_code(monument: MonumentKind) -> &'static str {
     match monument {
-        MonumentType::RedGreen => "RG",
-        MonumentType::RedBlue => "RB",
-        MonumentType::GreenBlue => "GB",
-        MonumentType::BlackRed => "KR",
-        MonumentType::BlackGreen => "KG",
-        MonumentType::BlackBlue => "KB",
+        MonumentKind::RedGreen => "RG",
+        MonumentKind::RedBlue => "RB",
+        MonumentKind::GreenBlue => "GB",
+        MonumentKind::BlackRed => "KR",
+        MonumentKind::BlackGreen => "KG",
+        MonumentKind::BlackBlue => "KB",
     }
 }
 
-fn count_in_kingdom(board: &Board, at: Pos, colour: TileType, unification: Option<Pos>) -> u8 {
-    let kingdom = board.find_kingdom_excluding(at, unification);
+fn count_in_kingdom(board: &Board, at: Pos, colour: TileKind, unification: Option<Pos>) -> u8 {
+    let kingdom = board.kingdom_at_excluding(at, unification);
     let tiles = match colour {
-        TileType::Red => board.red_tiles,
-        TileType::Blue => board.blue_tiles,
-        TileType::Green => board.green_tiles,
-        TileType::Black => board.black_tiles,
-        TileType::Empty => Bitboard::new(),
+        TileKind::Red => board.red_tiles,
+        TileKind::Blue => board.blue_tiles,
+        TileKind::Green => board.green_tiles,
+        TileKind::Black => board.black_tiles,
+        TileKind::Empty => Bitboard::new(),
     };
     (kingdom.map & tiles).count_ones()
 }
@@ -330,10 +330,10 @@ fn lbr_board(state: &LbrState) -> Result<Board, String> {
         }
         match state.tiles.get(index).copied().unwrap_or(0) {
             0 => {}
-            1 => board.set_tile_type(pos, TileType::Red),
-            2 => board.set_tile_type(pos, TileType::Blue),
-            3 => board.set_tile_type(pos, TileType::Green),
-            4 => board.set_tile_type(pos, TileType::Black),
+            1 => board.set_tile_type(pos, TileKind::Red),
+            2 => board.set_tile_type(pos, TileKind::Blue),
+            3 => board.set_tile_type(pos, TileKind::Green),
+            4 => board.set_tile_type(pos, TileKind::Black),
             5 => {} // facedown monument cell; the monument bitboard is set below
             other => return Err(format!("bad tile code {other} at {index}")),
         }
@@ -365,9 +365,9 @@ fn lbr_board(state: &LbrState) -> Result<Board, String> {
 }
 
 fn lbr_players(state: &LbrState) -> Result<Players, String> {
-    let mut players = [PlayerState::new(); 4];
+    let mut players = [SeatState::new(); 4];
     for (seat, record) in state.players.iter().enumerate().take(state.num_seats) {
-        let mut p = PlayerState::new();
+        let mut p = SeatState::new();
         p.hand_red = record.hand.red;
         p.hand_blue = record.hand.blue;
         p.hand_green = record.hand.green;
@@ -387,7 +387,7 @@ fn lbr_players(state: &LbrState) -> Result<Players, String> {
     Ok(Players(players))
 }
 
-fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
+fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<Match, String> {
     if state.num_seats < 2 || state.num_seats > 4 {
         return Err(format!("numSeats {} is not 2..4", state.num_seats));
     }
@@ -395,10 +395,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
     let players = lbr_players(state)?;
     let active = player_of(state.active_seat)?;
 
-    let mut game = TnEGame {
+    let mut game = Match {
         board,
         players,
-        move_history: MoveHistory::new(),
+        move_history: MoveLog::new(),
         bag: Tiles {
             red: state.bag.red,
             blue: state.bag.blue,
@@ -420,14 +420,14 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?,
-        state: vec![GameState::Normal],
-        play_action_stack: Vec::new(),
-        player_turn: active,
+        state: vec![Stage::Normal],
+        prompt_stack: Vec::new(),
+        active_seat: active,
         last_player: Player::None,
         last_player_normal_action: Player::None,
         last_action_player: Player::None,
-        internal_conflict: None,
-        external_conflict: None,
+        pending_revolt: None,
+        pending_wars: None,
         num_players: state.num_seats as u8,
         start_player: Player::Player1,
         rng: Rng::new(seed),
@@ -439,10 +439,10 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
     // the turn the moment the war/monument resolves. Queue them underneath the
     // pending action.
     let pending_actions_left = 2u32.saturating_sub(state.actions_used);
-    let with_remaining_actions = |pending: Vec<(Player, PlayerAction)>| {
+    let with_remaining_actions = |pending: Vec<(Player, Prompt)>| {
         let mut stack = Vec::with_capacity(pending.len() + pending_actions_left as usize);
         for _ in 0..pending_actions_left {
-            stack.push((active, PlayerAction::Normal));
+            stack.push((active, Prompt::Normal));
         }
         stack.extend(pending);
         stack
@@ -452,7 +452,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
         None => {
             let actions_left = 2u32.saturating_sub(state.actions_used).max(1);
             for _ in 0..actions_left {
-                game.play_action_stack.push((active, PlayerAction::Normal));
+                game.prompt_stack.push((active, Prompt::Normal));
             }
         }
         Some(pending) => match pending.kind.as_str() {
@@ -466,11 +466,11 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     .iter()
                     .map(|code| monument_type(code))
                     .collect::<Result<Vec<_>, _>>()?;
-                game.play_action_stack = with_remaining_actions(vec![(
+                game.prompt_stack = with_remaining_actions(vec![(
                     player_of(pending.seat)?,
-                    PlayerAction::BuildMonument(pos_of(offer.at)?, types),
+                    Prompt::BuildMonument(pos_of(offer.at)?, types),
                 )]);
-                game.state = vec![GameState::BuildMonument];
+                game.state = vec![Stage::BuildMonument];
             }
             "warOrder" => {
                 let war = state.war.as_ref().ok_or("warOrder without a war")?;
@@ -480,13 +480,13 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     .iter()
                     .map(|c| conflict(c, false, &game.board, unification))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut flags = PlayerAction::SelectLeader {
+                let mut flags = Prompt::SelectLeader {
                     red: false,
                     blue: false,
                     green: false,
                     black: false,
                 };
-                if let PlayerAction::SelectLeader {
+                if let Prompt::SelectLeader {
                     red,
                     blue,
                     green,
@@ -503,14 +503,14 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                         }
                     }
                 }
-                game.external_conflict = Some(ExternalConflict {
+                game.pending_wars = Some(WarSet {
                     conflicts,
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.play_action_stack =
+                game.prompt_stack =
                     with_remaining_actions(vec![(player_of(pending.seat)?, flags)]);
-                game.state = vec![GameState::WarSelectLeader];
+                game.state = vec![Stage::WarSelectLeader];
             }
             "warSupport" => {
                 let war = state.war.as_ref().ok_or("warSupport without a war")?;
@@ -521,7 +521,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                         .ok_or("warSupport without a colour")?,
                 )?;
                 let unification = game.board.unification_tile;
-                game.external_conflict = Some(ExternalConflict {
+                game.pending_wars = Some(WarSet {
                     conflicts: war
                         .conflicts
                         .iter()
@@ -530,23 +530,23 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.play_action_stack = with_remaining_actions(vec![(
+                game.prompt_stack = with_remaining_actions(vec![(
                     player_of(pending.seat)?,
-                    PlayerAction::AddSupport(colour),
+                    Prompt::AddSupport(colour),
                 )]);
-                game.state = vec![GameState::AddSupport];
+                game.state = vec![Stage::AddSupport];
             }
             "revoltSupport" => {
                 let revolt = state
                     .revolt
                     .as_ref()
                     .ok_or("revoltSupport without a revolt")?;
-                game.internal_conflict = Some(revolt_conflict(revolt, &game.board)?);
-                game.play_action_stack = with_remaining_actions(vec![(
+                game.pending_revolt = Some(revolt_conflict(revolt, &game.board)?);
+                game.prompt_stack = with_remaining_actions(vec![(
                     player_of(pending.seat)?,
-                    PlayerAction::AddSupport(TileType::Red),
+                    Prompt::AddSupport(TileKind::Red),
                 )]);
-                game.state = vec![GameState::AddSupport];
+                game.state = vec![Stage::AddSupport];
             }
             other => return Err(format!("unsupported pending kind {other}")),
         },
@@ -556,7 +556,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<TnEGame, String> {
 }
 
 fn choose_with_donor(
-    game: &TnEGame,
+    game: &Match,
     sims: u32,
     alpha: f32,
     net: Option<&Net>,
@@ -607,7 +607,7 @@ fn fallback_action(state: &LbrState) -> Value {
 fn donor_action_to_lbr(
     action: crate::game::Action,
     state: &LbrState,
-    game: &TnEGame,
+    game: &Match,
 ) -> Result<Value, String> {
     use crate::game::Action as A;
     Ok(match action {
@@ -761,12 +761,12 @@ mod tests {
         assert_eq!(game.board.unification_tile, None);
         assert_eq!(game.players.get(Player::Player1).hand_sum(), 6);
         assert_eq!(game.num_players, 4);
-        assert_eq!(game.player_turn, Player::Player1);
-        assert_eq!(game.play_action_stack.len(), 2);
+        assert_eq!(game.active_seat, Player::Player1);
+        assert_eq!(game.prompt_stack.len(), 2);
         assert!(game
-            .play_action_stack
+            .prompt_stack
             .iter()
-            .all(|(p, a)| *p == Player::Player1 && *a == PlayerAction::Normal));
+            .all(|(p, a)| *p == Player::Player1 && *a == Prompt::Normal));
     }
 
     #[test]
@@ -783,14 +783,14 @@ mod tests {
         let parsed: LbrState = serde_json::from_value(request["state"].clone()).unwrap();
         let game = lbr_to_donor(&parsed, 3).unwrap();
 
-        assert_eq!(game.play_action_stack.len(), 2);
+        assert_eq!(game.prompt_stack.len(), 2);
         assert_eq!(
-            game.play_action_stack[0],
-            (Player::Player1, PlayerAction::Normal)
+            game.prompt_stack[0],
+            (Player::Player1, Prompt::Normal)
         );
         assert!(matches!(
-            game.play_action_stack[1].1,
-            PlayerAction::BuildMonument(..)
+            game.prompt_stack[1].1,
+            Prompt::BuildMonument(..)
         ));
     }
 
@@ -826,12 +826,12 @@ mod tests {
         let parsed: LbrState = serde_json::from_value(request["state"].clone()).unwrap();
         let game = lbr_to_donor(&parsed, 3).unwrap();
 
-        assert_eq!(game.state, vec![GameState::BuildMonument]);
+        assert_eq!(game.state, vec![Stage::BuildMonument]);
         assert_eq!(game.next_player(), Player::Player2);
         match game.next_action() {
-            PlayerAction::BuildMonument(pos, types) => {
+            Prompt::BuildMonument(pos, types) => {
                 assert_eq!(pos, Pos { x: 1, y: 4 });
-                assert_eq!(types, vec![MonumentType::RedGreen, MonumentType::RedBlue]);
+                assert_eq!(types, vec![MonumentKind::RedGreen, MonumentKind::RedBlue]);
             }
             other => panic!("unexpected pending decision {other:?}"),
         }

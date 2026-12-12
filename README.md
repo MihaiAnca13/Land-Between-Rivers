@@ -100,5 +100,5 @@ This is an unofficial fan project. It is not affiliated with, endorsed by, or
 sponsored by Reiner Knizia or the publishers of *Tigris & Euphrates*. The game
 name and rules belong to their respective owners.
 
-The art assets in this repository were generated with AI. The implementation was
-inspired by [0b01/tigris-and-euphrates](https://github.com/0b01/tigris-and-euphrates/tree/main).
+The art assets in this repository were generated with AI. The rules engine was
+inspired from [0b01/tigris-and-euphrates](https://github.com/0b01/tigris-and-euphrates/tree/main).

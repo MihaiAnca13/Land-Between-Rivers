@@ -21,7 +21,7 @@
 
 use crate::eval::{self, DomainEvaluator};
 use crate::features::{self, ActionSlot, NFEAT};
-use crate::game::{Action, Player, Rng, TnEGame};
+use crate::game::{Action, Player, Rng, Match};
 use crate::nn::{Net, NetOut, Scratch};
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
@@ -49,11 +49,11 @@ const REPEAT_VALUE: [f32; 4] = [0.0; 4];
 /// that position as a turn boundary. `turn_in_progress` also covers the
 /// resolution sub-states (wars, treasure grabs, monument builds).
 #[inline]
-fn turn_continues(state: &TnEGame, cfg: &AzConfig) -> bool {
+fn turn_continues(state: &Match, cfg: &AzConfig) -> bool {
     if cfg.horizon_through_conflicts {
         state.turn_in_progress()
     } else {
-        <crate::solver::TigrisAndEuphrates as minimax::Game>::same_player_continues(state)
+        <crate::solver::SearchGame as minimax::Game>::same_player_continues(state)
     }
 }
 
@@ -156,7 +156,7 @@ pub static LEAF_EVALS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 #[derive(Clone)]
 struct AzNode {
-    state: TnEGame,
+    state: Match,
     actor: usize,
     actions: Vec<Action>,
     slots: Vec<ActionSlot>,
@@ -175,7 +175,7 @@ struct AzNode {
 }
 
 impl AzNode {
-    fn new(state: TnEGame, actor: usize, depth: u32) -> Self {
+    fn new(state: Match, actor: usize, depth: u32) -> Self {
         AzNode {
             state,
             actor,
@@ -196,7 +196,7 @@ impl AzNode {
     /// A cheap placeholder used while a node is moved out of the old arena.
     fn empty() -> Self {
         AzNode {
-            state: TnEGame::with_start(2, 0, Player::Player1),
+            state: Match::with_start(2, 0, Player::Player1),
             actor: 0,
             actions: Vec::new(),
             slots: Vec::new(),
@@ -332,7 +332,7 @@ pub(crate) fn combine_deals(
     }
 }
 
-pub(crate) fn fresh_root(state: &TnEGame, rng: &mut Rng, hide_hands: bool) -> TnEGame {
+pub(crate) fn fresh_root(state: &Match, rng: &mut Rng, hide_hands: bool) -> Match {
     let mut root = state.clone();
     root.rng = Rng(rng.next_u64());
     if hide_hands {
@@ -346,7 +346,7 @@ pub(crate) fn fresh_root(state: &TnEGame, rng: &mut Rng, hide_hands: bool) -> Tn
 /// the state, the legal actions, their slot factors, and the (possibly
 /// Dirichlet-mixed) priors — without paying for cloning the whole prior arena.
 struct RootContext {
-    state: TnEGame,
+    state: Match,
     actor: usize,
     actions: Vec<Action>,
     slots: Vec<ActionSlot>,
@@ -407,7 +407,7 @@ impl AzAgent {
         cfg: &AzConfig,
         scratch: &'s mut Scratch,
         feats: &'s mut [f32; NFEAT],
-        state: &TnEGame,
+        state: &Match,
     ) -> Option<NetOut<'s>> {
         if cfg.alpha_value <= 0.0 && cfg.alpha_policy <= 0.0 {
             return None;
@@ -421,7 +421,7 @@ impl AzAgent {
     /// Returns `(blended, heuristic)`.
     fn blend_priors(
         cfg: &AzConfig,
-        state: &TnEGame,
+        state: &Match,
         actions: &[Action],
         slots: &[ActionSlot],
         net: Option<&NetOut>,
@@ -476,7 +476,7 @@ impl AzAgent {
     fn blend_value(
         cfg: &AzConfig,
         evaluator: &DomainEvaluator,
-        state: &TnEGame,
+        state: &Match,
         net: Option<&NetOut>,
     ) -> [f32; 4] {
         LEAF_EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -511,7 +511,7 @@ impl AzAgent {
     /// Value of a node whose network output is not otherwise available. Every
     /// node expanded by the search already has its value cached, so this is the
     /// cold path only.
-    fn leaf_value(&mut self, state: &TnEGame) -> [f32; 4] {
+    fn leaf_value(&mut self, state: &Match) -> [f32; 4] {
         let cfg = self.cfg;
         let o = Self::net_out(
             self.net.as_ref(),
@@ -693,7 +693,7 @@ impl AzAgent {
                     break self.evaluate(arena, idx);
                 }
                 let mut st = arena[idx].state.clone();
-                if st.process(arena[idx].actions[slot]).is_err() {
+                if st.try_step(arena[idx].actions[slot]).is_err() {
                     // A legal-move generator bug, not a strategy: back up the
                     // parent's own evaluation rather than corrupting the tree.
                     break self.evaluate(arena, idx);
@@ -848,7 +848,7 @@ impl AzAgent {
     /// independent hidden-hand redeals and the move is chosen by the mean Q of
     /// each root action across those deals (see [`combine_deals`]). A retained
     /// tree is not reused across deals: each deal is a different state.
-    pub fn search(&mut self, state: &TnEGame) -> Option<SearchResult> {
+    pub fn search(&mut self, state: &Match) -> Option<SearchResult> {
         let k = self
             .cfg
             .determinizations
@@ -896,7 +896,7 @@ impl AzAgent {
 
     /// Search once with one hidden-hand determinization. `search` wraps this
     /// with the multi-determinization ensemble.
-    fn search_once(&mut self, state: &TnEGame) -> Option<SearchResult> {
+    fn search_once(&mut self, state: &Match) -> Option<SearchResult> {
         if state.state.is_empty() {
             return None;
         }
@@ -1201,11 +1201,11 @@ pub fn load_net(path: &str) -> Result<SharedNet, String> {
         .map_err(|e| format!("could not load {path}: {e}"))
 }
 
-impl minimax::Strategy<crate::solver::TigrisAndEuphrates> for AzAgent {
+impl minimax::Strategy<crate::solver::SearchGame> for AzAgent {
     fn choose_move(
         &mut self,
-        state: &<crate::solver::TigrisAndEuphrates as minimax::Game>::S,
-    ) -> Option<<crate::solver::TigrisAndEuphrates as minimax::Game>::M> {
+        state: &<crate::solver::SearchGame as minimax::Game>::S,
+    ) -> Option<<crate::solver::SearchGame as minimax::Game>::M> {
         self.search(state).map(|r| r.action)
     }
 }
@@ -1295,7 +1295,7 @@ mod tests {
         while !game.state.is_empty() && plies < 2000 {
             let seat = game.next_player().index().expect("active seat");
             let r = agents[seat].search(&game).expect("a move exists");
-            game.process(r.action)
+            game.try_step(r.action)
                 .expect("the search returned an illegal move");
             plies += 1;
         }
@@ -1336,7 +1336,7 @@ mod tests {
         // Play one action, then search from the resulting position with the tree
         // carried over and with a cold agent; both must agree.
         let first = reused.search(&game).expect("move").action;
-        game.process(first).unwrap();
+        game.try_step(first).unwrap();
         let actor = game.next_player().index().expect("active seat");
         let ra = reused.search(&game).expect("move");
         let rb = fresh.search(&game).expect("move");
@@ -1416,11 +1416,11 @@ mod tests {
     /// move both deals rated at Q 0.60 with only 20 visits each.
     #[test]
     fn ensemble_ranks_by_mean_q_not_visit_count() {
-        use crate::game::{Action, Pos, TileType};
+        use crate::game::{Action, Pos, TileKind};
 
         let a = Action::PlaceTile {
             pos: Pos { x: 0, y: 0 },
-            tile_type: TileType::Red,
+            tile_type: TileKind::Red,
         };
         let b = Action::PlaceCatastrophe(Pos { x: 1, y: 1 });
 
