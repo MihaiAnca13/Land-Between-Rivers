@@ -6,11 +6,11 @@
 
 use serde_json::Value;
 
-use tne::game::{
+use lbr::game::{
     Bitboard, Board, Conflict, Leader, Match, Monument, MonumentKind, MoveLog, Player, Players,
     Prompt, Rng, SeatState, Stage, TileKind, Tiles, WarSet, W,
 };
-use tne::maps::builtin_map;
+use lbr::maps::builtin_map;
 
 use crate::view::{
     board_adjacent_temples, colour_leader, colour_tile, conflict_view, count_in_kingdom, index_of,
@@ -343,11 +343,11 @@ pub fn current_action(game: &Match) -> Option<Value> {
 
 /// Translate one LBR action into the donor action the current pending state
 /// expects.
-pub fn to_donor_action_value(game: &Match, action: &Value) -> Result<tne::game::Action, String> {
-    use tne::game::{Action, Prompt, Tiles};
+pub fn to_donor_action_value(game: &Match, action: &Value) -> Result<lbr::game::Action, String> {
+    use lbr::game::{Action, Prompt, Tiles};
 
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
-    let pos = |value: &Value| -> Result<tne::game::Pos, String> {
+    let pos = |value: &Value| -> Result<lbr::game::Pos, String> {
         let index = value
             .get("pos")
             .and_then(Value::as_i64)
@@ -448,8 +448,8 @@ pub fn to_donor_action_value(game: &Match, action: &Value) -> Result<tne::game::
 
 /// Convert a donor action into the LBR vocabulary. Used by tests and by the
 /// fallback path that lets the donor propose an action to the browser.
-pub fn donor_action_to_lbr(game: &Match, action: &tne::game::Action) -> Result<Value, String> {
-    use tne::game::Action;
+pub fn donor_action_to_lbr(game: &Match, action: &lbr::game::Action) -> Result<Value, String> {
+    use lbr::game::Action;
     Ok(match action {
         Action::PlaceTile { pos, tile_type } => json_action(
             "placeTile",

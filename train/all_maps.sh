@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ $# -gt 0 ]; then MAPS=("$@"); else MAPS=(twin-bends long-bend the-fork); fi
-BIN=target/release/tigris-and-euphrates
+BIN=target/release/land-between-rivers
 
 for MAP in "${MAPS[@]}"; do
   echo "##### $MAP  $(date '+%F %T')"

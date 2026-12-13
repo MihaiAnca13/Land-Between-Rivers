@@ -229,7 +229,7 @@ Two extra observations from the trained checkpoint:
   gap.
 - The policy head is close to a function of action *kind and colour* only — six
   different black-leader placements score within 0.07 logits of one another —
-  and it prefers leaders early, which is correct T&E strategy, but the missing
+  and it prefers leaders early, which is correct LBR strategy, but the missing
   positional resolution is consistent with too little data.
 
 ### Conclusion
@@ -254,7 +254,7 @@ through the root, so the visit-weighted mean at the root is a far lower-variance
 estimate of the position than any single leaf evaluation. It is stored per record
 (`replay.rs` → `SEARCH_VALUE`) and is what `MuZero`-style trainers bootstrap on.
 
-**TD(λ) target.** With no intermediate reward in T&E the λ-return collapses to a
+**TD(λ) target.** With no intermediate reward in LBR the λ-return collapses to a
 one-line backward recursion:
 
 ```text

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trainer for the T&E network agent.
+"""Trainer for the LBR network agent.
 
 Reads replay shards written by `cargo run --release -- gen`, trains one network
 and writes it back in the binary format `nn.rs` reads.

@@ -85,7 +85,7 @@ def main():
     out = Image.new("RGBA", (W, H), BG)
     d = ImageDraw.Draw(out)
 
-    d.text((GAP, 18), "Tigris & Euphrates - 4p map portfolio", fill=INK)
+    d.text((GAP, 18), "Land Between Rivers - 4p map portfolio", fill=INK)
 
     for i, (img, caption) in enumerate(panels):
         cx = GAP + (i % cols) * col_w

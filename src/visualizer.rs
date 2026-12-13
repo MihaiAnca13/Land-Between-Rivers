@@ -2103,7 +2103,7 @@ fn in_grid(Vec2 { x, y }: Vec2) -> bool {
 pub fn replay_viewer(games: Vec<Match>) {
     macroquad::Window::from_config(
         Conf {
-            window_title: "Tigris and Euphrates".to_string(),
+            window_title: "Land Between Rivers".to_string(),
             window_width: 240 * 5,
             window_height: 160 * 5 + BAR_H as i32,
             high_dpi: false,
@@ -2187,7 +2187,7 @@ fn play_with_options(
 
     macroquad::Window::from_config(
         Conf {
-            window_title: "Tigris and Euphrates".to_string(),
+            window_title: "Land Between Rivers".to_string(),
             window_width: 240 * 5,
             window_height: 160 * 5 + BAR_H as i32,
             high_dpi: false,

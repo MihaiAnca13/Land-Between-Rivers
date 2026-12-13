@@ -2,7 +2,7 @@
 
 Status: `SPEC` (implementation tracked in `docs/dev/PLAN.md`, tasks R1–R12).
 
-Source of truth: `Tigris_&_Euphrates.txt`. Where the FAQ clarifies the rulebook the
+Source of truth: `LBR_rules.txt`. Where the FAQ clarifies the rulebook the
 FAQ wins. This document is written as testable requirements.
 
 ## 1. Components

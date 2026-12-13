@@ -185,7 +185,7 @@ fn main() {
         "perft" => test_perft(),
         _ => {
             eprintln!(
-                "usage: tigris-and-euphrates <command>\n\
+                "usage: land-between-rivers <command>\n\
                  commands:\n\
                  \x20  selfplay | arena [--players N --games G --seed S --sims K --depth-cap D --time-ms MS --random-maps]\n\
                  \x20  head-to-head [--games G --sims K --depth D --seed S --time-ms MS --max-depth D --max-children K --scale X --shallow-depth N --opponent negamax|random]\n\

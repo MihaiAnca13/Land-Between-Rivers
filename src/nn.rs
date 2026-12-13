@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn roundtrip() {
         let n = Net::random(3);
-        let dir = std::env::temp_dir().join("tne-net-roundtrip");
+        let dir = std::env::temp_dir().join("lbr-net-roundtrip");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("w.bin");
         n.save(p.to_str().unwrap()).unwrap();

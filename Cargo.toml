@@ -1,8 +1,8 @@
 [package]
-name = "tigris-and-euphrates"
+name = "land-between-rivers"
 version = "0.1.0"
 edition = "2021"
-description = "A Rust engine, AI, and desktop game for Tigris & Euphrates"
+description = "A Rust engine, AI, and desktop game for Land Between Rivers"
 license = "MIT"
 repository = "https://github.com/MihaiAnca13/Land-Between-Rivers"
 readme = "README.md"
@@ -29,7 +29,7 @@ debug = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
-name = "tne"
+name = "lbr"
 
 [features]
 default = []

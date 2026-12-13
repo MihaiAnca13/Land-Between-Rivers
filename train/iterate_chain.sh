@@ -11,7 +11,7 @@ GAMES=${3:-2000}
 SIMS=${4:-400}
 DEPTH=${5:-8}
 PY=${PY:-.venv/bin/python}
-BIN=target/release/tigris-and-euphrates
+BIN=target/release/land-between-rivers
 # RUNS: output dir (keep each map's run separate). MAP: board for self-play.
 RUNS=${RUNS:-runs}
 MAP_ARG=""

@@ -1305,11 +1305,11 @@ pub(crate) fn build_engine(
     let opts = IterativeOptions::new()
         .with_countermoves()
         .with_countermove_history()
-        // Null-move pruning is deliberately NOT enabled: T&E has no null move
+        // Null-move pruning is deliberately NOT enabled: LBR has no null move
         // (`Pass` spends one of the two actions in a turn, it does not hand the
         // position over). See `SearchGame::null_move`.
         //
-        // T&E turns are two actions, so leaf evaluations should land on turn
+        // LBR turns are two actions, so leaf evaluations should land on turn
         // boundaries: complete only every second ply so odd (mid-turn) depths
         // never become the returned move.
         .with_double_step_increment();

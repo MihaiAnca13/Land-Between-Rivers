@@ -117,7 +117,7 @@ cargo run --release -- eval-maps \
 ## Evaluating Procedurally Generated Maps Using AI Self-Play
 
 Goal:
-Generate Tigris & Euphrates maps and use 4-player AI self-play to
+Generate Land Between Rivers maps and use 4-player AI self-play to
 identify maps that are balanced and produce interesting gameplay.
 
 Pipeline:

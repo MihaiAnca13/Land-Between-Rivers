@@ -18,7 +18,7 @@ GAMES=${2:-3000}
 SIMS=${3:-300}
 DEPTH=${4:-8}
 PY=${PY:-.venv/bin/python}
-BIN=target/release/tigris-and-euphrates
+BIN=target/release/land-between-rivers
 RUNS=runs
 
 cargo build --release

@@ -20,7 +20,7 @@ re-check disabled the trader takes 1 instead of 3.
 
 **B11 needed a ruling** (see entry); it is now the only P2 item closed.
 
-Source of truth for rules: `../Tigris_&_Euphrates.txt` (the condensed rulebook,
+Source of truth for rules: `../LBR_rules.txt` (the condensed rulebook,
 101 lines). Where this register and the code disagree, the rulebook wins.
 
 **Verification status.** Items marked ✅ were re-checked by hand against the
@@ -457,7 +457,7 @@ reported, and the reason the bug was found at all.
 
 **The fix.** `Board::find_kingdom_excluding(pos, ignore)` computes the kingdom
 as though a square were empty, and both the resolution's strength count and
-`TnEGame::conflict_standings` pass the unification tile. Disintegration (L73)
+`Match::conflict_standings` pass the unification tile. Disintegration (L73)
 still uses the merged kingdom, which is what L73 means.
 
 Regression tests, both confirmed to fail with the fix reverted:

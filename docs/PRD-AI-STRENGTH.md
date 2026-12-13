@@ -13,7 +13,7 @@ Status: `ACTIVE`. Supersedes the strength ambitions in `003-ai-search.md`
 
 ## 1. Objective
 
-Build the strongest practical Tigris & Euphrates agent we can, measured on a
+Build the strongest practical Land Between Rivers agent we can, measured on a
 fixed ladder. "Done" is not a single number — it is a monotonically improving,
 measurable ladder pushed as high as compute allows.
 

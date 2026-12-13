@@ -116,7 +116,7 @@ mod tests {
 #[cfg(test)]
 mod random_play {
     use super::*;
-    use tne::puct::legal_actions;
+    use lbr::puct::legal_actions;
 
     #[test]
     fn view_only_play_tracks_the_engine_through_pending_decisions() {
