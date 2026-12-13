@@ -104,6 +104,78 @@ mod tests {
     }
 
     #[test]
+    fn conflict_standing_counts_the_tiles_in_each_kingdom() {
+        let cell = |row: usize, col: usize| row * 16 + col;
+        let mut state = view::View::empty(2, "default", false);
+        // Left kingdom: one temple next to the leader. Right kingdom: two,
+        // plus a temple in a separate kingdom that must not count.
+        state.tiles[cell(0, 10)] = 1;
+        state.tiles[cell(1, 8)] = 1;
+        state.tiles[cell(1, 7)] = 1;
+        state.tiles[cell(2, 5)] = 1;
+        state.leaders[cell(0, 9)] = Some(view::LeaderCell { s: 0, c: "R".into() });
+        state.leaders[cell(1, 6)] = Some(view::LeaderCell { s: 1, c: "R".into() });
+        state.unification = cell(1, 9) as i32;
+        state.war = Some(view::WarView {
+            at: cell(1, 9) as i32,
+            placed_colour: "R".into(),
+            conflicts: vec![view::ConflictView {
+                colour: "R".into(),
+                attacker: 0,
+                attacker_pos: cell(0, 9) as i32,
+                defender: 1,
+                defender_pos: cell(1, 6) as i32,
+                attacker_support: 0,
+                defender_support: 0,
+                attacker_sent: false,
+                defender_sent: false,
+            }],
+        });
+        let pending = view::PendingView {
+            kind: "warSupport".into(),
+            seat: 0,
+            colour: Some("R".into()),
+            ..Default::default()
+        };
+        let standing = view::conflict_standing(&state, &pending).unwrap();
+        assert_eq!(standing["attackerBase"], 1);
+        assert_eq!(standing["defenderBase"], 2);
+        assert_eq!(standing["leaderColour"], "R");
+    }
+
+    #[test]
+    fn a_revolt_reports_its_leader_colour_and_adjacent_temples() {
+        let cell = |row: usize, col: usize| row * 16 + col;
+        let mut state = view::View::empty(2, "default", false);
+        state.tiles[cell(0, 10)] = 1;
+        state.tiles[cell(1, 8)] = 1;
+        state.leaders[cell(0, 9)] = Some(view::LeaderCell { s: 0, c: "G".into() });
+        state.leaders[cell(1, 7)] = Some(view::LeaderCell { s: 1, c: "G".into() });
+        state.revolt = Some(view::ConflictView {
+            colour: "G".into(),
+            attacker: 0,
+            attacker_pos: cell(0, 9) as i32,
+            defender: 1,
+            defender_pos: cell(1, 7) as i32,
+            attacker_support: 0,
+            defender_support: 0,
+            attacker_sent: false,
+            defender_sent: false,
+        });
+        let pending = view::PendingView {
+            kind: "revoltSupport".into(),
+            seat: 0,
+            colour: Some("R".into()),
+            ..Default::default()
+        };
+        let standing = view::conflict_standing(&state, &pending).unwrap();
+        assert_eq!(standing["colour"], "R");
+        assert_eq!(standing["leaderColour"], "G");
+        assert_eq!(standing["attackerBase"], 1);
+        assert_eq!(standing["defenderBase"], 1);
+    }
+
+    #[test]
     fn replay_has_one_position_per_history_row() {
         let state = game(2);
         let state = apply::apply_actions(&state, 0, &[json!({"type": "pass"}), json!({"type": "pass"})]).unwrap();

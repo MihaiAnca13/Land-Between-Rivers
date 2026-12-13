@@ -369,11 +369,17 @@ pub fn redact_history(history: &mut [Value]) {
 }
 
 pub fn conflict_standing(state: &View, pending: &PendingView) -> Option<Value> {
+    // Rebuild the donor board so the strengths use the same kingdom walk as the
+    // engine that resolves the conflict. A view-only walk is wrong: a leader
+    // stands on an empty cell, which stops the flood before it reaches its tiles.
+    let board = crate::convert::build_board(state).ok()?;
     let (colour, conflict, attacker_base, defender_base) = match pending.kind.as_str() {
         "revoltSupport" => {
             let conflict = state.revolt.clone()?;
-            let attacker_base = adjacent_temples(state, conflict.attacker_pos);
-            let defender_base = adjacent_temples(state, conflict.defender_pos);
+            let attacker_base =
+                board_adjacent_temples(&board, pos_of(conflict.attacker_pos as usize).ok()?) as i32;
+            let defender_base =
+                board_adjacent_temples(&board, pos_of(conflict.defender_pos as usize).ok()?) as i32;
             ("R".to_string(), conflict, attacker_base, defender_base)
         }
         "warSupport" => {
@@ -385,8 +391,19 @@ pub fn conflict_standing(state: &View, pending: &PendingView) -> Option<Value> {
                 .iter()
                 .find(|conflict| conflict.colour == colour)?
                 .clone();
-            let attacker_base = count_colour_in_kingdom(state, conflict.attacker_pos, &colour, true);
-            let defender_base = count_colour_in_kingdom(state, conflict.defender_pos, &colour, true);
+            let tile = colour_tile(&colour).ok()?;
+            let attacker_base = count_in_kingdom(
+                &board,
+                pos_of(conflict.attacker_pos as usize).ok()?,
+                tile,
+                board.unification_tile,
+            ) as i32;
+            let defender_base = count_in_kingdom(
+                &board,
+                pos_of(conflict.defender_pos as usize).ok()?,
+                tile,
+                board.unification_tile,
+            ) as i32;
             (colour, conflict, attacker_base, defender_base)
         }
         _ => return None,
@@ -400,6 +417,9 @@ pub fn conflict_standing(state: &View, pending: &PendingView) -> Option<Value> {
     };
     Some(json!({
         "colour": colour,
+        // The leader that is actually fighting; a revolt is always fought with
+        // red temples, so `colour` alone cannot label the contenders.
+        "leaderColour": conflict.colour,
         "attacker": conflict.attacker,
         "defender": conflict.defender,
         "attackerBase": attacker_base,
@@ -410,82 +430,6 @@ pub fn conflict_standing(state: &View, pending: &PendingView) -> Option<Value> {
         "defenderTotal": defender_total,
         "winnerIfNow": winner_if_now,
     }))
-}
-
-fn adjacent_temples(state: &View, pos: i32) -> i32 {
-    if pos < 0 || pos as usize >= CELLS {
-        return 0;
-    }
-    let mut count = 0;
-    for neighbour in neighbours(pos as usize) {
-        if state.tiles.get(neighbour).copied().unwrap_or(0) == 1 {
-            count += 1;
-        }
-    }
-    count
-}
-
-fn count_colour_in_kingdom(state: &View, pos: i32, colour: &str, exclude_unification: bool) -> i32 {
-    if pos < 0 || pos as usize >= CELLS {
-        return 0;
-    }
-    let code = colour_code(colour);
-    let ignore = if exclude_unification {
-        state.unification
-    } else {
-        -1
-    };
-    let mut visited = vec![false; CELLS];
-    let mut stack = vec![pos as usize];
-    let mut count = 0;
-    while let Some(index) = stack.pop() {
-        if visited[index] || index as i32 == ignore {
-            continue;
-        }
-        let tile = state.tiles.get(index).copied().unwrap_or(0);
-        if tile == 0 || tile == 5 || state.catastrophes.get(index).copied().unwrap_or(false) {
-            continue;
-        }
-        visited[index] = true;
-        if tile == code {
-            count += 1;
-        }
-        for neighbour in neighbours(index) {
-            if !visited[neighbour] {
-                stack.push(neighbour);
-            }
-        }
-    }
-    count
-}
-
-fn colour_code(colour: &str) -> u8 {
-    match colour {
-        "R" => 1,
-        "B" => 2,
-        "G" => 3,
-        "K" => 4,
-        _ => 0,
-    }
-}
-
-fn neighbours(index: usize) -> Vec<usize> {
-    let row = index / W;
-    let col = index % W;
-    let mut out = Vec::with_capacity(4);
-    if row > 0 {
-        out.push(index - W);
-    }
-    if row + 1 < 11 {
-        out.push(index + W);
-    }
-    if col > 0 {
-        out.push(index - 1);
-    }
-    if col + 1 < W {
-        out.push(index + 1);
-    }
-    out
 }
 
 pub fn compute_standings(state: &View) -> Standings {

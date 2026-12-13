@@ -212,7 +212,7 @@ pub fn to_donor(state: &View, seed: u64) -> Result<Match, String> {
     Ok(game)
 }
 
-fn build_board(state: &View) -> Result<Board, String> {
+pub(crate) fn build_board(state: &View) -> Result<Board, String> {
     let spec = builtin_map(&state.map)
         .ok_or_else(|| format!("unknown LBR map '{}'", state.map))?;
     let mut board = Board::from_layout(spec.river, Bitboard::new(), spec.width, spec.height);
