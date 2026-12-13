@@ -5,8 +5,8 @@ use macroquad::{miniquad::conf::Icon, prelude::*};
 use std::time::Instant;
 
 use crate::game::{
-    Action, Bitboard, Leader, MonumentKind, Player, Prompt, Pos, TileKind, Tiles, Match, H,
-    RIVER, W,
+    Action, Bitboard, Leader, Match, MonumentKind, Player, Pos, Prompt, TileKind, Tiles, H, RIVER,
+    W,
 };
 use crate::pos;
 
@@ -619,11 +619,7 @@ impl GameUIState {
         self.human_seat == Player::None || self.show_opponents
     }
 
-    fn get_hand(
-        &self,
-        game: &Match,
-        include_tiles: bool,
-    ) -> Vec<(Result<TileKind, Leader>, Vec2)> {
+    fn get_hand(&self, game: &Match, include_tiles: bool) -> Vec<(Result<TileKind, Leader>, Vec2)> {
         let player = game.players.get(game.next_player());
         let tiles = include_tiles
             .then(|| player.hand_to_vec())
@@ -1290,9 +1286,7 @@ async fn run(
                         }
                     }
                     ui.selected = None;
-                } else if matches!(game.next_action(), Prompt::Normal)
-                    && in_grid(mouse_logical)
-                {
+                } else if matches!(game.next_action(), Prompt::Normal) && in_grid(mouse_logical) {
                     // Nothing is held: clicking one of your own leaders on the
                     // board picks it up to move it (rulebook L45-49). The engine
                     // lifts the leader from its old square when the placement is
@@ -2532,10 +2526,7 @@ mod display_tests {
         .unwrap();
 
         assert_eq!(game.next_player(), Player::Player1);
-        assert!(matches!(
-            game.next_action(),
-            Prompt::SelectLeader { .. }
-        ));
+        assert!(matches!(game.next_action(), Prompt::SelectLeader { .. }));
 
         let clickable = war_selectable_leaders(&game);
         let colours: Vec<Leader> = clickable.iter().map(|(l, _)| *l).collect();

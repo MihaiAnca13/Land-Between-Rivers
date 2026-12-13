@@ -116,7 +116,6 @@ pub struct Match {
     pub state: Vec<Stage>,
 
     #[serde(rename = "play_action_stack")]
-
     pub prompt_stack: Vec<(Player, Prompt)>,
     #[serde(rename = "player_turn")]
     pub active_seat: Player,
@@ -829,10 +828,7 @@ impl Match {
                     unreachable!()
                 };
                 // we must be in a conflict
-                let conflict = match (
-                    self.pending_revolt.as_ref(),
-                    self.pending_wars.as_ref(),
-                ) {
+                let conflict = match (self.pending_revolt.as_ref(), self.pending_wars.as_ref()) {
                     (Some(c), _) => c,
                     (_, Some(conflicts)) => {
                         let c = conflicts
@@ -1101,11 +1097,7 @@ impl Match {
         let mut remaining = kingdom.treasures.clone();
         remaining.retain(|p| *p != pos);
         if kingdom.green_leader.is_some() && remaining.len() > 1 {
-            follow_ups.push((
-                taker,
-                Prompt::TakeTreasure(remaining),
-                Stage::TakeTreasure,
-            ));
+            follow_ups.push((taker, Prompt::TakeTreasure(remaining), Stage::TakeTreasure));
         }
     }
 
@@ -1126,10 +1118,7 @@ impl Match {
     /// The conflict that support of `colour` is being sent to: the revolt if
     /// one is open, otherwise the war of that colour.
     fn open_conflict_mut(&mut self, colour: TileKind) -> &mut Conflict {
-        match (
-            self.pending_revolt.as_mut(),
-            self.pending_wars.as_mut(),
-        ) {
+        match (self.pending_revolt.as_mut(), self.pending_wars.as_mut()) {
             (Some(revolt), _) => revolt,
             (None, Some(war)) => war
                 .conflicts
@@ -1519,10 +1508,8 @@ impl Match {
 
         let next_player = self.active_seat.next(self.num_players);
         debug_assert!(next_player != Player::None);
-        self.prompt_stack
-            .push((next_player, Prompt::Normal));
-        self.prompt_stack
-            .push((next_player, Prompt::Normal));
+        self.prompt_stack.push((next_player, Prompt::Normal));
+        self.prompt_stack.push((next_player, Prompt::Normal));
         self.active_seat = next_player;
 
         self.refill_hands();
@@ -1713,13 +1700,7 @@ impl Match {
             .map(|i| {
                 let p = Player::from_index(i);
                 let ps = &self.players.0[i];
-                let key = (
-                    p,
-                    ps.total_score(),
-                    ps.score_treasure,
-                    ps.score_sum(),
-                    i,
-                );
+                let key = (p, ps.total_score(), ps.score_treasure, ps.score_sum(), i);
                 key
             })
             .collect();
@@ -1755,10 +1736,7 @@ impl Match {
     }
 
     pub fn next_action(&self) -> Prompt {
-        self.prompt_stack
-            .last()
-            .map(|(_, a)| a.clone())
-            .unwrap()
+        self.prompt_stack.last().map(|(_, a)| a.clone()).unwrap()
     }
 
     pub fn next_player(&self) -> Player {
@@ -5900,8 +5878,7 @@ mod interactive_input_tests {
                         assert!(!avail.is_empty(), "monument decision with no options");
                         for m in avail.iter() {
                             assert!(
-                                game.check_action(Action::BuildMonument(*m), state)
-                                    .is_ok(),
+                                game.check_action(Action::BuildMonument(*m), state).is_ok(),
                                 "offered {m:?} but the engine rejects it"
                             );
                         }
@@ -6017,14 +5994,8 @@ mod war_strength_tests {
                 if let Some(ec) = game.pending_wars.as_ref() {
                     let exclude = game.board.unification_tile;
                     for c in ec.conflicts.iter() {
-                        let a = game
-                            .board
-                            .kingdom_at_excluding(c.attacker_pos, exclude)
-                            .map;
-                        let d = game
-                            .board
-                            .kingdom_at_excluding(c.defender_pos, exclude)
-                            .map;
+                        let a = game.board.kingdom_at_excluding(c.attacker_pos, exclude).map;
+                        let d = game.board.kingdom_at_excluding(c.defender_pos, exclude).map;
                         assert!(
                             (a.0 & d.0).is_zero(),
                             "the two sides of a war share a kingdom (seed {seed})"
@@ -6650,10 +6621,7 @@ mod nearby_kingdoms_tests {
                 let full = g.board.kingdoms_near_count();
                 for x in 0..H {
                     for y in 0..W {
-                        assert_eq!(
-                            g.board.kingdoms_near(pos!(x as u8, y as u8)),
-                            full[x][y]
-                        );
+                        assert_eq!(g.board.kingdoms_near(pos!(x as u8, y as u8)), full[x][y]);
                     }
                 }
                 if g.state.is_empty() {

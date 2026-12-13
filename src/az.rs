@@ -21,7 +21,7 @@
 
 use crate::eval::{self, DomainEvaluator};
 use crate::features::{self, ActionSlot, NFEAT};
-use crate::game::{Action, Player, Rng, Match};
+use crate::game::{Action, Match, Player, Rng};
 use crate::nn::{Net, NetOut, Scratch};
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;

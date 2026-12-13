@@ -17,8 +17,8 @@ use crate::az::{self, AzAgent, AzConfig, SharedNet};
 #[path = "lbr_wasm.rs"]
 mod wasm;
 use crate::game::{
-    Bitboard, Board, Conflict, WarSet, Stage, Leader, Monument, MonumentKind,
-    MoveLog, Player, Prompt, SeatState, Players, Pos, Rng, TileKind, Tiles, Match, W,
+    Bitboard, Board, Conflict, Leader, Match, Monument, MonumentKind, MoveLog, Player, Players,
+    Pos, Prompt, Rng, SeatState, Stage, TileKind, Tiles, WarSet, W,
 };
 use crate::nn::Net;
 
@@ -508,8 +508,7 @@ fn lbr_to_donor(state: &LbrState, seed: u64) -> Result<Match, String> {
                     unification_tile_pos: pos_of(war.at)?,
                     unification_tile_type: colour_tile(&war.placed_colour)?,
                 });
-                game.prompt_stack =
-                    with_remaining_actions(vec![(player_of(pending.seat)?, flags)]);
+                game.prompt_stack = with_remaining_actions(vec![(player_of(pending.seat)?, flags)]);
                 game.state = vec![Stage::WarSelectLeader];
             }
             "warSupport" => {
@@ -784,14 +783,8 @@ mod tests {
         let game = lbr_to_donor(&parsed, 3).unwrap();
 
         assert_eq!(game.prompt_stack.len(), 2);
-        assert_eq!(
-            game.prompt_stack[0],
-            (Player::Player1, Prompt::Normal)
-        );
-        assert!(matches!(
-            game.prompt_stack[1].1,
-            Prompt::BuildMonument(..)
-        ));
+        assert_eq!(game.prompt_stack[0], (Player::Player1, Prompt::Normal));
+        assert!(matches!(game.prompt_stack[1].1, Prompt::BuildMonument(..)));
     }
 
     #[test]

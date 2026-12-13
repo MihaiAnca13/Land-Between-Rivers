@@ -10,7 +10,7 @@
 //! what a feature means; only the architecture has to be mirrored, and that is
 //! written into the weight file header.
 
-use crate::game::{Leader, MonumentKind, Player, Prompt, Pos, TileKind, Match, H, W};
+use crate::game::{Leader, Match, MonumentKind, Player, Pos, Prompt, TileKind, H, W};
 
 /// Board cells, plus one slot for "this action has no position".
 pub const NPOS: usize = W * H + 1;
@@ -558,10 +558,7 @@ pub fn extract(state: &Match, out: &mut [f32; NFEAT]) {
         }
     }
     push(
-        sc(
-            (my.total_score() as i16 - best_opp_calc) as f32 / 4.0,
-            1.0,
-        ),
+        sc((my.total_score() as i16 - best_opp_calc) as f32 / 4.0, 1.0),
         out,
         &mut k,
     );

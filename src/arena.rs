@@ -11,7 +11,7 @@
 //!   default; see `hide_hands` in `AzConfig`.
 
 use crate::az::AzAgent;
-use crate::game::{Action, Player, Rng, Match};
+use crate::game::{Action, Match, Player, Rng};
 use crate::maps::{MapGeometry, MapSpec};
 use crate::puct::{Puct, PuctConfig};
 use crate::solver::{EngineEvaluator, EngineWeights, Evaluator, SearchGame};

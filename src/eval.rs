@@ -3,7 +3,7 @@
 //!
 //! PRD refs: 003 §2 (factorization), §3 (priors), §6 (evaluator).
 
-use crate::game::{Action, Bitboard, Leader, Player, Pos, TileKind, Tiles, Match, H, W};
+use crate::game::{Action, Bitboard, Leader, Match, Player, Pos, TileKind, Tiles, H, W};
 
 /// Index into the `[red, blue, green, black]` arrays the game stores scores in.
 fn colour_index(l: Leader) -> usize {

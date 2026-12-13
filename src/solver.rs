@@ -1,5 +1,5 @@
 use crate::{
-    game::{Action, Bitboard, Leader, Player, Prompt, Pos, TileKind, Match},
+    game::{Action, Bitboard, Leader, Match, Player, Pos, Prompt, TileKind},
     pos,
 };
 
@@ -24,11 +24,7 @@ impl minimax::Game for SearchGame {
             .next_action()
             .generate_moves(state)
             .into_iter()
-            .filter(|a| {
-                state
-                    .check_action_with(*a, phase, &kingdom_count)
-                    .is_ok()
-            })
+            .filter(|a| state.check_action_with(*a, phase, &kingdom_count).is_ok())
             .map(|a| (ordering_score(state, &a), a))
             .collect();
         // Stable sort: equal scores keep generation order.
@@ -268,11 +264,7 @@ fn normal_turn_moves(state: &Match, me: Player) -> Vec<Action> {
         (Leader::Black, hand.score_black),
     ];
     leaders.sort_by_key(|(_, score)| *score);
-    let targets: Vec<Pos> = state
-        .board
-        .free_cell_for_leader()
-        .iter()
-        .collect();
+    let targets: Vec<Pos> = state.board.free_cell_for_leader().iter().collect();
     for (leader, _) in leaders {
         if let Some(from) = hand.get_leader(leader) {
             moves.push(Action::WithdrawLeader(from));
@@ -848,11 +840,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let spaces: Vec<Pos> = state
-            .board
-            .free_cell_for_leader()
-            .iter()
-            .collect();
+        let spaces: Vec<Pos> = state.board.free_cell_for_leader().iter().collect();
         let unplaced: Vec<Leader> = [Leader::Red, Leader::Blue, Leader::Green, Leader::Black]
             .into_iter()
             .filter(|l| {
