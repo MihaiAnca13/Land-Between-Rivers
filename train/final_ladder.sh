@@ -10,7 +10,7 @@ GAMES=${2:-200}
 SIMS=${3:-400}
 ALPHA=${4:-1.0}
 DEPTH=${5:-8}
-BIN=target/release/tigris-and-euphrates
+BIN=target/release/land-between-rivers
 
 cargo build --release
 

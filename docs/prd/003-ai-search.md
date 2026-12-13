@@ -10,7 +10,7 @@ of the current baseline, not the target.
 - A1: A **PUCT** agent that plays reasonably well for 2/3/4 players.
 - A2: **Heuristic priors** guide exploration; a **probability floor** guarantees
   the search can still discover moves the priors underestimate.
-- A3: A **domain-specific leaf evaluator** that captures T&E strategy.
+- A3: A **domain-specific leaf evaluator** that captures LBR strategy.
 - A4: **Multiplayer-aware value backup** using per-player utility vectors.
 - A5: Deterministic **fixed-simulation** mode and a shared simulation budget.
 

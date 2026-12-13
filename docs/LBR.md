@@ -21,8 +21,8 @@ RUSTFLAGS="-C target-feature=+simd128" wasm-pack build \
   --target web --out-dir /tmp/lbr-policy-wasm --release --no-opt --features wasm
 ```
 
-Copy `tne.js` to the LBR checkout as `LBR/static/LBR/ai/tne.mjs`, and copy
-`tne_bg.wasm` next to it. The per-map weights (`best.bin`, `twin-bends.bin`,
+Copy `lbr.js` to the LBR checkout as `LBR/static/LBR/ai/lbr_policy.mjs`, and
+copy `lbr_bg.wasm` next to it as `lbr_policy_bg.wasm`. The per-map weights (`best.bin`, `twin-bends.bin`,
 `long-bend.bin`, `the-fork.bin`) live in the same directory.
 
 ## API

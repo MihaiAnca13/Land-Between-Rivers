@@ -2,8 +2,8 @@
 
 use serde_json::{json, Value};
 
-use tne::game::{Action, Error, Leader, Match, Player, Prompt, Stage, Tiles};
-use tne::puct::legal_actions;
+use lbr::game::{Action, Error, Leader, Match, Player, Prompt, Stage, Tiles};
+use lbr::puct::legal_actions;
 
 use crate::convert::{to_donor_action_value, to_donor as view_to_donor};
 use crate::view::{
@@ -619,9 +619,9 @@ pub fn new_game(
         serde_json::from_str(hands_json).map_err(|error| error.to_string())?
     };
     let game = initial_game(num_seats, map, finish_round, seed, &hands)?;
-    let map_name = tne::maps::builtin_map(map)
+    let map_name = lbr::maps::builtin_map(map)
         .map(|spec| spec.name)
-        .unwrap_or_else(|| tne::maps::MapSpec::default_map().name);
+        .unwrap_or_else(|| lbr::maps::MapSpec::default_map().name);
     let hands = (0..num_seats as usize)
         .map(|seat| Bag {
             r: game.players.0[seat].hand_red as i32,
@@ -663,7 +663,7 @@ fn initial_game(
     if !(2..=4).contains(&num_seats) {
         return Err("numSeats must be 2..4".to_string());
     }
-    let spec = tne::maps::builtin_map(map).unwrap_or_else(tne::maps::MapSpec::default_map);
+    let spec = lbr::maps::builtin_map(map).unwrap_or_else(lbr::maps::MapSpec::default_map);
     let mut game = spec.start_game_start(num_seats, seed, Player::Player1);
     game.finish_round = finish_round;
     if hands.is_empty() {

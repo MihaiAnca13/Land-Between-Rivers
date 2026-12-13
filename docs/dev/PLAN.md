@@ -72,7 +72,7 @@ answers, so every number below was measured.
 
 Per simulation, at 1500 sims: **~49–55 µs**, of which **2.7 expansions × 14.4 µs
 `expand()` = ~80%**. Everything else is minor: `select_child` 0.34 µs per call,
-`state_hash` 0.09 µs, `TnEGame::clone` 0.09 µs, leaf eval 0.03 µs, `process`
+`state_hash` 0.09 µs, `Match::clone` 0.09 µs, leaf eval 0.03 µs, `process`
 0.11 µs.
 
 Fixed, cumulatively 79 s → ~14 s on a fixed 16-game 4p benchmark (~5.6×):
@@ -142,10 +142,10 @@ Correctness bugs fixed, each with a regression test:
   is illegal. `apply` failed, `AppliedMove` dereferenced the *unchanged* state,
   the `same_player_continues` guard read the wrong state, and the "null" search
   ran on the same position negated — a bogus `value >= beta` silently pruned the
-  best move. T&E has no null move (`Pass` spends one of the two actions in a
+  best move. LBR has no null move (`Pass` spends one of the two actions in a
   turn); now disabled.
 
-Test-suite defect fixed: `TnEGame::new()` is `SystemTime`-seeded and was used by
+Test-suite defect fixed: `Match::new()` is `SystemTime`-seeded and was used by
 47 tests, so `test_generate_move` failed **3/60 runs on unmodified code**. Test
 builds now get a fixed seed via `cfg(test)`.
 
@@ -581,7 +581,7 @@ effect; the measurement harness is ready for it.
 
 ### `finish_round` rule flag
 
-`TnEGame::finish_round` (default `false`, serde-defaulted so old dumps load)
+`Match::finish_round` (default `false`, serde-defaulted so old dumps load)
 applies to **both** end conditions:
 
 - bag exhaustion: hands refill as far as the bag allows and play continues;

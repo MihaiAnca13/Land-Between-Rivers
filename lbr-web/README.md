@@ -1,6 +1,6 @@
 # lbr-web
 
-Thin Land Between Rivers adapter over the donor engine (`TnEGame`).
+Thin Land Between Rivers adapter over the donor engine (`Match`).
 
 This crate contains **no game rules**. It owns:
 
@@ -8,7 +8,7 @@ This crate contains **no game rules**. It owns:
 - translation between LBR actions and donor actions;
 - the Django PyO3 module and the browser Wasm module.
 
-Every position is rebuilt into `tne::game::TnEGame` before an action is applied.
+Every position is rebuilt into `lbr::game::Match` before an action is applied.
 The donor engine remains the single rules implementation.
 
 ## Build

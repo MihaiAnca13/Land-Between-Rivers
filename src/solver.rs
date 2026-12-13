@@ -534,7 +534,7 @@ mod tests {
     use crate::game::Tiles;
     use minimax::{Game, Negamax, Random, Strategy};
 
-    /// Regression: T&E must report "no null move".
+    /// Regression: LBR must report "no null move".
     ///
     /// `Action::Pass` is not a null move here — it spends one of the active
     /// player's two actions. Returning it from `null_move` made the engine try
@@ -544,11 +544,11 @@ mod tests {
     /// "null" search ran on the same position negated. A bogus cutoff from that
     /// silently pruned the best move.
     #[test]
-    fn tne_has_no_null_move() {
+    fn lbr_has_no_null_move() {
         let state = Match::new();
         assert!(
             <SearchGame as minimax::Game>::null_move(&state).is_none(),
-            "T&E has no null move: Pass spends one of the two actions in a turn"
+            "LBR has no null move: Pass spends one of the two actions in a turn"
         );
     }
 
@@ -1359,10 +1359,10 @@ mod tests {
     fn test_elo_tournament() {
         println!("\n");
         println!("╔══════════════════════════════════════════════════════════════╗");
-        println!("║           TIGRIS & EUPHRATES AI ELO TOURNAMENT               ║");
+        println!("║           LAND BETWEEN RIVERS AI ELO TOURNAMENT               ║");
         println!("╠══════════════════════════════════════════════════════════════╣");
         println!("║  Measuring AI strength using the ELO rating system           ║");
-        println!("║  (Same system used on Board Game Arena for T&E rankings)     ║");
+        println!("║  (Same system used on Board Game Arena for LBR rankings)     ║");
         println!("╚══════════════════════════════════════════════════════════════╝");
         println!();
 
@@ -1573,7 +1573,7 @@ mod tests {
 
         // Context for Board Game Arena
         println!("🌐 Board Game Arena Context:");
-        println!("   • BGA uses ELO for T&E rankings");
+        println!("   • BGA uses ELO for LBR rankings");
         println!("   • Top 3 players have ELO > 300 above average");
         println!(
             "   • Our AI shows {:.0} ELO above random baseline",

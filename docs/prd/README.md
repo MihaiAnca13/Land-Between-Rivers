@@ -1,4 +1,4 @@
-# Tigris & Euphrates — PRD File System
+# Land Between Rivers — PRD File System
 
 This directory is the product requirements backbone for turning the current
 2-player engine into a fully fledged 2/3/4-player game with a strong,
@@ -6,7 +6,7 @@ multiplayer-aware search agent and a procedural-map evaluation pipeline.
 
 Each document is normative (MUST / SHOULD / MAY) and maps 1:1 to a workstream in
 `docs/dev/PLAN.md`. The rulebook source of truth is
-`Tigris_&_Euphrates.txt` (Eric Postpischil condensed rules, incorporating the FAQ).
+`LBR_rules.txt` (Eric Postpischil condensed rules, incorporating the FAQ).
 
 | ID  | Document | Scope |
 |-----|----------|-------|

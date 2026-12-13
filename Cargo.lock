@@ -390,6 +390,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "land-between-rivers"
+version = "0.1.0"
+dependencies = [
+ "derive_more",
+ "getrandom 0.2.8",
+ "instant",
+ "macroquad",
+ "minimax",
+ "once_cell",
+ "primitive-types",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "lewton"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -886,23 +903,6 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
-
-[[package]]
-name = "tigris-and-euphrates"
-version = "0.1.0"
-dependencies = [
- "derive_more",
- "getrandom 0.2.8",
- "instant",
- "macroquad",
- "minimax",
- "once_cell",
- "primitive-types",
- "rand 0.8.5",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "toml_datetime"

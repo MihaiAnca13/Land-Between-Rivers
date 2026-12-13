@@ -703,7 +703,7 @@ impl AzAgent {
                 let ci = arena.len();
                 arena.push(AzNode::new(st, actor, depth));
                 arena[idx].children[slot] = ci;
-                // A state already on this path is a cycle, not progress. T&E has
+                // A state already on this path is a cycle, not progress. LBR has
                 // real two-cycles (a leader shuttling between two squares) and
                 // without this the tree fills with positions the game never rests
                 // in.

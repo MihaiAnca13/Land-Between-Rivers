@@ -14,8 +14,8 @@ rm -rf out
 cd ..
 wasm-pack build --target web --release --no-opt --no-pack -d lbr-web/policy-out --features wasm
 mkdir -p ../static/LBR/ai
-cp lbr-web/policy-out/tne.js ../static/LBR/ai/lbr_policy.mjs
-cp lbr-web/policy-out/tne_bg.wasm ../static/LBR/ai/lbr_policy_bg.wasm
+cp lbr-web/policy-out/lbr.js ../static/LBR/ai/lbr_policy.mjs
+cp lbr-web/policy-out/lbr_bg.wasm ../static/LBR/ai/lbr_policy_bg.wasm
 cp runs/best.bin ../static/LBR/ai/best.bin
 rm -rf lbr-web/policy-out
 echo "Built LBR/static/LBR/engine/ and LBR/static/LBR/ai/"

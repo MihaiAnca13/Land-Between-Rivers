@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use tne::game::{
+use lbr::game::{
     Bitboard, Board, Conflict, Leader, Match, MonumentKind, Player, Prompt, SeatState, Stage,
     TileKind, Tiles, W,
 };
@@ -852,17 +852,17 @@ pub fn standings_from_game(game: &Match) -> Standings {
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-pub fn pos_of(index: usize) -> Result<tne::game::Pos, String> {
+pub fn pos_of(index: usize) -> Result<lbr::game::Pos, String> {
     if index >= CELLS {
         return Err(format!("cell {index} is off the board"));
     }
-    Ok(tne::game::Pos {
+    Ok(lbr::game::Pos {
         x: (index / W) as u8,
         y: (index % W) as u8,
     })
 }
 
-pub fn index_of(pos: tne::game::Pos) -> usize {
+pub fn index_of(pos: lbr::game::Pos) -> usize {
     pos.x as usize * W + pos.y as usize
 }
 
@@ -937,7 +937,7 @@ pub fn monument_code(monument: MonumentKind) -> &'static str {
     }
 }
 
-pub fn count_in_kingdom(board: &Board, at: tne::game::Pos, colour: TileKind, unification: Option<tne::game::Pos>) -> u8 {
+pub fn count_in_kingdom(board: &Board, at: lbr::game::Pos, colour: TileKind, unification: Option<lbr::game::Pos>) -> u8 {
     let kingdom = board.kingdom_at_excluding(at, unification);
     let tiles: Bitboard = match colour {
         TileKind::Red => board.red_tiles,
@@ -949,7 +949,7 @@ pub fn count_in_kingdom(board: &Board, at: tne::game::Pos, colour: TileKind, uni
     (kingdom.map & tiles).count_ones()
 }
 
-pub fn board_adjacent_temples(board: &Board, at: tne::game::Pos) -> u8 {
+pub fn board_adjacent_temples(board: &Board, at: lbr::game::Pos) -> u8 {
     (at.neighbors() & board.red_tiles).count_ones()
 }
 

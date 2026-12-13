@@ -1,7 +1,7 @@
-# Tigris & Euphrates
+# Land Between Rivers
 
-An unofficial, fan-made Rust engine, AI, and desktop game for Reiner Knizia's
-*Tigris & Euphrates*.
+An unofficial, fan-made Rust engine, AI, and desktop game for
+*Land Between Rivers*.
 
 ![A four-player game in progress](docs/screenshot.png)
 
@@ -105,8 +105,8 @@ the MIT license. See [`LICENSE`](LICENSE) and
 ## Disclaimer
 
 This is an unofficial fan project. It is not affiliated with, endorsed by, or
-sponsored by Reiner Knizia or the publishers of *Tigris & Euphrates*. The game
-name and rules belong to their respective owners.
+sponsored by the rights holders. The game name and rules belong to their
+respective owners.
 
 The art assets in this repository were generated with AI. The rules engine was
-inspired from [0b01/tigris-and-euphrates](https://github.com/0b01/tigris-and-euphrates/tree/main).
+inspired by earlier open-source work on the same rules.

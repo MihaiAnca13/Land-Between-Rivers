@@ -2,7 +2,7 @@
 
 ## 1. Problem
 
-`tigris-and-euphrates` currently implements a 2-player T&E engine with a
+`land-between-rivers` currently implements a 2-player LBR engine with a
 negamax agent. The rulebook supports **2 to 4 players**, and the strategic value
 of a position is fundamentally **multiplayer**: the winner is whoever has the
 highest weakest-colour score, so a leading player is a shared target.
