@@ -1,6 +1,6 @@
 //! LBR web bindings.
 //!
-//! The game rules and every transition live in the donor engine (`TnEGame`).
+//! The game rules and every transition live in the donor engine (`Match`).
 //! This crate only translates the LBR JSON view to and from that engine and
 //! exposes it to Django (PyO3) and the browser (Wasm).
 
@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(donor.board, rebuilt.board);
         assert_eq!(donor.players, rebuilt.players);
         assert_eq!(donor.bag, rebuilt.bag);
-        assert_eq!(donor.play_action_stack, rebuilt.play_action_stack);
+        assert_eq!(donor.prompt_stack, rebuilt.prompt_stack);
         assert_eq!(donor.state, rebuilt.state);
     }
 
