@@ -1,14 +1,14 @@
 //! LBR JSON view <-> donor position conversion.
 //!
 //! The donor engine owns every rule. This module only translates between the
-//! browser/server JSON shape and `TnEGame`, and rebuilds the donor's pending
+//! browser/server JSON shape and `Match`, and rebuilds the donor's pending
 //! action stack for the current decision.
 
 use serde_json::Value;
 
 use tne::game::{
-    Bitboard, Board, Conflict, ExternalConflict, GameState, Leader, Monument, MonumentType,
-    MoveHistory, Player, PlayerAction, PlayerState, Players, Rng, TileType, Tiles, TnEGame, W,
+    Bitboard, Board, Conflict, Leader, Match, Monument, MonumentKind, MoveLog, Player, Players,
+    Prompt, Rng, SeatState, Stage, TileKind, Tiles, WarSet, W,
 };
 use tne::maps::builtin_map;
 
@@ -17,11 +17,11 @@ use crate::view::{
     pos_of, player_of, View, CELLS,
 };
 
-fn monument_of(code: &str) -> Result<MonumentType, String> {
+fn monument_of(code: &str) -> Result<MonumentKind, String> {
     crate::view::monument_type(code)
 }
 
-pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
+pub fn to_donor(state: &View, seed: u64) -> Result<Match, String> {
     if !(2..=4).contains(&state.num_seats) {
         return Err(format!("numSeats {} is not 2..4", state.num_seats));
     }
@@ -33,11 +33,11 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
         .map(|seat| player_of(seat as i32))
         .transpose()?
         .unwrap_or(Player::Player1);
-    let external_conflict = state
+    let pending_wars = state
         .war
         .as_ref()
         .map(|war| {
-            Ok::<_, String>(ExternalConflict {
+            Ok::<_, String>(WarSet {
                 conflicts: war
                     .conflicts
                     .iter()
@@ -48,15 +48,15 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
             })
         })
         .transpose()?;
-    let internal_conflict = state
+    let pending_revolt = state
         .revolt
         .as_ref()
         .map(|revolt| build_conflict(&board, revolt, true))
         .transpose()?;
-    let mut game = TnEGame {
+    let mut game = Match {
         board,
         players,
-        move_history: MoveHistory::new(),
+        move_history: MoveLog::new(),
         bag: Tiles {
             red: state.bag.r.clamp(0, 255) as u8,
             blue: state.bag.b.clamp(0, 255) as u8,
@@ -78,9 +78,9 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?,
-        state: vec![GameState::Normal],
-        play_action_stack: Vec::new(),
-        player_turn: active,
+        state: vec![Stage::Normal],
+        prompt_stack: Vec::new(),
+        active_seat: active,
         last_player: Player::None,
         last_player_normal_action: Player::None,
         last_action_player: Player::None,
@@ -88,20 +88,20 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
         start_player,
         rng: Rng(state.rng.unwrap_or(seed)),
         finish_round: state.finish_round,
-        internal_conflict,
-        external_conflict,
+        pending_revolt,
+        pending_wars,
     };
 
     if state.game_over {
         game.state.clear();
-        game.play_action_stack.clear();
+        game.prompt_stack.clear();
         return Ok(game);
     }
 
     let normal_left = 2u32.saturating_sub(state.actions_used as u32).min(2);
     for _ in 0..normal_left {
-        game.play_action_stack
-            .push((active, PlayerAction::Normal));
+        game.prompt_stack
+            .push((active, Prompt::Normal));
     }
 
     match &state.pending {
@@ -109,8 +109,8 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
             if normal_left == 0 {
                 // A save should not have an empty turn stack, but keep the
                 // donor usable rather than panicking in `next()`.
-                game.play_action_stack
-                    .push((active, PlayerAction::Normal));
+                game.prompt_stack
+                    .push((active, Prompt::Normal));
             }
         }
         Some(pending) => match pending.kind.as_str() {
@@ -130,15 +130,15 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
                     .get_leader(Leader::Green)
                     .map(|pos| {
                         game.board
-                            .find_kingdom(pos, &mut Bitboard::new())
+                            .kingdom_at(pos, &mut Bitboard::new())
                             .treasures()
                             .to_vec()
                     })
                     .filter(|treasures| treasures.len() > 1)
                     .unwrap_or(keep_positions);
-                game.play_action_stack
-                    .push((player, PlayerAction::TakeTreasure(available)));
-                game.state = vec![GameState::Normal, GameState::TakeTreasure];
+                game.prompt_stack
+                    .push((player, Prompt::TakeTreasure(available)));
+                game.state = vec![Stage::Normal, Stage::TakeTreasure];
             }
             "monument" => {
                 let offer = pending
@@ -150,21 +150,21 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
                     .iter()
                     .map(|code| monument_of(code))
                     .collect::<Result<Vec<_>, _>>()?;
-                game.play_action_stack.push((
+                game.prompt_stack.push((
                     player_of(pending.seat)?,
-                    PlayerAction::BuildMonument(pos_of(offer.at.max(0) as usize)?, types),
+                    Prompt::BuildMonument(pos_of(offer.at.max(0) as usize)?, types),
                 ));
-                game.state = vec![GameState::Normal, GameState::BuildMonument];
+                game.state = vec![Stage::Normal, Stage::BuildMonument];
             }
             "warOrder" => {
                 let war = state.war.as_ref().ok_or("warOrder without a war")?;
-                let mut flags = PlayerAction::SelectLeader {
+                let mut flags = Prompt::SelectLeader {
                     red: false,
                     blue: false,
                     green: false,
                     black: false,
                 };
-                if let PlayerAction::SelectLeader {
+                if let Prompt::SelectLeader {
                     red,
                     blue,
                     green,
@@ -181,9 +181,9 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
                         }
                     }
                 }
-                game.play_action_stack
+                game.prompt_stack
                     .push((player_of(pending.seat)?, flags));
-                game.state = vec![GameState::WarSelectLeader];
+                game.state = vec![Stage::WarSelectLeader];
             }
             "warSupport" => {
                 let colour = colour_tile(
@@ -192,18 +192,18 @@ pub fn to_donor(state: &View, seed: u64) -> Result<TnEGame, String> {
                         .as_deref()
                         .ok_or("warSupport without a colour")?,
                 )?;
-                game.play_action_stack.push((
+                game.prompt_stack.push((
                     player_of(pending.seat)?,
-                    PlayerAction::AddSupport(colour),
+                    Prompt::AddSupport(colour),
                 ));
-                game.state = vec![GameState::AddSupport];
+                game.state = vec![Stage::AddSupport];
             }
             "revoltSupport" => {
-                game.play_action_stack.push((
+                game.prompt_stack.push((
                     player_of(pending.seat)?,
-                    PlayerAction::AddSupport(TileType::Red),
+                    Prompt::AddSupport(TileKind::Red),
                 ));
-                game.state = vec![GameState::AddSupport];
+                game.state = vec![Stage::AddSupport];
             }
             other => return Err(format!("unsupported pending kind {other}")),
         },
@@ -224,10 +224,10 @@ fn build_board(state: &View) -> Result<Board, String> {
         }
         match state.tiles.get(index).copied().unwrap_or(0) {
             0 => {}
-            1 => board.set_tile_type(pos, TileType::Red),
-            2 => board.set_tile_type(pos, TileType::Blue),
-            3 => board.set_tile_type(pos, TileType::Green),
-            4 => board.set_tile_type(pos, TileType::Black),
+            1 => board.set_tile_type(pos, TileKind::Red),
+            2 => board.set_tile_type(pos, TileKind::Blue),
+            3 => board.set_tile_type(pos, TileKind::Green),
+            4 => board.set_tile_type(pos, TileKind::Black),
             5 => {}
             other => return Err(format!("bad tile code {other} at {index}")),
         }
@@ -256,9 +256,9 @@ fn build_board(state: &View) -> Result<Board, String> {
 }
 
 fn build_players(state: &View) -> Result<Players, String> {
-    let mut players = [PlayerState::new(); 4];
+    let mut players = [SeatState::new(); 4];
     for (seat, record) in state.players.iter().enumerate().take(state.num_seats as usize) {
-        let mut player = PlayerState::new();
+        let mut player = SeatState::new();
         player.hand_red = record.hand.r.clamp(0, 255) as u8;
         player.hand_blue = record.hand.b.clamp(0, 255) as u8;
         player.hand_green = record.hand.g.clamp(0, 255) as u8;
@@ -320,21 +320,21 @@ pub fn conflict_to_view(conflict: &Conflict) -> Result<crate::view::ConflictView
 
 /// The action a donor currently expects, as an LBR action, for tests and
 /// diagnostics.
-pub fn current_action(game: &TnEGame) -> Option<Value> {
+pub fn current_action(game: &Match) -> Option<Value> {
     let action = game.next_action();
     Some(match action {
-        PlayerAction::Normal => serde_json::json!({"type": "normal"}),
-        PlayerAction::TakeTreasure(positions) => serde_json::json!({
+        Prompt::Normal => serde_json::json!({"type": "normal"}),
+        Prompt::TakeTreasure(positions) => serde_json::json!({
             "type": "treasure",
             "keepOptions": positions.into_iter().map(index_of).collect::<Vec<_>>(),
         }),
-        PlayerAction::BuildMonument(pos, types) => serde_json::json!({
+        Prompt::BuildMonument(pos, types) => serde_json::json!({
             "type": "monument",
             "at": index_of(pos),
             "types": types.into_iter().map(crate::view::monument_code).collect::<Vec<_>>(),
         }),
-        PlayerAction::SelectLeader { .. } => serde_json::json!({"type": "warOrder"}),
-        PlayerAction::AddSupport(colour) => serde_json::json!({
+        Prompt::SelectLeader { .. } => serde_json::json!({"type": "warOrder"}),
+        Prompt::AddSupport(colour) => serde_json::json!({
             "type": "support",
             "colour": crate::view::tile_letter(colour).ok()?,
         }),
@@ -343,8 +343,8 @@ pub fn current_action(game: &TnEGame) -> Option<Value> {
 
 /// Translate one LBR action into the donor action the current pending state
 /// expects.
-pub fn to_donor_action_value(game: &TnEGame, action: &Value) -> Result<tne::game::Action, String> {
-    use tne::game::{Action, PlayerAction, Tiles};
+pub fn to_donor_action_value(game: &Match, action: &Value) -> Result<tne::game::Action, String> {
+    use tne::game::{Action, Prompt, Tiles};
 
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
     let pos = |value: &Value| -> Result<tne::game::Pos, String> {
@@ -434,7 +434,7 @@ pub fn to_donor_action_value(game: &TnEGame, action: &Value) -> Result<tne::game
                     .and_then(Value::as_str)
                     .ok_or_else(|| "badMonument".to_string())?;
                 let monument = monument_of(kind)?;
-                if let PlayerAction::BuildMonument(_, types) = game.next_action() {
+                if let Prompt::BuildMonument(_, types) = game.next_action() {
                     if !types.contains(&monument) {
                         return Err("badMonument".into());
                     }
@@ -448,7 +448,7 @@ pub fn to_donor_action_value(game: &TnEGame, action: &Value) -> Result<tne::game
 
 /// Convert a donor action into the LBR vocabulary. Used by tests and by the
 /// fallback path that lets the donor propose an action to the browser.
-pub fn donor_action_to_lbr(game: &TnEGame, action: &tne::game::Action) -> Result<Value, String> {
+pub fn donor_action_to_lbr(game: &Match, action: &tne::game::Action) -> Result<Value, String> {
     use tne::game::Action;
     Ok(match action {
         Action::PlaceTile { pos, tile_type } => json_action(
@@ -490,7 +490,7 @@ pub fn donor_action_to_lbr(game: &TnEGame, action: &tne::game::Action) -> Result
         }),
         Action::AddSupport(count) => serde_json::json!({"type": "support", "count": count}),
         Action::BuildMonument(kind) => {
-            let PlayerAction::BuildMonument(pos, _) = game.next_action() else {
+            let Prompt::BuildMonument(pos, _) = game.next_action() else {
                 return Err("monument build without an offer".into());
             };
             serde_json::json!({

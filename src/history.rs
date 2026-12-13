@@ -3,7 +3,7 @@ use std::io::{BufReader, BufWriter};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::game::{Action, Error, Player, Match};
+use crate::game::{Action, Error, Match, Player};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Timeline {

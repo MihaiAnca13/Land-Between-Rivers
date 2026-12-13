@@ -15,7 +15,7 @@
 //! The generated sequence depends only on `seed`.
 
 use crate::game::RIVER as DEFAULT_RIVER;
-use crate::game::{Bitboard, Board, Player, Pos, Rng, Match, H, W};
+use crate::game::{Bitboard, Board, Match, Player, Pos, Rng, H, W};
 use crate::pos;
 use serde::{Deserialize, Serialize};
 

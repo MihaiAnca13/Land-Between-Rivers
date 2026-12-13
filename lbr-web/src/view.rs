@@ -1,14 +1,14 @@
 //! LBR's JSON view over the donor engine.
 //!
 //! This module owns the client-facing state shape and the visibility rules.
-//! It contains no game rules: the position and every move come from `TnEGame`.
+//! It contains no game rules: the position and every move come from `Match`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use tne::game::{
-    Bitboard, Board, Conflict, GameState, Leader, MonumentType, Player, PlayerAction, PlayerState,
-    TileType, Tiles, TnEGame, W,
+    Bitboard, Board, Conflict, Leader, Match, MonumentKind, Player, Prompt, SeatState, Stage,
+    TileKind, Tiles, W,
 };
 
 pub const CELLS: usize = 176;
@@ -553,7 +553,7 @@ pub struct Meta<'a> {
     pub include_rng: bool,
 }
 
-pub fn from_game(game: &TnEGame, meta: Meta) -> Result<View, String> {
+pub fn from_game(game: &Match, meta: Meta) -> Result<View, String> {
     let mut state = View::empty(game.num_players, meta.map, meta.finish_round);
     state.turn_number = meta.turn_number;
     state.history = meta.history;
@@ -573,11 +573,11 @@ pub fn from_game(game: &TnEGame, meta: Meta) -> Result<View, String> {
             state.tiles[index] = 5;
         } else {
             state.tiles[index] = match board.get_tile_type(pos) {
-                TileType::Empty => 0,
-                TileType::Red => 1,
-                TileType::Blue => 2,
-                TileType::Green => 3,
-                TileType::Black => 4,
+                TileKind::Empty => 0,
+                TileKind::Red => 1,
+                TileKind::Blue => 2,
+                TileKind::Green => 3,
+                TileKind::Black => 4,
             };
         }
         if board.get_treasure(pos) {
@@ -632,7 +632,7 @@ pub fn from_game(game: &TnEGame, meta: Meta) -> Result<View, String> {
     Ok(state)
 }
 
-fn player_view(player: &PlayerState) -> PlayerView {
+fn player_view(player: &SeatState) -> PlayerView {
     PlayerView {
         hand: Bag {
             r: player.hand_red as i32,
@@ -657,26 +657,26 @@ fn player_view(player: &PlayerState) -> PlayerView {
     }
 }
 
-pub fn normal_actions_left(game: &TnEGame) -> usize {
+pub fn normal_actions_left(game: &Match) -> usize {
     let turn = game.turn_player();
-    game.play_action_stack
+    game.prompt_stack
         .iter()
-        .filter(|(player, action)| *player == turn && *action == PlayerAction::Normal)
+        .filter(|(player, action)| *player == turn && *action == Prompt::Normal)
         .count()
 }
 
-pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
+pub fn pending_view(game: &Match) -> Result<Option<PendingView>, String> {
     let Some(state) = game.state.last() else {
         return Ok(None);
     };
-    if game.play_action_stack.is_empty() {
+    if game.prompt_stack.is_empty() {
         return Ok(None);
     }
     let seat = game.next_player().index().unwrap_or(0) as i32;
     let pending = match state {
-        GameState::Normal => return Ok(None),
-        GameState::TakeTreasure => {
-            let PlayerAction::TakeTreasure(positions) = game.next_action() else {
+        Stage::Normal => return Ok(None),
+        Stage::TakeTreasure => {
+            let Prompt::TakeTreasure(positions) = game.next_action() else {
                 return Err("treasure state without a treasure choice".into());
             };
             let max_distance = positions
@@ -700,8 +700,8 @@ pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
                 stage: None,
             }
         }
-        GameState::BuildMonument => {
-            let PlayerAction::BuildMonument(pos, types) = game.next_action() else {
+        Stage::BuildMonument => {
+            let Prompt::BuildMonument(pos, types) = game.next_action() else {
                 return Err("monument state without an offer".into());
             };
             PendingView {
@@ -718,9 +718,9 @@ pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
                 stage: None,
             }
         }
-        GameState::WarSelectLeader => {
+        Stage::WarSelectLeader => {
             let war = game
-                .external_conflict
+                .pending_wars
                 .as_ref()
                 .ok_or("warOrder without a war")?;
             if let [conflict] = war.conflicts.as_slice() {
@@ -753,12 +753,12 @@ pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
                 }
             }
         }
-        GameState::AddSupport => {
-            let PlayerAction::AddSupport(colour) = game.next_action() else {
+        Stage::AddSupport => {
+            let Prompt::AddSupport(colour) = game.next_action() else {
                 return Err("support state without a support colour".into());
             };
             PendingView {
-                kind: if game.internal_conflict.is_some() {
+                kind: if game.pending_revolt.is_some() {
                     "revoltSupport".into()
                 } else {
                     "warSupport".into()
@@ -776,8 +776,8 @@ pub fn pending_view(game: &TnEGame) -> Result<Option<PendingView>, String> {
     Ok(Some(pending))
 }
 
-pub fn war_view(game: &TnEGame) -> Result<Option<WarView>, String> {
-    let Some(war) = &game.external_conflict else {
+pub fn war_view(game: &Match) -> Result<Option<WarView>, String> {
+    let Some(war) = &game.pending_wars else {
         return Ok(None);
     };
     Ok(Some(WarView {
@@ -791,8 +791,8 @@ pub fn war_view(game: &TnEGame) -> Result<Option<WarView>, String> {
     }))
 }
 
-pub fn revolt_view(game: &TnEGame) -> Result<Option<ConflictView>, String> {
-    game.internal_conflict
+pub fn revolt_view(game: &Match) -> Result<Option<ConflictView>, String> {
+    game.pending_revolt
         .as_ref()
         .map(conflict_view)
         .transpose()
@@ -812,7 +812,7 @@ pub fn conflict_view(conflict: &Conflict) -> Result<ConflictView, String> {
     })
 }
 
-pub fn standings_from_game(game: &TnEGame) -> Standings {
+pub fn standings_from_game(game: &Match) -> Standings {
     let mut rows: Vec<StandingRow> = game
         .standings()
         .into_iter()
@@ -822,7 +822,7 @@ pub fn standings_from_game(game: &TnEGame) -> Standings {
             let values = player_state.scores_after_treasures();
             StandingRow {
                 seat: seat as i32,
-                score: player_state.calculate_score() as i32,
+                score: player_state.total_score() as i32,
                 treasures: player_state.score_treasure as i32,
                 total: (player_state.score_red
                     + player_state.score_blue
@@ -874,12 +874,12 @@ pub fn player_of(seat: i32) -> Result<Player, String> {
     Ok(player)
 }
 
-pub fn colour_tile(letter: &str) -> Result<TileType, String> {
+pub fn colour_tile(letter: &str) -> Result<TileKind, String> {
     match letter {
-        "R" => Ok(TileType::Red),
-        "B" => Ok(TileType::Blue),
-        "G" => Ok(TileType::Green),
-        "K" => Ok(TileType::Black),
+        "R" => Ok(TileKind::Red),
+        "B" => Ok(TileKind::Blue),
+        "G" => Ok(TileKind::Green),
+        "K" => Ok(TileKind::Black),
         other => Err(format!("unknown colour {other}")),
     }
 }
@@ -894,13 +894,13 @@ pub fn colour_leader(letter: &str) -> Result<Leader, String> {
     }
 }
 
-pub fn tile_letter(tile: TileType) -> Result<&'static str, String> {
+pub fn tile_letter(tile: TileKind) -> Result<&'static str, String> {
     match tile {
-        TileType::Red => Ok("R"),
-        TileType::Blue => Ok("B"),
-        TileType::Green => Ok("G"),
-        TileType::Black => Ok("K"),
-        TileType::Empty => Err("empty tile has no colour".into()),
+        TileKind::Red => Ok("R"),
+        TileKind::Blue => Ok("B"),
+        TileKind::Green => Ok("G"),
+        TileKind::Black => Ok("K"),
+        TileKind::Empty => Err("empty tile has no colour".into()),
     }
 }
 
@@ -914,37 +914,37 @@ pub fn leader_letter(leader: Leader) -> Result<&'static str, String> {
     }
 }
 
-pub fn monument_type(code: &str) -> Result<MonumentType, String> {
+pub fn monument_type(code: &str) -> Result<MonumentKind, String> {
     match code {
-        "RG" => Ok(MonumentType::RedGreen),
-        "RB" => Ok(MonumentType::RedBlue),
-        "GB" => Ok(MonumentType::GreenBlue),
-        "KR" => Ok(MonumentType::BlackRed),
-        "KG" => Ok(MonumentType::BlackGreen),
-        "KB" => Ok(MonumentType::BlackBlue),
+        "RG" => Ok(MonumentKind::RedGreen),
+        "RB" => Ok(MonumentKind::RedBlue),
+        "GB" => Ok(MonumentKind::GreenBlue),
+        "KR" => Ok(MonumentKind::BlackRed),
+        "KG" => Ok(MonumentKind::BlackGreen),
+        "KB" => Ok(MonumentKind::BlackBlue),
         other => Err(format!("unknown monument {other}")),
     }
 }
 
-pub fn monument_code(monument: MonumentType) -> &'static str {
+pub fn monument_code(monument: MonumentKind) -> &'static str {
     match monument {
-        MonumentType::RedGreen => "RG",
-        MonumentType::RedBlue => "RB",
-        MonumentType::GreenBlue => "GB",
-        MonumentType::BlackRed => "KR",
-        MonumentType::BlackGreen => "KG",
-        MonumentType::BlackBlue => "KB",
+        MonumentKind::RedGreen => "RG",
+        MonumentKind::RedBlue => "RB",
+        MonumentKind::GreenBlue => "GB",
+        MonumentKind::BlackRed => "KR",
+        MonumentKind::BlackGreen => "KG",
+        MonumentKind::BlackBlue => "KB",
     }
 }
 
-pub fn count_in_kingdom(board: &Board, at: tne::game::Pos, colour: TileType, unification: Option<tne::game::Pos>) -> u8 {
-    let kingdom = board.find_kingdom_excluding(at, unification);
+pub fn count_in_kingdom(board: &Board, at: tne::game::Pos, colour: TileKind, unification: Option<tne::game::Pos>) -> u8 {
+    let kingdom = board.kingdom_at_excluding(at, unification);
     let tiles: Bitboard = match colour {
-        TileType::Red => board.red_tiles,
-        TileType::Blue => board.blue_tiles,
-        TileType::Green => board.green_tiles,
-        TileType::Black => board.black_tiles,
-        TileType::Empty => Bitboard::new(),
+        TileKind::Red => board.red_tiles,
+        TileKind::Blue => board.blue_tiles,
+        TileKind::Green => board.green_tiles,
+        TileKind::Black => board.black_tiles,
+        TileKind::Empty => Bitboard::new(),
     };
     (kingdom.map & tiles).count_ones()
 }

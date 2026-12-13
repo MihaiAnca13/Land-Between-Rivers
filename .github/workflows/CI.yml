@@ -43,5 +43,8 @@ jobs:
       - name: Tests with the desktop game
         run: cargo test --release --features game
 
+      - name: Web adapter tests
+        run: cargo test --manifest-path lbr-web/Cargo.toml
+
       - name: Browser policy
         run: cargo check --target wasm32-unknown-unknown --features wasm

@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use tne::game::{Action, Error, GameState, Leader, Player, PlayerAction, Tiles, TnEGame};
+use tne::game::{Action, Error, Leader, Match, Player, Prompt, Stage, Tiles};
 use tne::puct::legal_actions;
 
 use crate::convert::{to_donor_action_value, to_donor as view_to_donor};
@@ -11,15 +11,15 @@ use crate::view::{
     standings_from_game, Bag, Meta, ReplayStep, View, CELLS,
 };
 
-pub fn load_game(state: &View) -> Result<TnEGame, String> {
+pub fn load_game(state: &View) -> Result<Match, String> {
     view_to_donor(
         state,
         state.seed.unwrap_or(0x5EED_1234_ABCD_9876),
     )
 }
 
-pub fn actor(game: &TnEGame) -> i32 {
-    if game.state.is_empty() || game.play_action_stack.is_empty() {
+pub fn actor(game: &Match) -> i32 {
+    if game.state.is_empty() || game.prompt_stack.is_empty() {
         return -1;
     }
     game.next_player()
@@ -72,7 +72,7 @@ struct Outcome {
     action: Value,
 }
 
-fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, String> {
+fn apply_one(game: &mut Match, seat: i32, action: &Value) -> Result<Outcome, String> {
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
     if kind.is_empty() {
         return Err("badAction".into());
@@ -83,12 +83,12 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
 
     let before = game.clone();
     let mut auto_war_order = false;
-    if kind == "support" && game.next_state() == GameState::WarSelectLeader {
-        if let Some(war) = &game.external_conflict {
+    if kind == "support" && game.next_state() == Stage::WarSelectLeader {
+        if let Some(war) = &game.pending_wars {
             if let [conflict] = war.conflicts.as_slice() {
                 if conflict.attacker.index().map(|index| index as i32) == Some(seat) {
                     let leader = conflict.conflict_leader;
-                    game.process(Action::WarSelectLeader(leader))
+                    game.try_step(Action::WarSelectLeader(leader))
                         .map_err(|error| error_text(error))?;
                     auto_war_order = true;
                 }
@@ -101,7 +101,7 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
 
     let support_colour = if kind == "support" {
         match game.next_action() {
-            PlayerAction::AddSupport(colour) => crate::view::tile_letter(colour).ok().map(str::to_string),
+            Prompt::AddSupport(colour) => crate::view::tile_letter(colour).ok().map(str::to_string),
             _ => None,
         }
     } else {
@@ -109,7 +109,7 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
     };
 
     if kind == "endTurn" {
-        if game.next_state() != GameState::Normal {
+        if game.next_state() != Stage::Normal {
             return Err("badAction".into());
         }
         let passes = normal_actions_left(game).max(1);
@@ -117,13 +117,13 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
             if game.state.is_empty() {
                 break;
             }
-            game.process(Action::Pass).map_err(|error| error_text(error))?;
+            game.try_step(Action::Pass).map_err(|error| error_text(error))?;
         }
     } else if kind == "treasure" {
         apply_treasure(game, action)?;
     } else {
         let donor = to_donor_action(game, seat, action)?;
-        game.process(donor).map_err(|error| error_text(error))?;
+        game.try_step(donor).map_err(|error| error_text(error))?;
     }
 
     let mut rows = primary_row(seat, action, &before, game, support_colour.as_deref());
@@ -134,16 +134,16 @@ fn apply_one(game: &mut TnEGame, seat: i32, action: &Value) -> Result<Outcome, S
     })
 }
 
-fn apply_treasure(game: &mut TnEGame, action: &Value) -> Result<(), String> {
+fn apply_treasure(game: &mut Match, action: &Value) -> Result<(), String> {
     let keep = action
         .get("keep")
         .and_then(Value::as_i64)
         .ok_or_else(|| "badTreasure".to_string())?;
     let keep = pos_of(keep.max(0) as usize)?;
-    if game.next_state() != GameState::TakeTreasure {
+    if game.next_state() != Stage::TakeTreasure {
         return Err("badTreasure".into());
     }
-    let PlayerAction::TakeTreasure(available) = game.next_action() else {
+    let Prompt::TakeTreasure(available) = game.next_action() else {
         return Err("badTreasure".into());
     };
     if !available.contains(&keep) {
@@ -159,8 +159,8 @@ fn apply_treasure(game: &mut TnEGame, action: &Value) -> Result<(), String> {
     }
     // The donor takes one treasure per decision. The LBR action keeps one and
     // takes the rest, so drive the donor through that chain here.
-    while !game.state.is_empty() && game.next_state() == GameState::TakeTreasure {
-        let PlayerAction::TakeTreasure(available) = game.next_action() else {
+    while !game.state.is_empty() && game.next_state() == Stage::TakeTreasure {
+        let Prompt::TakeTreasure(available) = game.next_action() else {
             break;
         };
         if available.len() <= 1 {
@@ -174,7 +174,7 @@ fn apply_treasure(game: &mut TnEGame, action: &Value) -> Result<(), String> {
         let Some(take) = take else {
             break;
         };
-        game.process(Action::TakeTreasure(take))
+        game.try_step(Action::TakeTreasure(take))
             .map_err(|error| error_text(error))?;
     }
     Ok(())
@@ -183,8 +183,8 @@ fn apply_treasure(game: &mut TnEGame, action: &Value) -> Result<(), String> {
 fn primary_row(
     seat: i32,
     action: &Value,
-    before: &TnEGame,
-    after: &TnEGame,
+    before: &Match,
+    after: &Match,
     support_colour: Option<&str>,
 ) -> Vec<Value> {
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
@@ -247,7 +247,7 @@ fn primary_row(
     }
 }
 
-fn derived_rows(before: &TnEGame, after: &TnEGame, seat: i32, kind: &str) -> Vec<Value> {
+fn derived_rows(before: &Match, after: &Match, seat: i32, kind: &str) -> Vec<Value> {
     let mut rows = evictions(before, after, seat, kind);
     let turn_changed = !after.state.is_empty() && after.turn_player() != before.turn_player();
     let finished = after.state.is_empty() && !before.state.is_empty();
@@ -261,7 +261,7 @@ fn derived_rows(before: &TnEGame, after: &TnEGame, seat: i32, kind: &str) -> Vec
     rows
 }
 
-fn finish_reason(game: &TnEGame) -> &'static str {
+fn finish_reason(game: &Match) -> &'static str {
     if game.bag.sum() == 0 {
         "bag"
     } else if game.board.treasures.count_ones() <= 2 {
@@ -271,7 +271,7 @@ fn finish_reason(game: &TnEGame) -> &'static str {
     }
 }
 
-fn bag_delta(before: &TnEGame, after: &TnEGame) -> Bag {
+fn bag_delta(before: &Match, after: &Match) -> Bag {
     Bag {
         r: (before.bag.red as i32 - after.bag.red as i32).max(0),
         b: (before.bag.blue as i32 - after.bag.blue as i32).max(0),
@@ -280,7 +280,7 @@ fn bag_delta(before: &TnEGame, after: &TnEGame) -> Bag {
     }
 }
 
-fn hand(game: &TnEGame, seat: usize) -> Bag {
+fn hand(game: &Match, seat: usize) -> Bag {
     let player = &game.players.0[seat];
     Bag {
         r: player.hand_red as i32,
@@ -290,7 +290,7 @@ fn hand(game: &TnEGame, seat: usize) -> Bag {
     }
 }
 
-fn refresh_draws(before: &TnEGame, after: &TnEGame) -> (Vec<Bag>, bool) {
+fn refresh_draws(before: &Match, after: &Match) -> (Vec<Bag>, bool) {
     let total = bag_delta(before, after);
     let mut draws = Vec::new();
     let mut assigned = Bag::default();
@@ -326,7 +326,7 @@ fn refresh_draws(before: &TnEGame, after: &TnEGame) -> (Vec<Bag>, bool) {
     (draws, short)
 }
 
-fn evictions(before: &TnEGame, after: &TnEGame, seat: i32, kind: &str) -> Vec<Value> {
+fn evictions(before: &Match, after: &Match, seat: i32, kind: &str) -> Vec<Value> {
     let before_leaders = leader_map(before);
     let after_leaders = leader_map(after);
     let mut rows = Vec::new();
@@ -358,7 +358,7 @@ fn evictions(before: &TnEGame, after: &TnEGame, seat: i32, kind: &str) -> Vec<Va
     rows
 }
 
-fn leader_map(game: &TnEGame) -> Vec<Option<(i32, String)>> {
+fn leader_map(game: &Match) -> Vec<Option<(i32, String)>> {
     (0..CELLS)
         .map(|index| {
             let pos = pos_of(index).ok()?;
@@ -373,7 +373,7 @@ fn leader_map(game: &TnEGame) -> Vec<Option<(i32, String)>> {
         .collect()
 }
 
-fn to_donor_action(game: &TnEGame, _seat: i32, action: &Value) -> Result<Action, String> {
+fn to_donor_action(game: &Match, _seat: i32, action: &Value) -> Result<Action, String> {
     to_donor_action_value(game, action)
 }
 
@@ -469,7 +469,7 @@ pub fn check(state: &View, seat: i32, kind: &str, colour: &str, pos: i32) -> Res
         _ => return Ok(Some("badAction".into())),
     };
     let mut probe = game;
-    match probe.process(action) {
+    match probe.try_step(action) {
         Ok(_) => Ok(None),
         Err(error) => Ok(Some(error_text(error))),
     }
@@ -479,9 +479,9 @@ pub fn finish(state: &View, reason: &str) -> Result<View, String> {
     let include_rng = state.rng.is_some();
     let mut game = load_game(state)?;
     game.state.clear();
-    game.play_action_stack.clear();
-    game.internal_conflict = None;
-    game.external_conflict = None;
+    game.prompt_stack.clear();
+    game.pending_revolt = None;
+    game.pending_wars = None;
     let mut history = state.history.clone();
     history.push(json!({"s": -1, "a": "over", "r": reason}));
     let mut view = from_game(
@@ -543,9 +543,9 @@ pub fn replay_positions(
         }
         if entry.get("a").and_then(Value::as_str) == Some("over") {
             game.state.clear();
-            game.play_action_stack.clear();
-            game.internal_conflict = None;
-            game.external_conflict = None;
+            game.prompt_stack.clear();
+            game.pending_revolt = None;
+            game.pending_wars = None;
         }
         snapshots.push(snapshot(&game, state));
     }
@@ -563,7 +563,7 @@ pub fn replay_positions(
     Ok((positions, history))
 }
 
-fn snapshot(game: &TnEGame, state: &View) -> View {
+fn snapshot(game: &Match, state: &View) -> View {
     let mut view = from_game(
         game,
         Meta {
@@ -659,7 +659,7 @@ fn initial_game(
     finish_round: bool,
     seed: u64,
     hands: &[Bag],
-) -> Result<TnEGame, String> {
+) -> Result<Match, String> {
     if !(2..=4).contains(&num_seats) {
         return Err("numSeats must be 2..4".to_string());
     }

@@ -9,7 +9,7 @@
 //! PRD refs: 003 §4–§7.
 
 use crate::eval::{self, DomainEvaluator};
-use crate::game::{Action, Player, Prompt, Rng, Match};
+use crate::game::{Action, Match, Player, Prompt, Rng};
 use crate::solver::SearchGame;
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
@@ -649,10 +649,7 @@ fn ancestor_has_hash(arena: &[Node], node_idx: usize, hash: u64) -> bool {
 }
 
 impl Strategy<SearchGame> for Puct {
-    fn choose_move(
-        &mut self,
-        state: &<SearchGame as Game>::S,
-    ) -> Option<<SearchGame as Game>::M> {
+    fn choose_move(&mut self, state: &<SearchGame as Game>::S) -> Option<<SearchGame as Game>::M> {
         if state.state.is_empty() {
             return None;
         }
