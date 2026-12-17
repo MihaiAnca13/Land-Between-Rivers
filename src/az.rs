@@ -332,6 +332,27 @@ pub(crate) fn combine_deals(
     }
 }
 
+/// A root action drawn in proportion to its visits, among those visited enough
+/// for [`combine_deals`] to rank. An optional AI handicap: it plays the
+/// search's plausible second choices now and then, never an unexplored move.
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+pub(crate) fn sample_by_visits(result: &SearchResult, per_deal_sims: u32, rng: &mut Rng) -> Action {
+    let min_total_visits = (per_deal_sims / 20).max(4);
+    let weights: Vec<u64> = result
+        .visits
+        .iter()
+        .map(|&n| if n >= min_total_visits { n as u64 } else { 0 })
+        .collect();
+    let mut pick = rng.below(weights.iter().sum());
+    for (i, &w) in weights.iter().enumerate() {
+        if pick < w {
+            return result.root_actions[i];
+        }
+        pick -= w;
+    }
+    result.action
+}
+
 pub(crate) fn fresh_root(state: &Match, rng: &mut Rng, hide_hands: bool) -> Match {
     let mut root = state.clone();
     root.rng = Rng(rng.next_u64());
@@ -1442,6 +1463,39 @@ mod tests {
         let res = combine_deals(&deals, 0, 500);
         assert_eq!(res.action, b, "mean Q must outrank raw visit count");
         assert_eq!(res.visits, vec![2000, 40]);
+    }
+
+    #[test]
+    fn weaker_play_samples_visited_moves_only() {
+        use crate::game::Pos;
+        let (a, b, c) = (
+            Action::PlaceCatastrophe(Pos { x: 0, y: 0 }),
+            Action::PlaceCatastrophe(Pos { x: 1, y: 1 }),
+            Action::PlaceCatastrophe(Pos { x: 2, y: 2 }),
+        );
+        let res = SearchResult {
+            action: a,
+            root_actions: vec![a, b, c],
+            visits: vec![300, 100, 24],
+            root_priors: vec![0.4; 3],
+            root_w: vec![[0.0; 4]; 3],
+            target: vec![0.0; 3],
+            value: [0.5; 4],
+            sims: 500,
+            elapsed_ms: 0,
+        };
+        let mut rng = Rng::new(1);
+        let picks: Vec<Action> = (0..400)
+            .map(|_| sample_by_visits(&res, 500, &mut rng))
+            .collect();
+        let count = |x: Action| picks.iter().filter(|&&p| p == x).count();
+        assert_eq!(count(c), 0, "24 visits is under the 25-visit floor");
+        assert!(
+            count(b) > 60 && count(a) > 240,
+            "roughly 3:1, got {} : {}",
+            count(a),
+            count(b)
+        );
     }
 
     /// The ensemble path must actually run several deals and still return a

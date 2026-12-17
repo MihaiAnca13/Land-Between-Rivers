@@ -255,4 +255,62 @@ mod random_play {
         assert!(!pending_kinds.is_empty(), "the random line never hit a pending decision");
         assert!(turns > 0, "the random line never changed turns");
     }
+
+    /// Every placement that opens a conflict says so, and every settled
+    /// conflict logs its winner, loser and the removed cells.
+    #[test]
+    fn conflicts_are_logged_from_start_to_outcome() {
+        let mut seen = std::collections::HashMap::new();
+        for seed in 1..=12u64 {
+            let mut state = apply::new_game(2 + (seed % 3) as u8, "default", false, seed, "").unwrap();
+            for step in 0..600usize {
+                let game = apply::load_game(&state).unwrap();
+                if game.state.is_empty() || game.prompt_stack.is_empty() {
+                    break;
+                }
+                let actions = legal_actions(&game);
+                let lbr = match state.pending.as_ref().map(|p| p.kind.as_str()) {
+                    Some("treasure") => serde_json::json!({"type": "treasure", "keep": state.pending.as_ref().unwrap().keep_options[0]}),
+                    Some("warOrder") => serde_json::json!({"type": "warOrder", "colour": state.war.as_ref().unwrap().conflicts[0].colour}),
+                    Some("warSupport" | "revoltSupport") => serde_json::json!({"type": "support", "count": 0}),
+                    Some("monument") => serde_json::json!({"type": "monument", "build": null}),
+                    _ => convert::donor_action_to_lbr(&game, &actions[(step * 7 + seed as usize) % actions.len()]).unwrap(),
+                };
+                let seat = super::view::current_actor(&state);
+                state = apply::apply_actions(&state, seat, &[lbr]).unwrap();
+            }
+            let mut open = 0i32;
+            let mut last_was_outcome = false;
+            for row in &state.history {
+                if let Some(kind) = row["x"].as_str() {
+                    assert!(matches!(row["a"].as_str(), Some("tile" | "leader")), "{row}");
+                    *seen.entry(format!("start {kind}")).or_insert(0) += 1;
+                    open += 1;
+                }
+                if row["a"] == "evict" {
+                    assert!(!last_was_outcome, "a beaten leader is not an eviction: {row}");
+                }
+                last_was_outcome = matches!(row["a"].as_str(), Some("war" | "revolt"));
+                if let Some(kind @ ("war" | "revolt")) = row["a"].as_str() {
+                    assert!(open > 0, "outcome without a start: {row}");
+                    assert_ne!(row["s"], row["l"], "{row}");
+                    assert_eq!(row["n"].as_u64().unwrap() as usize, row["cells"].as_array().unwrap().len());
+                    if kind == "revolt" {
+                        assert_eq!(row["n"], 0, "a revolt removes no tiles: {row}");
+                    }
+                    *seen.entry(kind.to_string()).or_insert(0) += 1;
+                }
+                if matches!(row["a"].as_str(), Some("endTurn" | "pass")) || row["x"].is_null() && row["a"] == "tile" {
+                    open = 0;
+                }
+            }
+        }
+        println!("{seen:?}");
+        for key in ["start war", "start revolt", "war", "revolt"] {
+            assert!(seen.get(key).copied().unwrap_or(0) > 0, "never saw {key}: {seen:?}");
+        }
+        // One placement can open several wars, but a revolt is always one.
+        assert_eq!(seen["revolt"], seen["start revolt"], "{seen:?}");
+        assert!(seen["war"] >= seen["start war"], "{seen:?}");
+    }
 }

@@ -127,7 +127,23 @@ fn apply_one(game: &mut Match, seat: i32, action: &Value) -> Result<Outcome, Str
     }
 
     let mut rows = primary_row(seat, action, &before, game, support_colour.as_deref());
-    rows.extend(derived_rows(&before, game, seat, kind));
+    let (conflicts, beaten) = support_colour
+        .as_deref()
+        .map(|colour| conflict_rows(&before, game, colour))
+        .unwrap_or_default();
+    if let Some(started) = conflict_started(&before, game) {
+        if let Some(row) = rows.first_mut() {
+            row["x"] = json!(started);
+        }
+    }
+    rows.extend(conflicts);
+    // The conflict row already says the loser's leader was removed; it was not
+    // left without a temple.
+    rows.extend(
+        derived_rows(&before, game, seat, kind)
+            .into_iter()
+            .filter(|row| !(row["a"] == "evict" && beaten.iter().any(|&cell| row["p"] == cell))),
+    );
     Ok(Outcome {
         rows,
         action: action.clone(),
@@ -245,6 +261,71 @@ fn primary_row(
         }
         _ => vec![json!({"s": seat, "a": kind})],
     }
+}
+
+/// "war" or "revolt" when this action opened a conflict, so the placement's
+/// log row can say what it started.
+fn conflict_started(before: &Match, after: &Match) -> Option<&'static str> {
+    if before.pending_wars.is_none() && after.pending_wars.is_some() {
+        Some("war")
+    } else if before.pending_revolt.is_none() && after.pending_revolt.is_some() {
+        Some("revolt")
+    } else {
+        None
+    }
+}
+
+/// The outcome of the conflict this support action (in `support` tiles)
+/// settled: winner, loser and the cells whose tiles the loser lost besides the
+/// leader. Also returns the cells the beaten leaders stood on.
+fn conflict_rows(before: &Match, after: &Match, support: &str) -> (Vec<Value>, Vec<usize>) {
+    let pending = |game: &Match| -> Vec<lbr::game::Conflict> {
+        let wars = game.pending_wars.iter().flat_map(|war| war.conflicts.iter().copied());
+        game.pending_revolt.into_iter().chain(wars).collect()
+    };
+    let still_pending = pending(after);
+    let mut rows = Vec::new();
+    let mut beaten = Vec::new();
+    for conflict in pending(before) {
+        let leader = conflict.conflict_leader;
+        let Ok(colour) = crate::view::leader_letter(leader) else {
+            continue;
+        };
+        // Revolts are always fought with temples.
+        if (if conflict.is_internal { "R" } else { colour }) != support
+            || still_pending
+                .iter()
+                .any(|c| c.is_internal == conflict.is_internal && c.conflict_leader == leader)
+        {
+            continue;
+        }
+        let stands = |pos| after.board.get_leader(pos) == leader;
+        let (winner, loser, loser_pos) = match (stands(conflict.attacker_pos), stands(conflict.defender_pos)) {
+            (true, false) => (conflict.attacker, conflict.defender, conflict.defender_pos),
+            (false, true) => (conflict.defender, conflict.attacker, conflict.attacker_pos),
+            _ => continue,
+        };
+        beaten.push(index_of(loser_pos));
+        let seat = |player: Player| player.index().map(|index| index as i32).unwrap_or(-1);
+        let cells: Vec<usize> = (0..CELLS)
+            .filter(|&index| {
+                pos_of(index).is_ok_and(|pos| {
+                    let tile = before.board.get_tile_type(pos);
+                    crate::view::tile_letter(tile).ok() == Some(colour)
+                        && after.board.get_tile_type(pos) == lbr::game::TileKind::Empty
+                })
+            })
+            .collect();
+        rows.push(json!({
+            "s": seat(winner),
+            "a": if conflict.is_internal { "revolt" } else { "war" },
+            "c": colour,
+            "l": seat(loser),
+            "n": cells.len(),
+            "cells": cells,
+        }));
+    }
+    (rows, beaten)
 }
 
 fn derived_rows(before: &Match, after: &Match, seat: i32, kind: &str) -> Vec<Value> {

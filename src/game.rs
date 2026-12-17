@@ -417,6 +417,17 @@ impl Match {
     /// (the bag plus those hands), keeping each hand's size. Turns the true
     /// state into one consistent with what `viewer` knows.
     pub fn redeal_hidden(&mut self, viewer: Player, rng: &mut Rng) {
+        self.redeal(viewer, rng, false);
+    }
+
+    /// [`Match::redeal_hidden`] after forgetting which tiles were drawn: the
+    /// unseen pool keeps its size but takes the starting bag's colour mix.
+    /// An optional AI handicap, so the search no longer counts tiles.
+    pub fn redeal_forgetting(&mut self, viewer: Player, rng: &mut Rng) {
+        self.redeal(viewer, rng, true);
+    }
+
+    fn redeal(&mut self, viewer: Player, rng: &mut Rng, forget: bool) {
         let others: Vec<usize> = (0..self.num_players as usize)
             .filter(|&i| Some(i) != viewer.index())
             .collect();
@@ -429,6 +440,9 @@ impl Match {
             self.bag.green += p.hand_green;
             self.bag.black += p.hand_black;
             (p.hand_red, p.hand_blue, p.hand_green, p.hand_black) = (0, 0, 0, 0);
+        }
+        if forget {
+            self.bag = Tiles::starting_mix(self.bag.sum());
         }
         for (&i, &n) in others.iter().zip(&sizes) {
             self.bag.player_draw(&mut self.players.0[i], n, rng);
@@ -2078,6 +2092,30 @@ pub struct Tiles {
 impl Tiles {
     pub fn sum(&self) -> u8 {
         self.black + self.blue + self.green + self.red
+    }
+
+    /// `total` tiles split like the full starting set (57 red, 30 black,
+    /// 30 green, 36 blue), rounded by largest remainder so the sum is exact.
+    pub fn starting_mix(total: u8) -> Tiles {
+        const START: [u32; 4] = [57, 30, 30, 36];
+        let full: u32 = START.iter().sum();
+        let mut counts = START.map(|s| total as u32 * s / full);
+        let mut left = total as u32 - counts.iter().sum::<u32>();
+        let mut order = [0usize, 1, 2, 3];
+        order.sort_by_key(|&i| std::cmp::Reverse(total as u32 * START[i] % full));
+        for &i in order.iter().cycle() {
+            if left == 0 {
+                break;
+            }
+            counts[i] += 1;
+            left -= 1;
+        }
+        Tiles {
+            red: counts[0] as u8,
+            black: counts[1] as u8,
+            green: counts[2] as u8,
+            blue: counts[3] as u8,
+        }
     }
 
     /// Draw as much as the bag allows, up to a hand of six. Never fails.
@@ -6604,6 +6642,43 @@ mod redeal_tests {
             (a.hand_red, a.hand_blue, a.hand_green, a.hand_black),
             (b.hand_red, b.hand_blue, b.hand_green, b.hand_black)
         );
+    }
+
+    #[test]
+    fn forgetting_keeps_the_unseen_count_but_resets_its_colours() {
+        assert_eq!(
+            Tiles::starting_mix(153),
+            Tiles {
+                red: 57,
+                black: 30,
+                green: 30,
+                blue: 36
+            }
+        );
+        for total in 0..=153u8 {
+            assert_eq!(Tiles::starting_mix(total).sum(), total);
+        }
+        let mut g = Match::with_config(2, 7);
+        // Late game: only black tiles remain unseen.
+        g.bag = Tiles {
+            red: 0,
+            black: 10,
+            green: 0,
+            blue: 0,
+        };
+        let p2 = &mut g.players.0[1];
+        (p2.hand_red, p2.hand_blue, p2.hand_green, p2.hand_black) = (0, 0, 0, 6);
+        g.redeal_forgetting(Player::Player1, &mut Rng::new(3));
+        let p2 = &g.players.0[1];
+        let unseen = |c: fn(&Tiles) -> u8, h: u8| c(&g.bag) + h;
+        assert_eq!(g.bag.sum() + p2.hand_sum(), 16);
+        assert_eq!(p2.hand_sum(), 6);
+        assert_eq!(
+            unseen(|t| t.red, p2.hand_red),
+            6,
+            "16 tiles in the 57:30:30:36 mix"
+        );
+        assert_eq!(unseen(|t| t.black, p2.hand_black), 3);
     }
 }
 

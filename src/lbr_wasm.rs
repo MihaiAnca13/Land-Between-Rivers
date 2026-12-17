@@ -25,6 +25,11 @@ fn parse_state(request: &Value) -> Result<LbrState, JsValue> {
     Ok(state)
 }
 
+/// Optional difficulty handicaps the page passes beside the state.
+fn flag(request: &Value, name: &str) -> bool {
+    request.get(name).and_then(Value::as_bool).unwrap_or(false)
+}
+
 #[wasm_bindgen]
 impl LbrPolicy {
     #[wasm_bindgen(constructor)]
@@ -77,11 +82,14 @@ impl LbrPolicy {
     ) -> Result<String, JsValue> {
         let request = serde_json::from_str(request).map_err(js_error)?;
         let state = parse_state(&request)?;
-        let game = lbr_to_donor(&state, seed).map_err(js_error)?;
+        let mut game = lbr_to_donor(&state, seed).map_err(js_error)?;
         let mut cfg = lbr_config(sims, alpha);
         cfg.determinizations = 1;
         let mut agent = AzAgent::new(cfg, Some(self.net.clone()), seed);
         agent.rng = Rng(deal_seed);
+        if flag(&request, "forget") {
+            game.redeal_forgetting(game.next_player(), &mut agent.rng);
+        }
         let result = agent
             .search(&game)
             .ok_or_else(|| js_error("missing search result"))?;
@@ -103,7 +111,12 @@ impl LbrPolicy {
             .next_player()
             .index()
             .ok_or_else(|| js_error("invalid actor"))?;
-        let action = az::combine_deals(&deals, actor, per_deal_sims).action;
+        let combined = az::combine_deals(&deals, actor, per_deal_sims);
+        let action = if flag(&request, "weaker") {
+            az::sample_by_visits(&combined, per_deal_sims, &mut Rng::new(seed))
+        } else {
+            combined.action
+        };
         Ok(donor_action_to_lbr(action, &state, &game)
             .map_err(js_error)?
             .to_string())
