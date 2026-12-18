@@ -264,11 +264,6 @@ pub(crate) fn combine_deals(
     let mut visits = vec![0u32; n_actions];
     let mut w = vec![[0f32; 4]; n_actions];
     let mut priors = vec![0f32; n_actions];
-    let mut qs: Vec<Vec<f32>> = vec![Vec::new(); n_actions];
-
-    // A deal must have looked at an action enough for its Q to mean anything.
-    let min_deal_visits = (per_deal_sims / 100).max(1);
-    let min_total_visits = (per_deal_sims / 20).max(4);
 
     for d in deals {
         for (i, a) in d.root_actions.iter().enumerate() {
@@ -281,21 +276,18 @@ pub(crate) fn combine_deals(
             if priors[j] == 0.0 {
                 priors[j] = d.root_priors[i];
             }
-            if n >= min_deal_visits {
-                qs[j].push(d.root_w[i][actor] / n as f32);
-            }
         }
     }
 
-    let min_deals = if deals.len() >= 2 { 2 } else { 1 };
     let mut best: Option<(usize, f32)> = None;
-    for j in 0..n_actions {
-        if visits[j] < min_total_visits || qs[j].len() < min_deals {
-            continue;
-        }
-        let q = qs[j].iter().sum::<f32>() / qs[j].len() as f32;
-        if best.map(|(_, bq)| q > bq).unwrap_or(true) {
-            best = Some((j, q));
+    for (j, q) in root_values(deals, &actions, actor, per_deal_sims)
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(q) = q {
+            if best.map(|(_, bq)| q > bq).unwrap_or(true) {
+                best = Some((j, q));
+            }
         }
     }
     // Every action was too sparsely visited: fall back to the deal-weighted
@@ -332,23 +324,68 @@ pub(crate) fn combine_deals(
     }
 }
 
-/// A root action drawn in proportion to its visits, among those visited enough
-/// for [`combine_deals`] to rank. An optional AI handicap: it plays the
-/// search's plausible second choices now and then, never an unexplored move.
-#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-pub(crate) fn sample_by_visits(result: &SearchResult, per_deal_sims: u32, rng: &mut Rng) -> Action {
+// A deal must have explored an action enough for its Q to mean anything.
+fn root_values(
+    deals: &[SearchResult],
+    actions: &[Action],
+    actor: usize,
+    per_deal_sims: u32,
+) -> Vec<Option<f32>> {
+    let min_deal_visits = (per_deal_sims / 100).max(1);
     let min_total_visits = (per_deal_sims / 20).max(4);
-    let weights: Vec<u64> = result
-        .visits
+    let min_deals = if deals.len() >= 2 { 2 } else { 1 };
+    actions
         .iter()
-        .map(|&n| if n >= min_total_visits { n as u64 } else { 0 })
-        .collect();
-    let mut pick = rng.below(weights.iter().sum());
-    for (i, &w) in weights.iter().enumerate() {
-        if pick < w {
+        .map(|action| {
+            let mut visits = 0u32;
+            let mut qs = Vec::new();
+            for deal in deals {
+                if let Some(i) = deal.root_actions.iter().position(|a| a == action) {
+                    let n = deal.visits[i];
+                    visits = visits.saturating_add(n);
+                    if n >= min_deal_visits {
+                        qs.push(deal.root_w[i][actor] / n as f32);
+                    }
+                }
+            }
+            if visits >= min_total_visits && qs.len() >= min_deals {
+                Some(qs.iter().sum::<f32>() / qs.len() as f32)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Draw by visits among the top three supported moves within 0.05 of the best
+/// mean per-deal Q. A clear best move gets no handicap.
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+pub(crate) fn sample_by_visits(
+    result: &SearchResult,
+    deals: &[SearchResult],
+    actor: usize,
+    per_deal_sims: u32,
+    rng: &mut Rng,
+) -> Action {
+    let mut ranked: Vec<(usize, f32)> =
+        root_values(deals, &result.root_actions, actor, per_deal_sims)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, q)| q.map(|q| (i, q)))
+            .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(&(_, best_q)) = ranked.first() else {
+        return result.action;
+    };
+    ranked.truncate(3);
+    ranked.retain(|&(_, q)| q >= best_q - 0.05);
+    let mut pick = rng.below(ranked.iter().map(|&(i, _)| result.visits[i] as u64).sum());
+    for (i, _) in ranked {
+        let weight = result.visits[i] as u64;
+        if pick < weight {
             return result.root_actions[i];
         }
-        pick -= w;
+        pick -= weight;
     }
     result.action
 }
@@ -1486,7 +1523,7 @@ mod tests {
         };
         let mut rng = Rng::new(1);
         let picks: Vec<Action> = (0..400)
-            .map(|_| sample_by_visits(&res, 500, &mut rng))
+            .map(|_| sample_by_visits(&res, std::slice::from_ref(&res), 0, 500, &mut rng))
             .collect();
         let count = |x: Action| picks.iter().filter(|&&p| p == x).count();
         assert_eq!(count(c), 0, "24 visits is under the 25-visit floor");
@@ -1495,6 +1532,75 @@ mod tests {
             "roughly 3:1, got {} : {}",
             count(a),
             count(b)
+        );
+    }
+
+    #[test]
+    fn weaker_play_only_varies_among_close_top_three_mean_values() {
+        use crate::game::Pos;
+        let actions: Vec<Action> = (0..6)
+            .map(|x| Action::PlaceCatastrophe(Pos { x, y: 0 }))
+            .collect();
+        let deal = |qs: [f32; 6], visits: Vec<u32>| SearchResult {
+            action: actions[0],
+            root_actions: actions.clone(),
+            root_w: qs
+                .iter()
+                .zip(&visits)
+                .map(|(&q, &n)| [0.0, q * n as f32, 0.0, 0.0])
+                .collect(),
+            visits,
+            root_priors: vec![0.1; 6],
+            target: vec![0.0; 6],
+            value: [0.5; 4],
+            sims: 500,
+            elapsed_ms: 0,
+        };
+        // Mean deal Q ranks the first move best, although pooled Q would not.
+        // The last move was explored in only one deal and cannot qualify.
+        let mut deals = vec![
+            deal(
+                [0.9, 0.58, 0.57, 0.56, 0.2, 0.95],
+                vec![25, 100, 100, 100, 500, 100],
+            ),
+            deal(
+                [0.3, 0.58, 0.57, 0.56, 0.2, 0.95],
+                vec![300, 100, 100, 100, 500, 0],
+            ),
+        ];
+        let combined = combine_deals(&deals, 1, 500);
+        assert_eq!(combined.action, actions[0]);
+        let mut rng = Rng::new(1);
+        let picks: Vec<Action> = (0..400)
+            .map(|_| sample_by_visits(&combined, &deals, 1, 500, &mut rng))
+            .collect();
+        for action in &actions[..3] {
+            assert!(
+                picks.contains(action),
+                "each close top-three move can be chosen"
+            );
+        }
+        assert!(picks.iter().all(|action| actions[..3].contains(action)));
+
+        // The runner-up now falls outside the score-gap cutoff.
+        for deal in &mut deals {
+            deal.root_w[0][1] = 0.8 * deal.visits[0] as f32;
+        }
+        let combined = combine_deals(&deals, 1, 500);
+        for _ in 0..100 {
+            assert_eq!(
+                sample_by_visits(&combined, &deals, 1, 500, &mut rng),
+                actions[0]
+            );
+        }
+
+        // If no move is supported across deals, preserve the normal fallback.
+        for deal in &mut deals {
+            deal.visits.fill(0);
+        }
+        assert_eq!(
+            sample_by_visits(&combined, &deals, 1, 500, &mut rng),
+            combined.action
         );
     }
 

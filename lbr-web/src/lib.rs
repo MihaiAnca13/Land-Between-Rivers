@@ -78,6 +78,26 @@ mod tests {
     }
 
     #[test]
+    fn treasure_history_records_taken_cells() {
+        let mut state = game(2);
+        state.tiles.fill(0);
+        state.treasures.fill(false);
+        let cells = [10, 25, 26, 41];
+        for cell in cells {
+            state.tiles[cell] = 1;
+            state.treasures[cell] = true;
+        }
+        state = act(&state, 0, json!({"type": "placeLeader", "colour": "G", "pos": 9}));
+        assert_eq!(state.pending.as_ref().unwrap().kind, "treasure");
+        state = act(&state, 0, json!({"type": "treasure", "keep": 41}));
+        let row = state.history.iter().find(|row| row["a"] == "treasure").unwrap();
+        assert_eq!(row["cells"], json!([10, 25, 26]));
+        assert_eq!(row["keep"], 41);
+        assert_eq!(row["n"], 3);
+        assert!(state.treasures[41]);
+    }
+
+    #[test]
     fn projection_hides_the_bag_and_other_hands() {
         let state = game(3);
         let projected = view::project(&state, 0, &[0], false);
@@ -277,7 +297,17 @@ mod random_play {
                     _ => convert::donor_action_to_lbr(&game, &actions[(step * 7 + seed as usize) % actions.len()]).unwrap(),
                 };
                 let seat = super::view::current_actor(&state);
-                state = apply::apply_actions(&state, seat, &[lbr]).unwrap();
+                let next = apply::apply_actions(&state, seat, &[lbr]).unwrap();
+                for row in &next.history[state.history.len()..] {
+                    if matches!(row["a"].as_str(), Some("war" | "revolt")) {
+                        let pos = row["p"].as_u64().unwrap() as usize;
+                        let leader = state.leaders[pos].as_ref().expect("removed leader's old square");
+                        assert_eq!(serde_json::json!(leader.s), row["l"]);
+                        assert_eq!(serde_json::json!(leader.c), row["c"]);
+                        assert!(next.leaders[pos].is_none());
+                    }
+                }
+                state = next;
             }
             let mut open = 0i32;
             let mut last_was_outcome = false;

@@ -113,7 +113,7 @@ impl LbrPolicy {
             .ok_or_else(|| js_error("invalid actor"))?;
         let combined = az::combine_deals(&deals, actor, per_deal_sims);
         let action = if flag(&request, "weaker") {
-            az::sample_by_visits(&combined, per_deal_sims, &mut Rng::new(seed))
+            az::sample_by_visits(&combined, &deals, actor, per_deal_sims, &mut Rng::new(seed))
         } else {
             combined.action
         };

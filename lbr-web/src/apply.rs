@@ -233,7 +233,14 @@ fn primary_row(
                         .saturating_sub(before.players.0[index].score_treasure)
                 })
                 .unwrap_or(0);
-            vec![json!({"s": seat, "a": "treasure", "keep": keep, "n": taken})]
+            let cells: Vec<usize> = (0..CELLS)
+                .filter(|&index| {
+                    pos_of(index).is_ok_and(|pos| {
+                        before.board.get_treasure(pos) && !after.board.get_treasure(pos)
+                    })
+                })
+                .collect();
+            vec![json!({"s": seat, "a": "treasure", "keep": keep, "n": taken, "cells": cells})]
         }
         "warOrder" => vec![json!({
             "s": seat,
@@ -321,6 +328,7 @@ fn conflict_rows(before: &Match, after: &Match, support: &str) -> (Vec<Value>, V
             "a": if conflict.is_internal { "revolt" } else { "war" },
             "c": colour,
             "l": seat(loser),
+            "p": index_of(loser_pos),
             "n": cells.len(),
             "cells": cells,
         }));
