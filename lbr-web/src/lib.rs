@@ -98,6 +98,27 @@ mod tests {
     }
 
     #[test]
+    fn leaderless_groups_do_not_block_placement_or_scoring() {
+        let cell = |row: usize, col: usize| row * 16 + col;
+        let mut state = game(2);
+        state.tiles.fill(0);
+        state.treasures.fill(false);
+        state.tiles[cell(3, 5)] = 1;
+        state.tiles[cell(3, 7)] = 1;
+        state.players[0].hand.g = 1;
+        let pos = cell(3, 6);
+        assert_eq!(apply::check(&state, 0, "leader", "G", pos as i32).unwrap(), None);
+        assert!(apply::legal_cells(&state, 0, "leader", "G").unwrap().contains(&(pos as i32)));
+        let placed = act(&state, 0, json!({"type": "placeLeader", "colour": "G", "pos": pos}));
+        assert_eq!(placed.leaders[pos].as_ref().unwrap().c, "G");
+
+        state.leaders[cell(4, 5)] = Some(view::LeaderCell { s: 0, c: "G".into() });
+        state.players[0].leaders.g = Some(cell(4, 5) as i32);
+        state = act(&state, 0, json!({"type": "placeTile", "colour": "G", "pos": pos}));
+        assert_eq!(state.players[0].score.g, 1);
+    }
+
+    #[test]
     fn projection_hides_the_bag_and_other_hands() {
         let state = game(3);
         let projected = view::project(&state, 0, &[0], false);

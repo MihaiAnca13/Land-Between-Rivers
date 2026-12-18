@@ -78,6 +78,11 @@ which does the ordinary one-victory-point distribution at 980-985.
 victory point"*) and L78. Joining two kingdoms suppresses the point regardless
 of whether a conflict follows.
 
+A kingdom must contain at least one leader. Joining a kingdom to leaderless
+tile groups still scores; leaders may also connect leaderless groups to each
+other or to one kingdom. The placement limits and AI score feature use this
+same definition.
+
 Failing position: kingdom A holds P1's red priest, kingdom B holds P2's blue
 farmer, U adjacent to both. P1 places a red tile at U → code gives P1 one red
 VP. Rulebook: unification tile, no VP.

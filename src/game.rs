@@ -1477,9 +1477,7 @@ impl Match {
         leader: Leader,
         current_player: Player,
     ) -> Stage {
-        // A revolt starts when the leader joins a kingdom holding a rival
-        // leader of the same colour. Only the last neighbouring kingdom
-        // counts, matching how this check has always behaved.
+        // A leader can join at most one kingdom; a rival of its colour starts a revolt.
         let rival = self
             .board
             .adjacent_kingdoms(pos)
@@ -2904,11 +2902,9 @@ impl Board {
                 continue;
             }
             let k = self.kingdom_at(neighbor, &mut visited);
-            // Leaderless groups are kingdoms too: L61/L78 count them when
-            // deciding whether a tile joins two kingdoms, and R8.1 counts them
-            // for the three-kingdom limit. Callers that need leaders (conflicts,
-            // scoring) read the leader fields, which are `None` here.
-            kingdoms.push(k);
+            if k.has_leader() {
+                kingdoms.push(k);
+            }
         }
         kingdoms
     }
@@ -2968,6 +2964,7 @@ impl Board {
     /// border `pos` without containing it.
     pub fn kingdoms_near(&self, pos: Pos) -> u8 {
         let connectable = self.connectable_bitboard();
+        let leaders = self.leader_red | self.leader_blue | self.leader_green | self.leader_black;
         let mut seen = Bitboard::new();
         let mut n = 0;
         for nb in pos.neighbors().iter() {
@@ -2976,7 +2973,7 @@ impl Board {
             }
             let k = self.kingdoms_by_cell_fast(nb, connectable);
             seen = seen | k;
-            if !k.get(pos) {
+            if !k.get(pos) && (k & leaders).count_ones() > 0 {
                 n += 1;
             }
         }
@@ -2987,11 +2984,9 @@ impl Board {
         // for each grid cell, count number of neighboring kingdoms
         let mut count = [[0_u8; W]; H];
 
-        // Start from every connectable component, not only leader-bearing
-        // ones: a leaderless group still counts for the two-kingdom join rule
-        // (L61/L78) and the three-kingdom limit (R8.1).
         let connectable = self.connectable_bitboard();
-        let mut remaining = connectable;
+        let mut remaining =
+            self.leader_red | self.leader_blue | self.leader_green | self.leader_black;
 
         while let Some(pos) = remaining.first_set_pos() {
             // Find kingdom map using fast bitboard flood-fill
@@ -3188,8 +3183,7 @@ impl Board {
     }
 
     /// Every connected tile/leader group, including leaderless ones. The
-    /// leader-bearing subset is what [`Self::kingdoms`] returns; this full set
-    /// is what the placement rules and action-scoring features need.
+    /// leader-bearing subset is what [`Self::kingdoms`] returns.
     pub fn kingdoms_all(&self) -> Vec<Kingdom> {
         let mut visited = Bitboard::new();
         let mut kingdoms = vec![];
@@ -4196,11 +4190,8 @@ mod tests {
         assert_eq!(game.players.get_mut(Player::Player2).score_red, 0);
     }
 
-    /// A leaderless group is still a kingdom for L61/L78. The old join test
-    /// used only leader-bearing groups, so a tile joining a leaderless group to
-    /// a black leader's kingdom scored a point the rules forbid.
     #[test]
-    fn place_tile_joining_a_leaderless_group_scores_nothing() {
+    fn place_tile_joining_a_leaderless_group_scores() {
         let mut game = Match::new();
         game.board.set_tile_type(pos!(3, 5), TileKind::Red);
         game.board.set_tile_type(pos!(3, 8), TileKind::Red);
@@ -4217,33 +4208,89 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            game.players.0[0].score_red, 0,
-            "the tile joined a leaderless group to the leader's kingdom; L61/L78 award no point"
+            game.players.0[0].score_red, 1,
+            "a leaderless group is not a second kingdom"
         );
     }
 
-    /// R8.1: a tile may not join three kingdoms. A leaderless group counts, so
-    /// the old leader-only `kingdoms_near` let a three-way join through.
     #[test]
-    fn place_tile_joining_three_groups_is_rejected_when_one_is_leaderless() {
+    fn place_tile_joining_three_groups_counts_only_kingdoms() {
         let mut game = Match::new();
+        game.board = Board::from_bits(Bitboard::new(), Bitboard::new());
         game.players.0[0].hand_red = 1;
-
-        // Target 1B is empty; its neighbours are two new tiles and the
-        // starting temple at 2B, three separate groups.
-        game.board.set_tile_type(pos!(0, 0), TileKind::Red);
-        game.board.set_tile_type(pos!(0, 2), TileKind::Red);
-        assert_eq!(game.board.kingdoms_near(pos!(0, 1)), 3);
+        for pos in [pos!(3, 5), pos!(3, 7), pos!(2, 6)] {
+            game.board.set_tile_type(pos, TileKind::Red);
+        }
+        let action = Action::PlaceTile {
+            pos: pos!(3, 6),
+            tile_type: TileKind::Red,
+        };
+        for (count, (pos, leader)) in [
+            (pos!(4, 5), Leader::Red),
+            (pos!(4, 7), Leader::Blue),
+            (pos!(1, 6), Leader::Green),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(game.board.kingdoms_near(pos!(3, 6)), count as u8);
+            assert_eq!(game.board.kingdoms_near_count()[3][6], count as u8);
+            assert_eq!(game.check_action(action, Stage::Normal), Ok(()));
+            game.board.set_leader(pos, leader);
+            game.board.set_player(pos, Player::Player1);
+            game.players.0[0].set_leader(leader, Some(pos));
+        }
+        assert_eq!(game.board.kingdoms_near(pos!(3, 6)), 3);
         assert_eq!(
-            game.check_action(
-                Action::PlaceTile {
-                    pos: pos!(0, 1),
-                    tile_type: TileKind::Red
-                },
-                Stage::Normal
-            ),
+            game.check_action(action, Stage::Normal),
             Err(Error::CannotJoinThreeKingdoms)
         );
+    }
+
+    #[test]
+    fn leader_placement_can_join_leaderless_groups() {
+        for leader_count in 0..=2 {
+            let mut game = Match::new();
+            game.board = Board::from_bits(Bitboard::new(), Bitboard::new());
+            for pos in [pos!(3, 5), pos!(3, 7)] {
+                game.board.set_tile_type(pos, TileKind::Red);
+            }
+            for (pos, leader) in [(pos!(4, 5), Leader::Red), (pos!(4, 7), Leader::Blue)]
+                .into_iter()
+                .take(leader_count)
+            {
+                game.board.set_leader(pos, leader);
+                game.board.set_player(pos, Player::Player2);
+                game.players.0[1].set_leader(leader, Some(pos));
+            }
+            let action = Action::PlaceLeader {
+                pos: pos!(3, 6),
+                leader: Leader::Green,
+            };
+            let expected = if leader_count < 2 {
+                Ok(())
+            } else {
+                Err(Error::CannotPlaceLeaderJoiningTwoKingdoms)
+            };
+            assert_eq!(game.check_action(action, Stage::Normal), expected);
+            let counts = game.board.kingdoms_near_count();
+            assert_eq!(
+                game.check_action_with(action, Stage::Normal, &counts),
+                expected
+            );
+            assert_eq!(
+                game.board.free_cell_for_leader().get(pos!(3, 6)),
+                leader_count < 2
+            );
+            assert_eq!(
+                crate::puct::legal_actions(&game).contains(&action),
+                leader_count < 2
+            );
+            if leader_count < 2 {
+                game.try_step(action).unwrap();
+                assert_eq!(game.board.get_leader(pos!(3, 6)), Leader::Green);
+            }
+        }
     }
 
     /// The complement of the above: a tile joining a **single** kingdom still
@@ -4827,10 +4874,6 @@ mod tests {
     #[test]
     fn test_catastrophe_only_evicts_leader_without_adjacent_temple() {
         let mut game = Match::new();
-
-        // Connect (0,0) to the pre-existing temple at (1,1) first: a leader
-        // may not join two separate kingdoms, and leaderless groups count.
-        game.board.set_tile_type(pos!(0, 1), TileKind::Red);
 
         // Place a red tile (temple) at (0,0)
         game.players.0[0].hand_red = 2;

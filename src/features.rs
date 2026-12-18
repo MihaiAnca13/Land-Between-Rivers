@@ -200,7 +200,7 @@ pub fn slot_of(a: &crate::game::Action) -> ActionSlot {
     }
 }
 
-/// Per-node lookup of every connected group, used to fill the immediate-score
+/// Per-node lookup of every kingdom, used to fill the immediate-score
 /// policy feature without re-flooding the board once per action.
 struct ScoreContext {
     kingdom_of: [usize; W * H],
@@ -209,7 +209,7 @@ struct ScoreContext {
 
 impl ScoreContext {
     fn new(state: &Match) -> Self {
-        let kingdoms = state.board.kingdoms_all();
+        let kingdoms = state.board.kingdoms();
         let mut kingdom_of = [usize::MAX; W * H];
         for (i, k) in kingdoms.iter().enumerate() {
             for p in k.map.iter() {
@@ -224,7 +224,7 @@ impl ScoreContext {
 
     /// Which cube a tile placed at `pos` banks right now, or 0 for none.
     ///
-    /// A tile that joins two groups scores nothing (L61/L78); otherwise it
+    /// A tile that joins two kingdoms scores nothing (L61/L78); otherwise it
     /// scores when the group contains the matching or a black leader. This is
     /// the same rule `PlaceTile` processing uses, reduced to the action feature.
     fn score(&self, pos: Pos, tile_type: TileKind) -> usize {
@@ -906,6 +906,15 @@ mod tests {
         let slots = slots_for(&g, &actions);
         assert_eq!(slots[0].score, 3, "red tile scores for the red leader");
         assert_eq!(slots[1].score, 0, "green tile has no matching leader");
+
+        g.board.set_tile_type(Pos { x: 0, y: 2 }, TileKind::Red);
+        let slots = slots_for(&g, &actions);
+        assert_eq!(slots[0].score, 3, "joining a leaderless group still scores");
+
+        g.board.set_leader(Pos { x: 0, y: 3 }, Leader::Blue);
+        g.board.set_player(Pos { x: 0, y: 3 }, Player::Player2);
+        let slots = slots_for(&g, &actions);
+        assert_eq!(slots[0].score, 0, "joining two kingdoms scores nothing");
     }
 
     #[test]
