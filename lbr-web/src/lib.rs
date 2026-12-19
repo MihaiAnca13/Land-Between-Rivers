@@ -119,6 +119,40 @@ mod tests {
     }
 
     #[test]
+    fn treasure_ties_follow_the_engine_colour_order() {
+        let mut state = game(2);
+        state.players[0].score = view::Bag { r: 5, b: 9, g: 6, k: 5 };
+        state.players[0].treasures = 3;
+        let standings = apply::standings(&state).unwrap();
+        assert_eq!(standings.rows[0].scores, view::Bag { r: 6, b: 9, g: 7, k: 6 });
+    }
+
+    #[test]
+    fn standings_compare_each_sphere_from_lowest_up() {
+        let mut state = game(3);
+        // Seat 0 has more treasures but a weaker second-lowest sphere than seat 1.
+        state.players[0].score = view::Bag { r: 4, b: 4, g: 4, k: 4 };
+        state.players[0].treasures = 2; // final 4/4/5/5
+        state.players[1].score = view::Bag { r: 4, b: 5, g: 5, k: 5 };
+        state.players[2].score = view::Bag { r: 3, b: 9, g: 9, k: 9 };
+        let standings = apply::standings(&state).unwrap();
+        assert_eq!(
+            standings.rows.iter().map(|row| row.seat).collect::<Vec<_>>(),
+            vec![1, 0, 2]
+        );
+        assert_eq!(standings.winners, vec![1]);
+    }
+
+    #[test]
+    fn players_equal_on_all_four_spheres_share_the_victory() {
+        let mut state = game(2);
+        state.players[0].score = view::Bag { r: 4, b: 5, g: 6, k: 7 };
+        state.players[1].score = view::Bag { r: 7, b: 4, g: 5, k: 6 };
+        let standings = apply::standings(&state).unwrap();
+        assert_eq!(standings.winners, vec![0, 1]);
+    }
+
+    #[test]
     fn projection_hides_the_bag_and_other_hands() {
         let state = game(3);
         let projected = view::project(&state, 0, &[0], false);

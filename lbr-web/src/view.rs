@@ -432,6 +432,12 @@ pub fn conflict_standing(state: &View, pending: &PendingView) -> Option<Value> {
     }))
 }
 
+fn score_key(scores: Bag) -> [i32; 4] {
+    let mut key = [scores.r, scores.b, scores.g, scores.k];
+    key.sort_unstable();
+    key
+}
+
 pub fn compute_standings(state: &View) -> Standings {
     let mut rows: Vec<StandingRow> = state
         .players
@@ -449,33 +455,36 @@ pub fn compute_standings(state: &View) -> Standings {
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(b.treasures.cmp(&a.treasures))
-            .then(b.total.cmp(&a.total))
+        score_key(b.scores)
+            .cmp(&score_key(a.scores))
             .then(a.seat.cmp(&b.seat))
     });
-    let winners = if state.num_seats == 2 {
-        if rows.len() == 2 && rows[0].score == rows[1].score {
-            Vec::new()
-        } else {
-            rows.first().map(|row| vec![row.seat]).unwrap_or_default()
-        }
-    } else {
-        rows.first().map(|row| vec![row.seat]).unwrap_or_default()
-    };
+    let winners: Vec<i32> = rows
+        .first()
+        .map(|top| {
+            let best = score_key(top.scores);
+            rows.iter()
+                .filter(|row| score_key(row.scores) == best)
+                .map(|row| row.seat)
+                .collect()
+        })
+        .unwrap_or_default();
     Standings { rows, winners }
 }
 
 pub fn scores_after_treasures(player: &PlayerView) -> Bag {
     let mut scores = player.score;
     for _ in 0..player.treasures.max(0) {
-        let mut lowest = "R";
-        for colour in ["R", "B", "G", "K"] {
-            if scores.get(colour) < scores.get(lowest) {
-                lowest = colour;
-            }
-        }
+        // Same tie order as SeatState::scores_after_treasures: G, K, R, B.
+        let lowest = if scores.g <= scores.r && scores.g <= scores.b && scores.g <= scores.k {
+            "G"
+        } else if scores.k <= scores.r && scores.k <= scores.b && scores.k <= scores.g {
+            "K"
+        } else if scores.r <= scores.b && scores.r <= scores.g && scores.r <= scores.k {
+            "R"
+        } else {
+            "B"
+        };
         scores.add(lowest, 1);
     }
     scores
@@ -781,13 +790,12 @@ pub fn standings_from_game(game: &Match) -> Standings {
             }
         })
         .collect();
-    // `standings()` is already sorted; keep the order and derive the winner.
-    let winner = game.winner();
-    let winners = if winner == Player::None {
-        Vec::new()
-    } else {
-        winner.index().map(|seat| vec![seat as i32]).unwrap_or_default()
-    };
+    // `standings()` is already sorted; keep the order and derive the winners.
+    let winners: Vec<i32> = game
+        .winners()
+        .into_iter()
+        .filter_map(|player| player.index().map(|seat| seat as i32))
+        .collect();
     rows.shrink_to_fit();
     Standings { rows, winners }
 }

@@ -729,13 +729,7 @@ impl DomainEvaluator {
         if n == 0 {
             return u;
         }
-        let standings = state.standings();
-        let top = standings.first().map(|(_, s)| *s).unwrap_or(0);
-        let winners: Vec<Player> = standings
-            .iter()
-            .filter(|(_, s)| *s == top)
-            .map(|(p, _)| *p)
-            .collect();
+        let winners = state.winners();
         let share = 1.0 / winners.len() as f32;
         for w in winners {
             if let Some(i) = w.index() {

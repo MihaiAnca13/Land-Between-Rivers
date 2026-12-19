@@ -1705,45 +1705,42 @@ impl Match {
 
     /// Ranked standings, best first.
     ///
-    /// Tiebreak order (deterministic): final score (min colour after treasures)
-    /// → treasures collected → total raw cube value → seat index (lower wins).
+    /// Players are compared on their four colour scores after treasures, from
+    /// lowest to highest: the higher lowest score wins, then the higher second
+    /// lowest, and so on. Seat index only keeps equal rows in a stable order.
     pub fn standings(&self) -> Vec<(Player, u8)> {
-        let mut v: Vec<(Player, u8, u8, u8, usize)> = (0..self.num_players as usize)
+        let mut v: Vec<(Player, u8, [u8; 4], usize)> = (0..self.num_players as usize)
             .map(|i| {
                 let p = Player::from_index(i);
                 let ps = &self.players.0[i];
-                let key = (p, ps.total_score(), ps.score_treasure, ps.score_sum(), i);
-                key
+                (p, ps.total_score(), ps.sorted_scores(), i)
             })
             .collect();
-        v.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then(b.2.cmp(&a.2))
-                .then(b.3.cmp(&a.3))
-                .then(a.4.cmp(&b.4))
-        });
-        v.into_iter().map(|(p, s, _, _, _)| (p, s)).collect()
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.3.cmp(&b.3)));
+        v.into_iter().map(|(p, s, _, _)| (p, s)).collect()
     }
 
-    /// The winning seat. For 2 players returns `Player::None` on a true tie
-    /// (unchanged legacy behaviour); for 3–4 players returns the top of
-    /// `standings()` (ties resolved by tiebreak).
+    /// Every seat tied on all four colour scores for the best result.
+    pub fn winners(&self) -> Vec<Player> {
+        let Some(best) = (0..self.num_players as usize)
+            .map(|i| self.players.0[i].sorted_scores())
+            .max()
+        else {
+            return Vec::new();
+        };
+        (0..self.num_players as usize)
+            .filter(|&i| self.players.0[i].sorted_scores() == best)
+            .map(Player::from_index)
+            .collect()
+    }
+
+    /// The single winning seat, or `Player::None` when the lead is shared.
     pub fn winner(&self) -> Player {
-        if self.num_players == 2 {
-            let a = self.players.0[0].total_score();
-            let b = self.players.0[1].total_score();
-            if a > b {
-                Player::Player1
-            } else if b > a {
-                Player::Player2
-            } else {
-                Player::None
-            }
+        let winners = self.winners();
+        if winners.len() == 1 {
+            winners[0]
         } else {
-            self.standings()
-                .first()
-                .map(|(p, _)| *p)
-                .unwrap_or(Player::None)
+            Player::None
         }
     }
 
@@ -2370,6 +2367,7 @@ impl SeatState {
 
     /// The four colour scores after every treasure has been assigned to the
     /// currently-lowest colour — the final totals `total_score` minimises.
+    /// Ties are broken Green, Black, Red, Blue; the client mirrors this order.
     pub fn scores_after_treasures(&self) -> [u8; 4] {
         let mut treasures = self.score_treasure;
         let mut s = *self;
@@ -2407,6 +2405,13 @@ impl SeatState {
         }
 
         [s.score_red, s.score_blue, s.score_green, s.score_black]
+    }
+
+    /// The four colour scores after treasures, ordered lowest to highest.
+    pub fn sorted_scores(&self) -> [u8; 4] {
+        let mut scores = self.scores_after_treasures();
+        scores.sort_unstable();
+        scores
     }
 
     /// The colour(s) left at the minimum after treasures are assigned — the
@@ -6443,6 +6448,39 @@ mod multiplayer_tests {
         assert_eq!(st.len(), 3);
         let game4 = Match::with_config(4, 5);
         assert_eq!(game4.standings().len(), 4);
+    }
+
+    #[test]
+    fn standings_compare_spheres_from_lowest_up_and_share_an_exact_tie() {
+        let mut game = Match::with_start(3, 1, Player::Player1);
+        for seat in 0..3 {
+            game.players.0[seat].score_red = 4;
+        }
+        // Seat 0: final 4/4/5/5, seat 1: final 4/5/5/5, seat 2: final 4/4/5/5.
+        game.players.0[0].score_blue = 4;
+        game.players.0[0].score_green = 4;
+        game.players.0[0].score_black = 4;
+        game.players.0[0].score_treasure = 2;
+        game.players.0[1].score_blue = 5;
+        game.players.0[1].score_green = 5;
+        game.players.0[1].score_black = 5;
+        game.players.0[2].score_blue = 4;
+        game.players.0[2].score_green = 5;
+        game.players.0[2].score_black = 5;
+        let order: Vec<Player> = game.standings().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(order[0], Player::Player2);
+        assert_eq!(game.winners(), vec![Player::Player2]);
+        assert_eq!(game.winner(), Player::Player2);
+
+        // Matching all four spheres is a shared victory, not a seat-order win.
+        game.players.0[1].score_blue = 4;
+        game.players.0[1].score_green = 5;
+        game.players.0[1].score_black = 5;
+        assert_eq!(
+            game.winners(),
+            vec![Player::Player1, Player::Player2, Player::Player3]
+        );
+        assert_eq!(game.winner(), Player::None);
     }
 
     /// MT4: in a conflict between two non-active players the attacker is the
